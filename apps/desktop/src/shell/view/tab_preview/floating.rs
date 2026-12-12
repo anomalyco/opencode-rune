@@ -275,10 +275,14 @@ mod imp {
     }
 
     pub(crate) fn on_window_focus(app: &mut App, focused: bool, tx: &mut Tx) {
+        let epoch_before = rune::tracked::current_mutation_epoch();
         if !focused {
             app.clear_preview(tx);
         }
         let Some(slot) = app.kernel.slots.try_untracked(&TAB_PREVIEW_POPUP) else {
+            if rune::tracked::current_mutation_epoch() == epoch_before {
+                tx.live_only();
+            }
             return;
         };
         let mut guard = slot.bridge.inner.borrow_mut();
@@ -287,14 +291,21 @@ mod imp {
             if step_retry_wake(&mut inner.retry_wake, None) == RetryWakeEffect::Cancel {
                 tx.cancel_wake(POPUP_RETRY_WAKE_KEY);
             }
+            if rune::tracked::current_mutation_epoch() == epoch_before {
+                tx.live_only();
+            }
             return;
         }
+        let mut mutated = false;
         if !focused {
             inner.staged = StagedState::Idle;
             inner.deferred_parent = DeferredParentReaction::None;
             let effects = inner.dismiss_floating();
-            let win_id = &rune::Tracked::untracked(&app.window).id;
-            let _ = inner.run_effects(win_id, effects);
+            if !effects.is_empty() {
+                mutated = true;
+                let win_id = &rune::Tracked::untracked(&app.window).id;
+                let _ = inner.run_effects(win_id, effects);
+            }
         }
         if let Some(host) = inner.host.as_mut() {
             host.handle_parent_focus_changed(focused);
@@ -302,6 +313,9 @@ mod imp {
         }
         if !focused && step_retry_wake(&mut inner.retry_wake, None) == RetryWakeEffect::Cancel {
             tx.cancel_wake(POPUP_RETRY_WAKE_KEY);
+        }
+        if !mutated && rune::tracked::current_mutation_epoch() == epoch_before {
+            tx.live_only();
         }
     }
 

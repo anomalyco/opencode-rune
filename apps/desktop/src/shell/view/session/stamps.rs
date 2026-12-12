@@ -2,31 +2,51 @@
 
 use crate::App;
 
-pub(super) fn running_shells_stamp(s: &App) -> (bool, u64) {
+/// Per-session stamp of running shells owned by `shown` (or its descendants) and their followed
+/// shell console output version so shell activity in Session B changes zero bits for Session A.
+pub(super) fn running_shells_stamp(s: &App, shown: &str) -> (bool, u64) {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let on = s.settings.timeline_tiles();
-    if !on {
-        return (false, 0);
-    }
     let shells = s.kernel.slots.untracked(&crate::subagents::SHELLS);
+    let _paused = rune::tracked::Paused::new();
     let mut sum = 0u64;
+    let mut followed = false;
     for sh in shells.running() {
-        let mut h = DefaultHasher::new();
-        sh.id.hash(&mut h);
-        sum = sum.wrapping_add(h.finish());
+        if sh.session != shown && !s.descends(&sh.session, shown) {
+            continue;
+        }
+        if shells.follow.output(&sh.id).is_some() {
+            followed = true;
+        }
+        if on {
+            let mut h = DefaultHasher::new();
+            sh.id.hash(&mut h);
+            sum = sum.wrapping_add(h.finish());
+        }
     }
-    if let Some(tracker) = shells.jobs.get(opencode_feature_subagents::SubagentsHost::server_scope(s)) {
+    if on
+        && let Some(tracker) = shells.jobs.get(opencode_feature_subagents::SubagentsHost::server_scope(s))
+    {
         for j in tracker.running() {
             if let opencode_kit::model::JobKind::Shell { shell_id, .. } = &j.kind
+                && (j.session_id == shown || s.descends(&j.session_id, shown))
                 && !shells.running().iter().any(|sh| sh.id == *shell_id)
             {
+                if shells.follow.output(shell_id).is_some() {
+                    followed = true;
+                }
                 let mut h = DefaultHasher::new();
                 shell_id.hash(&mut h);
                 sum = sum.wrapping_add(h.finish());
             }
         }
     }
-    (true, sum)
+    if followed {
+        let mut h = DefaultHasher::new();
+        (sum, shells.follow.version()).hash(&mut h);
+        sum = h.finish();
+    }
+    (on, sum)
 }
 
 /// Narrow structural session stamp covering everything rendered by `timeline-area`,
@@ -496,10 +516,9 @@ pub(super) fn timeline_fx_stamp(s: &App, shown: &str) -> u64 {
     let working = rune::Tracked::untracked(&s.timeline_fx.working).session_stamp(shown);
     let line_hold = rune::Tracked::untracked(&s.timeline_fx.line_hold).session_stamp(shown);
     let diagram_open = rune::Tracked::untracked(&s.timeline_fx.diagram).open_id();
-    let media_id = rune::Tracked::id(&s.composer_ext.attach.store);
-    let media_content = rune::Tracked::untracked(&s.composer_ext.attach.store).content_stamp();
+    let (media_id, media_content) = session_media_content_stamp(s, shown);
     let ends = rune::Tracked::untracked(&s.timeline_fx.ends);
-    let (at_end, due) = (ends.at_end(shown), ends.due(shown));
+    let due = ends.due(shown);
 
     let stops = rune::Tracked::untracked(&s.stops);
     let (stopped, stop_pending) = (stops.has(shown), stops.pending(shown));
@@ -526,6 +545,11 @@ pub(super) fn timeline_fx_stamp(s: &App, shown: &str) -> u64 {
             secret,
         )
     };
+    // `timeline-fade` only depends on `at_end` during unprojected tail slicing or active `Working`;
+    // gating to `live || !fully_projected` keeps 1 px bottom crossings on settled transcripts at 0
+    // invalidated `fade_inputs` bits.
+    let fully_projected = session_view::timeline::is_fully_projected(s, shown);
+    let at_end = (live || !fully_projected) && ends.at_end(shown);
 
     let inbox_stamp = match rune::Tracked::untracked(&s.inboxes).get(shown) {
         None => 0u64,
@@ -548,11 +572,7 @@ pub(super) fn timeline_fx_stamp(s: &App, shown: &str) -> u64 {
         .filter(|o| o.id == shown)
         .and_then(|o| o.partial())
         .map(str::len);
-    let code_wrap = if s.kernel.slots.untracked(&crate::app::CODE_WRAP).is_empty() {
-        0
-    } else {
-        s.kernel.slots.version(&crate::app::CODE_WRAP)
-    };
+    let code_wrap = s.kernel.slots.untracked(&crate::app::CODE_WRAP).session_stamp(shown);
     let find_ver = match &s.kernel.slots.untracked(&crate::find::FIND).state {
         crate::find::State::Open(open) if open.session == shown => s.kernel.slots.version(&crate::find::FIND),
         _ => 0,
@@ -572,17 +592,14 @@ pub(super) fn timeline_fx_stamp(s: &App, shown: &str) -> u64 {
         .as_ref()
         .filter(|(sid, _)| sid == shown)
         .map(|(_, mid)| mid.as_str());
-    let quote_more = if s.kernel.slots.untracked(&crate::quote::QUOTE).more.is_empty() {
-        0
-    } else {
-        s.kernel.slots.version(&crate::quote::QUOTE)
-    };
+    let quote_more = crate::quote::more_session_stamp(s, shown);
     let agent_hover = s
         .kernel
         .slots
         .untracked(&crate::app::AGENT_HOVER)
-        .is_some()
-        .then(|| s.kernel.slots.version(&crate::app::AGENT_HOVER));
+        .as_ref()
+        .filter(|(sid, _)| sid.is_empty() || sid == shown)
+        .map(|(_, call)| call.as_str());
     let bg_hint = session_view::TimelineHost::turn_tail_extra_version(s, shown);
     let unsent = {
         let log = rune::Tracked::untracked(&s.unsent);
@@ -611,4 +628,164 @@ pub(super) fn timeline_fx_stamp(s: &App, shown: &str) -> u64 {
     )
         .hash(&mut h);
     h.finish()
+}
+
+const MEDIA_FILES: u8 = 1 << 0;
+const MEDIA_MD: u8 = 1 << 1;
+const MEDIA_RICH: u8 = 1 << 2;
+
+/// Per-session `MediaStore` content stamp: classifies which media channels `shown` can read
+/// (cached per `(transcripts_cell_id, shown, own_ver, prompt_extras_gen, transcript_media)`) and
+/// returns `(0, 0)` when `shown` has no media candidates so unrelated media loads, playback, or
+/// lightbox toggles in Session B change zero bits in Session A.
+fn session_media_content_stamp(s: &App, shown: &str) -> (u64, u64) {
+    use opencode_kit::model::{Message, Part, prompt_extras_generation, user_files};
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    struct CacheEntry {
+        transcripts_id: u64,
+        shown: String,
+        own_ver: u64,
+        extras_gen: u64,
+        transcript_media: bool,
+        kinds: u8,
+    }
+    const CAP: usize = 8;
+    thread_local! {
+        static CACHE: std::cell::RefCell<std::collections::VecDeque<CacheEntry>> =
+            const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    }
+
+    let transcripts_id = rune::Tracked::id(&s.transcripts);
+    let own_ver = s.own_transcript_version(shown);
+    let extras_gen = prompt_extras_generation();
+    let transcript_media = s.settings.transcript_media();
+    let mut kinds = CACHE.with_borrow_mut(|entries| {
+        if let Some(pos) = entries.iter().position(|e| {
+            e.transcripts_id == transcripts_id
+                && e.shown == shown
+                && e.own_ver == own_ver
+                && e.extras_gen == extras_gen
+                && e.transcript_media == transcript_media
+        }) {
+            return entries[pos].kinds;
+        }
+        let mut flags = 0u8;
+        if let Some(t) = rune::Tracked::untracked(&s.transcripts).get(shown) {
+            for m in &t.messages {
+                match m {
+                    Message::User { id, text } => {
+                        if !user_files(id).is_empty() {
+                            flags |= MEDIA_FILES;
+                        }
+                        if text.may_have_image()
+                            || text.may_have_url()
+                            || text.with_str(|b| b.contains("www."))
+                        {
+                            flags |= MEDIA_MD;
+                        }
+                    }
+                    Message::Assistant(a) => {
+                        for part in &a.parts {
+                            match part {
+                                Part::Text { text } => {
+                                    if text.may_have_image() || text.may_have_url() {
+                                        flags |= MEDIA_MD;
+                                    }
+                                    if transcript_media
+                                        && (flags & MEDIA_RICH == 0)
+                                        && (text.may_have_url()
+                                            || (text.may_have_tick()
+                                                && text.with_str(|b| {
+                                                    !session_view::media::parse::media_mentions(b)
+                                                        .is_empty()
+                                                })))
+                                    {
+                                        flags |= MEDIA_RICH;
+                                    }
+                                }
+                                Part::Tool(tool) => {
+                                    if !tool.files().is_empty() {
+                                        flags |= MEDIA_FILES;
+                                    }
+                                    if tool.name == "websearch" || tool.name == "webfetch" {
+                                        flags |= MEDIA_MD;
+                                    }
+                                }
+                                Part::Reasoning { .. } => {}
+                            }
+                        }
+                    }
+                    Message::Note { step, .. } => {
+                        for part in &step.parts {
+                            if let Part::Tool(tool) = part && !tool.files().is_empty() {
+                                flags |= MEDIA_FILES;
+                            }
+                        }
+                    }
+                    Message::Compaction(_) | Message::Notice(_) => {}
+                }
+                if flags == (MEDIA_FILES | MEDIA_MD | MEDIA_RICH) {
+                    break;
+                }
+            }
+        }
+        if let Some(pos) = entries.iter().position(|e| e.shown == shown && e.transcripts_id == transcripts_id) {
+            entries[pos].own_ver = own_ver;
+            entries[pos].extras_gen = extras_gen;
+            entries[pos].transcript_media = transcript_media;
+            entries[pos].kinds = flags;
+        } else {
+            if entries.len() >= CAP {
+                entries.pop_front();
+            }
+            entries.push_back(CacheEntry {
+                transcripts_id,
+                shown: shown.to_owned(),
+                own_ver,
+                extras_gen,
+                transcript_media,
+                kinds: flags,
+            });
+        }
+        flags
+    });
+    if rune::Tracked::untracked(&s.inboxes)
+        .get(shown)
+        .is_some_and(|ib| ib.items.iter().any(|it| !it.files.is_empty()))
+    {
+        kinds |= MEDIA_FILES;
+    }
+    if kinds == 0 {
+        return (0, 0);
+    }
+    let media_id = rune::Tracked::id(&s.composer_ext.attach.store);
+    let store = rune::Tracked::untracked(&s.composer_ext.attach.store);
+    let active_self = {
+        let _paused = rune::tracked::Paused::new();
+        matches!(
+            rune::Tracked::untracked(&s.route),
+            crate::Route::Session { id, .. } if s.displayed_session(id).unwrap_or(id.as_str()) == shown
+        )
+    };
+    let mut h = DefaultHasher::new();
+    kinds.hash(&mut h);
+    if kinds & MEDIA_RICH != 0 {
+        if active_self || store.viewing.is_none() {
+            store.content_stamp().hash(&mut h);
+        } else {
+            (store.markdown.version(), store.media.version()).hash(&mut h);
+        }
+    } else {
+        if kinds & MEDIA_FILES != 0 {
+            store.media.version().hash(&mut h);
+        }
+        if kinds & MEDIA_MD != 0 {
+            store.markdown.version().hash(&mut h);
+        }
+        if active_self && store.viewing.is_some() {
+            store.content_stamp().hash(&mut h);
+        }
+    }
+    (media_id, h.finish())
 }
