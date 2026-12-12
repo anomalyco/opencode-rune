@@ -8,7 +8,7 @@ use opencode_ui::focus::FocusExt;
 use opencode_ui::keymap::Bind;
 use opencode_ui::palette::Pal;
 use opencode_ui::style::{UI, UI_SMALL};
-use rune::{Anim, Color, Drag, El, PointerPress, ScrollFade, TextStyle, Tx, WheelEvent, el, icon, row, text};
+use rune::{Anim, Color, Drag, El, Live, PointerPress, TextStyle, Tx, WheelEvent, el, icon, row, text};
 use rune_theme_opencode::icons as ic;
 
 use crate::SessionPane;
@@ -25,6 +25,8 @@ use trigger::{new_tab_trigger, tab_natural, tab_trigger};
 const INSTANT: Anim = Anim::INSTANT;
 /// A strip's narrowest tab (`tabs.css:503`).
 const TAB_MIN_W: f32 = 72.0;
+/// Inline-start/end scroll-fade width (`tab-strip-scroll.ts`).
+const FADE: f32 = 24.0;
 
 /// A tab's words: Desktop's trigger sets `font-variant-numeric: tabular-nums` (`tabs.css:554`),
 /// whose `tnum` in Inter changes letters' advances too (`New tab` 50.797 against 50.891).
@@ -164,18 +166,63 @@ pub(super) fn tab_bar<H: PanelsHost + 'static>(
         tab_idx += 1;
     }
 
+    let [start_fade, end_fade] = strip_fades((Rc::as_ptr(&at).addr(), slot));
+    if !overflowing {
+        start_fade.set(0.0);
+        end_fade.set(0.0);
+    }
+    let (start_cb, end_cb) = (start_fade.clone(), end_fade.clone());
     let viewport = row()
         .key(scroll_key)
         .h(28.0)
         .shrink()
         .min_w(0.0)
         .scroll_x()
-        .scroll_fade(ScrollFade::feather(24.0))
-        .on_scroll_offset(move |pos| at[slot].x.set(pos.offset[0]))
+        .scroll_margin(FADE)
+        .on_scroll_offset(move |pos| {
+            at[slot].x.set(pos.offset[0]);
+            let start = if pos.max[0] > 0.0 { (pos.offset[0] / FADE).clamp(0.0, 1.0) } else { 0.0 };
+            let end = if pos.max[0] > 0.0 { ((pos.max[0] - pos.offset[0]) / FADE).clamp(0.0, 1.0) } else { 0.0 };
+            start_cb.set(start);
+            end_cb.set(end);
+        })
         // A notch of an upright wheel moves the strip 50 sideways, down to the right
         // (`tab-strip-scroll.ts`); a sideways one scrolls it as any horizontal viewport.
         .on_wheel(move |_: &mut H, e: WheelEvent, tx: &mut Tx| on_strip_wheel(&wheel_at, slot, &wheel_key, e, tx))
         .child(list);
+    // Stationary edge-pinned gradient scrims over `p.bg_base` replace `ScrollFade::feather` so
+    // the horizontal tab strip stays in the main render pass with zero offscreen `Kind::Layer`.
+    let rtl = opencode_i18n::direction() == opencode_i18n::Direction::Rtl;
+    let (start_angle, end_angle) = if rtl {
+        (-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2)
+    } else {
+        (std::f32::consts::FRAC_PI_2, -std::f32::consts::FRAC_PI_2)
+    };
+    let clear = p.bg_base.alpha(0.0);
+    let start_scrim = el()
+        .key(format!("side-tab-fade-start-{slug}"))
+        .pin(Some(0.0), Some(0.0), None, Some(0.0))
+        .w(FADE)
+        .linear_gradient(start_angle, [(0.0, p.bg_base), (1.0, clear)])
+        .live_opacity(&start_fade)
+        .inert()
+        .a11y_hidden();
+    let end_scrim = el()
+        .key(format!("side-tab-fade-end-{slug}"))
+        .pin(None, Some(0.0), Some(0.0), Some(0.0))
+        .w(FADE)
+        .linear_gradient(end_angle, [(0.0, p.bg_base), (1.0, clear)])
+        .live_opacity(&end_fade)
+        .inert()
+        .a11y_hidden();
+    let viewport_frame = row()
+        .key(format!("side-tab-frame-{slug}"))
+        .h(28.0)
+        .shrink()
+        .min_w(0.0)
+        .child(viewport)
+        .child(start_scrim)
+        .child(end_scrim);
 
     // The `+` right after the tabs, and at the strip's end once they scroll (`side-region.tsx`,
     // the list's sticky last child).
@@ -193,7 +240,7 @@ pub(super) fn tab_bar<H: PanelsHost + 'static>(
                 tx.live_only();
             }
         })
-        .child(viewport)
+        .child(viewport_frame)
         .child({
             let menu_open = matches!(host.side().menu, SideMenu::Add { pane: mp, .. } if mp == pane);
             let mut add = strip_icon_btn(p, format!("side-add-{slug}"), opencode_i18n::t!("session.tab.add"), 28.0, 6.0)
@@ -404,4 +451,23 @@ fn on_open_add_menu(host: &mut dyn PanelsHost, pane: SessionPane, tx: &mut Tx) {
 fn on_open_tab_menu(host: &mut dyn PanelsHost, key: &str, ev: PointerPress, tx: &mut Tx) {
     tx.instant();
     host.side_mut().menu = SideMenu::Tab { key: key.to_owned(), x: ev.x, y: ev.y };
+}
+
+/// Bounded per-(window, pane) `Live<f32>` pair driving inline-start/end scrim opacity from scroll.
+fn strip_fades(key: (usize, usize)) -> [Live<f32>; 2] {
+    const CAP: usize = 32;
+    thread_local! {
+        static FADES: std::cell::RefCell<Vec<((usize, usize), [Live<f32>; 2])>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    FADES.with_borrow_mut(|entries| {
+        if let Some((_, pair)) = entries.iter().find(|(k, _)| *k == key) {
+            return pair.clone();
+        }
+        if entries.len() >= CAP {
+            entries.remove(0);
+        }
+        let pair = [Live::new(0.0), Live::new(0.0)];
+        entries.push((key, pair.clone()));
+        pair
+    })
 }

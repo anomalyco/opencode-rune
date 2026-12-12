@@ -657,7 +657,7 @@ function buildMap(env, view, pal, snap, innerW, smallSet, sel, hov, sheenImg, ha
     return ui.col({ key: "sec-map", w: "full", gap: 4 }, [
         mapHdr,
         ui.box(
-            { w: "full", pad: trayPad, radius: 7, fill: "surface-1", border: "border-weak", borderWidth: 0.5, clip: true },
+            { w: "full", pad: trayPad, radius: 7, fill: "surface-1", border: "border-weak", borderWidth: 0.5 },
             [ui.frame({ key: "um-frame", w: mapW, h: mapH }, tiles)]
         ),
     ]);
@@ -683,7 +683,7 @@ function buildBarPlot(key, sharedDot, chartH, padT, padB, n, barNodes) {
 
 function barCell(key, h, fill, opacity) {
     return ui.box(
-        { key, grow: 1, minW: 1, maxW: 28, h, radius: 1, fill: "surface-1", clip: true },
+        { key, grow: 1, minW: 1, maxW: 28, h, radius: 1, fill: "surface-1" },
         [ui.box({ w: "full", h: "full", radius: 1, fill, opacity })]
     );
 }
@@ -805,7 +805,7 @@ function buildTemporal(env, view, pal, snap, innerW, smallSet, focusKey, sharedD
                 }
             });
             return ui.col(
-                { w: "full", px: 10, pt: 8, pb: 5, gap: 4, radius: 6, fill: "surface-1", border: "border-weak", borderWidth: 0.5, clip: true },
+                { w: "full", px: 10, pt: 8, pb: 5, gap: 4, radius: 6, fill: "surface-1", border: "border-weak", borderWidth: 0.5 },
                 [
                     buildBarPlot("ut-cache", sharedDot, chartH, padT, padB, n, barNodes),
                     ui.row({ w: "full", align: "center", justify: "between" }, [
@@ -829,7 +829,7 @@ function buildTemporal(env, view, pal, snap, innerW, smallSet, focusKey, sharedD
                 totalImg && ui.image({ image: totalImg, fit: "fill", pin: { left: 0, top: 0, right: 0, bottom: 0 } }),
             ]));
             return ui.col(
-                { w: "full", px: 10, pt: 8, pb: 5, gap: 4, radius: 6, fill: "surface-1", border: "border-weak", borderWidth: 0.5, clip: true },
+                { w: "full", px: 10, pt: 8, pb: 5, gap: 4, radius: 6, fill: "surface-1", border: "border-weak", borderWidth: 0.5 },
                 [
                     plotNode,
                     ui.row({ w: "full", align: "center", justify: "between" }, [
@@ -895,7 +895,7 @@ function buildTemporal(env, view, pal, snap, innerW, smallSet, focusKey, sharedD
             ])
         );
         cardNode = ui.col(
-            { w: "full", px: 10, pt: 8, pb: 5, gap: 4, radius: 6, fill: "surface-1", border: "border-weak", borderWidth: 0.5, clip: true },
+            { w: "full", px: 10, pt: 8, pb: 5, gap: 4, radius: 6, fill: "surface-1", border: "border-weak", borderWidth: 0.5 },
             [plotNode, axisNode]
         );
     }
@@ -986,8 +986,8 @@ function buildLedgerCard(env, view, pal, snap, derived, buckets, innerW, include
                                 }),
                                 hint,
                                 !suppressed && ui.box(
-                                    { w: barW, h: 3, radius: 1.5, fill: "surface-3", shrink: false, clip: true },
-                                    fw > 0 ? [ui.box({ w: Math.max(2, fw), h: 3, fill: isFocus ? "surface-inverse" : st.dotHex })] : []
+                                    { w: barW, h: 3, radius: 1.5, fill: "surface-3", shrink: false },
+                                    fw > 0 ? [ui.box({ w: Math.min(barW, Math.max(2, fw)), h: 3, radius: 1.5, fill: isFocus ? "surface-inverse" : st.dotHex })] : []
                                 ),
                                 rText(analyze.fmtTok(snap.measured > 0 && !suppressed ? b.displayTok : b.estTok), 42, { ...LINE_MED, tabular: true, color: "text-chrome", noWrap: true }),
                                 rText(suppressed ? "\u2014" : analyze.fmtPct(b.shareUsed), 36, { ...MICRO, tabular: true, color: "text-faint", noWrap: true }),
@@ -1075,9 +1075,9 @@ function buildLedgerCard(env, view, pal, snap, derived, buckets, innerW, include
         const otherState = (isSel ? 4 : 0) | (isHov ? 2 : 0) | (isDim ? 1 : 0);
         if (rows.length > 0) rows.push(ui.box(DIVIDER_STRONG));
         rows.push(
-            view.Memo("ctx-ul-other", `${snap.rev}:${pal.key}:${barW}:${hatchImg || 0}:${otherState}`, () => {
+            view.Memo("ctx-ul-other", `${snap.rev}:${pal.key}:${barW}:${hatchImg || 0}:${otherState}:${hasMediaRow ? 1 : 0}`, () => {
                 const uRatio = snap.unattributedTok / denom;
-                const uW = Math.round(uRatio * barW);
+                const uW = Math.max(0, Math.min(barW, Math.round(uRatio * barW)));
                 return ui.row(
                     {
                         key: "ul-other",
@@ -1087,6 +1087,7 @@ function buildLedgerCard(env, view, pal, snap, derived, buckets, innerW, include
                         px: 12,
                         gap: 8,
                         align: "center",
+                        corners: !isSel && !hasMediaRow ? [0, 0, 5.5, 5.5] : undefined,
                         fill: isSel ? "surface-1" : isHov ? "surface-hover" : undefined,
                         hover: "surface-hover",
                         press: "surface-press",
@@ -1100,8 +1101,8 @@ function buildLedgerCard(env, view, pal, snap, derived, buckets, innerW, include
                         ui.icon(CAT_ICON.unattributed, { size: 13, color: isSel ? "text-chrome" : "text-muted" }),
                         ui.text("Unattributed", { ...LINE, color: "text-muted", shrink: true, minW: 0, grow: 1 }),
                         ui.box(
-                            { w: barW, h: 3, radius: 1.5, fill: "surface-3", shrink: false, clip: true },
-                            uW > 0 && hatchImg ? [ui.image({ image: hatchImg, w: uW, h: 3, fit: "cover" })] : []
+                            { w: barW, h: 3, radius: 1.5, fill: "surface-3", shrink: false },
+                            uW > 0 && hatchImg ? [ui.image({ image: hatchImg, w: uW, h: 3, radius: 1.5, fit: "cover" })] : []
                         ),
                         rText(analyze.fmtTok(snap.unattributedTok), 42, { ...LINE, tabular: true, color: "text-muted", noWrap: true }),
                         rText(analyze.fmtPct(uRatio), 36, { ...MICRO, tabular: true, color: "text-faint", noWrap: true }),
@@ -1139,7 +1140,7 @@ function buildLedgerCard(env, view, pal, snap, derived, buckets, innerW, include
     }
 
     return ui.col(
-        { w: "full", radius: 6, fill: "bg-base", border: "border-base", borderWidth: 0.5, clip: true, pad: 0.5 },
+        { w: "full", radius: 6, fill: "bg-base", border: "border-base", borderWidth: 0.5, pad: 0.5 },
         rows
     );
 }
