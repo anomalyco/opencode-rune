@@ -21,9 +21,35 @@ pub(crate) const READY_REFRESH_DEV: Duration = Duration::from_secs(6 * 60 * 60);
 /// on `stable`/`beta` channels (1 hour).
 pub(crate) const READY_REFRESH_RELEASE: Duration = Duration::from_secs(60 * 60);
 
-/// Channel-specific cooldown between background refresh checks once an update is already staged.
-pub(crate) fn ready_refresh_interval(channel: &str) -> Duration {
-    if channel == "dev" { READY_REFRESH_DEV } else { READY_REFRESH_RELEASE }
+/// Build release channel governing the background ready-refresh cooldown.
+///
+/// Distinct from `feed::feed_channel()`, which maps every non-stable build onto the `dev` feed:
+/// only actual `dev` builds use the 6-hour cooldown, while `beta`, `stable`, and other channels
+/// keep the 1-hour refresh cadence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BuildChannel {
+    Dev,
+    Beta,
+    Stable,
+    Other,
+}
+
+impl BuildChannel {
+    pub(crate) fn parse(channel: &str) -> Self {
+        match channel {
+            "dev" => Self::Dev,
+            "beta" => Self::Beta,
+            "stable" => Self::Stable,
+            _ => Self::Other,
+        }
+    }
+
+    pub(crate) fn ready_refresh_interval(self) -> Duration {
+        match self {
+            Self::Dev => READY_REFRESH_DEV,
+            Self::Beta | Self::Stable | Self::Other => READY_REFRESH_RELEASE,
+        }
+    }
 }
 
 /// Whether the host app currently holds OS focus, or when it lost focus.

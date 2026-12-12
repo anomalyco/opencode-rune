@@ -38,7 +38,7 @@ use rune::time::Instant;
 use super::feed;
 use super::machine::{self, Attempt, Effect, Event, Plan, State, View};
 use super::platform::{Platform, StagePhase};
-use super::schedule::{AutoCheckEffect, AutoCheckEvent, AutoCheckState, StageBackoff, ready_refresh_interval};
+use super::schedule::{AutoCheckEffect, AutoCheckEvent, AutoCheckState, BuildChannel, StageBackoff};
 
 /// A caller's check or install, answered by [`UpdaterService::take_answer`].
 pub type Ticket = u64;
@@ -129,6 +129,7 @@ pub struct UpdaterService {
     /// The service's own requests (the schedule's checks, auto-install): nobody takes their answers.
     own: HashSet<Ticket>,
     answers: HashMap<Ticket, Answer>,
+    build_channel: BuildChannel,
     auto_check: AutoCheckState,
     stage_backoff: StageBackoff,
     quit: bool,
@@ -151,7 +152,7 @@ impl Drop for UpdaterService {
 impl UpdaterService {
     /// The service, starting: its serial queue makes the platform updater with `make` off the UI
     /// thread, and `waker` hears when it's up. `version` is this build's until then.
-    pub fn start(make: MakePlatform, version: &str, channel: String, waker: Option<Waker>) -> Self {
+    pub fn start(make: MakePlatform, version: &str, channel: String, build_channel: &str, waker: Option<Waker>) -> Self {
         let state = machine::init();
         let (msg_tx, messages) = std::sync::mpsc::channel();
         let progress = Arc::new(Mutex::new(Published::default()));
@@ -171,7 +172,7 @@ impl UpdaterService {
         });
         let init_ok = jobs.send(Job::Init(make)).is_ok();
         let snapshot = Snapshot { state: machine::view(&state), progress: None, staging: None, version: version.to_owned(), channel };
-        let mut service = UpdaterService { state, snapshot, revision: 0, progress_revision: 0, apply_error: None, platform: OnceCell::new(), jobs, messages, progress, observed, wakers, stopped, next: 0, own: HashSet::new(), answers: HashMap::new(), auto_check: AutoCheckState::default(), stage_backoff: StageBackoff::Ready, quit: false };
+        let mut service = UpdaterService { state, snapshot, revision: 0, progress_revision: 0, apply_error: None, platform: OnceCell::new(), jobs, messages, progress, observed, wakers, stopped, next: 0, own: HashSet::new(), answers: HashMap::new(), build_channel: BuildChannel::parse(build_channel), auto_check: AutoCheckState::default(), stage_backoff: StageBackoff::Ready, quit: false };
         if !init_ok {
             eprintln!("updater: failed to enqueue initialization on task queue");
             service.dispatch(Event::Unavailable);
@@ -303,7 +304,7 @@ impl UpdaterService {
                 }
                 Ok(Message::Tick) => {
                     if super::auto_check_enabled() {
-                        let ready_refresh = ready_refresh_interval(&self.snapshot.channel);
+                        let ready_refresh = self.build_channel.ready_refresh_interval();
                         if self.auto_check.step(AutoCheckEvent::Tick { now: Instant::now(), ready_refresh }) == AutoCheckEffect::CheckNow {
                             self.start_scheduled_check();
                         }

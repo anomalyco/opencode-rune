@@ -171,7 +171,8 @@ impl Platform for Mac {
             let st = slot.as_ref()?;
             Some((st.version.clone(), st.sha256.clone(), st.app.clone()))
         });
-        if let Some((_, sha256, app)) = &in_mem
+        if let Some((version, sha256, app)) = &in_mem
+            && version == &found.version
             && found.matches_sha256(sha256)
             && app.exists()
         {
@@ -180,11 +181,13 @@ impl Platform for Mac {
         let mut persisted_base: Option<(String, String, PathBuf)> = None;
         if let Some(r) = read_staged_receipt(&self.engine.facts.updates) {
             let ready_dir = self.engine.facts.updates.join(&r.dir);
-            if let Ok(app) = find_app_bundle(&ready_dir.join("unpacked"))
-                && file_id(&app.join(&self.exe_rel)) == Some((r.exe_dev, r.exe_ino))
-                && verify_bundle(&app, &self.bundle.id, self.check_team.as_deref(), false).is_ok()
-            {
-                if found.matches_sha256(&r.sha256) {
+            let verified_app = find_app_bundle(&ready_dir.join("unpacked")).ok().filter(|app| {
+                file_id(&app.join(&self.exe_rel)) == Some((r.exe_dev, r.exe_ino))
+                    && verify_bundle(app, &self.bundle.id, self.check_team.as_deref(), self.check_gatekeeper).is_ok()
+                    && bundle_info(app).is_ok_and(|info| info.version == r.version)
+            });
+            match verified_app {
+                Some(app) if found.matches_sha256(&r.sha256) && r.version == found.version => {
                     let adopted = Staged { version: found.version.clone(), dir: ready_dir.clone(), app, sha256: r.sha256 };
                     let prev = self.staged.lock().ok().and_then(|mut slot| slot.replace(adopted));
                     if let Some(prev) = prev && prev.dir != ready_dir {
@@ -193,7 +196,13 @@ impl Platform for Mac {
                     eprintln!("updater: reused persisted staged bundle {}", found.version);
                     return Ok(());
                 }
-                persisted_base = Some((r.sha256, r.version, app));
+                Some(app) if !found.matches_sha256(&r.sha256) => {
+                    persisted_base = Some((r.sha256, r.version, app));
+                }
+                _ => {
+                    clear_staged_receipt(&self.engine.facts.updates);
+                    std::fs::remove_dir_all(&ready_dir).ok();
+                }
             }
         }
         let preferred_base = in_mem
@@ -371,6 +380,7 @@ impl Mac {
         std::fs::create_dir_all(&dir).map_err(|e| format!("could not create stage dir: {e}"))?;
         let ready_name = format!("ready-{}-{pid}-{seq}", target.sha256);
         let ready_dir = root.join(&ready_name);
+        let mut promoted = false;
         let result = (|| {
             let unpacked = dir.join("unpacked");
             std::fs::create_dir_all(&unpacked).map_err(|e| format!("could not create unpack dir: {e}"))?;
@@ -384,12 +394,17 @@ impl Mac {
                 return Err(format!("could not promote staged bundle: {} already exists", ready_dir.display()));
             }
             std::fs::rename(&dir, &ready_dir).map_err(|e| format!("could not promote staged bundle: {e}"))?;
+            promoted = true;
             let ready_app = ready_dir.join(app_rel);
-            write_staged_receipt(root, &ready_name, &ready_app.join(&self.exe_rel), version, &target.sha256);
+            write_staged_receipt(root, &ready_name, &ready_app.join(&self.exe_rel), version, &target.sha256)?;
             Ok(Staged { version: version.to_owned(), dir: ready_dir.clone(), app: ready_app, sha256: target.sha256.clone() })
         })();
         if result.is_err() {
-            std::fs::remove_dir_all(&dir).ok();
+            if promoted {
+                std::fs::remove_dir_all(&ready_dir).ok();
+            } else {
+                std::fs::remove_dir_all(&dir).ok();
+            }
         }
         result
     }

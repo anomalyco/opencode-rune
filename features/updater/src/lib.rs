@@ -485,7 +485,7 @@ fn attach_service(s: &mut dyn UpdaterHost) {
             service
         }
         None => {
-            let service = Rc::new(RefCell::new(UpdaterService::start(Box::new(make_platform), build_version(), feed::feed_channel(), waker)));
+            let service = Rc::new(RefCell::new(UpdaterService::start(Box::new(make_platform), build_version(), feed::feed_channel(), build_channel(), waker)));
             SHARED.with(|shared| *shared.borrow_mut() = Some(service.clone()));
             service
         }

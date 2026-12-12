@@ -116,18 +116,18 @@ pub(super) fn file_id(path: &Path) -> Option<(u64, u64)> {
     Some((meta.dev(), meta.ino()))
 }
 
-fn write_json_atomic(updates: &Path, filename: &str, tmp_prefix: &str, bytes: &[u8]) {
-    if std::fs::create_dir_all(updates).is_err() {
-        return;
-    }
+fn write_json_atomic(updates: &Path, filename: &str, tmp_prefix: &str, bytes: &[u8]) -> Result<(), String> {
+    std::fs::create_dir_all(updates).map_err(|e| format!("could not create update dir: {e}"))?;
     let tmp = updates.join(format!("{tmp_prefix}-{}", std::process::id()));
-    if std::fs::write(&tmp, bytes).is_ok() {
-        if std::fs::rename(&tmp, updates.join(filename)).is_err() {
-            std::fs::remove_file(&tmp).ok();
-        }
-    } else {
+    if let Err(e) = std::fs::write(&tmp, bytes) {
         std::fs::remove_file(&tmp).ok();
+        return Err(format!("could not write {filename}: {e}"));
     }
+    if let Err(e) = std::fs::rename(&tmp, updates.join(filename)) {
+        std::fs::remove_file(&tmp).ok();
+        return Err(format!("could not persist {filename}: {e}"));
+    }
+    Ok(())
 }
 
 pub(super) fn read_staged_receipt(updates: &Path) -> Option<StagedBundle> {
@@ -136,18 +136,17 @@ pub(super) fn read_staged_receipt(updates: &Path) -> Option<StagedBundle> {
     (r.sha256.len() == 64 && is_valid_ready_dir_name(&r.dir, &r.sha256)).then_some(r)
 }
 
-pub(super) fn write_staged_receipt(updates: &Path, dir_name: &str, exe: &Path, version: &str, sha256: &str) {
-    let Some((exe_dev, exe_ino)) = file_id(exe) else { return };
-    let Ok(json) = serde_json::to_vec(&StagedBundle {
+pub(super) fn write_staged_receipt(updates: &Path, dir_name: &str, exe: &Path, version: &str, sha256: &str) -> Result<(), String> {
+    let (exe_dev, exe_ino) = file_id(exe).ok_or_else(|| format!("could not inspect staged executable {}", exe.display()))?;
+    let json = serde_json::to_vec(&StagedBundle {
         version: version.to_owned(),
         sha256: sha256.to_owned(),
         dir: dir_name.to_owned(),
         exe_dev,
         exe_ino,
-    }) else {
-        return;
-    };
-    write_json_atomic(updates, STAGED_RECEIPT, "staged-bundle.tmp", &json);
+    })
+    .map_err(|e| format!("could not encode {STAGED_RECEIPT}: {e}"))?;
+    write_json_atomic(updates, STAGED_RECEIPT, "staged-bundle.tmp", &json)
 }
 
 pub(super) fn clear_staged_receipt(updates: &Path) {
@@ -181,5 +180,7 @@ pub(super) fn write_installed_receipt(updates: &Path, placed_exe: &Path, version
     let Ok(json) = serde_json::to_vec(&InstalledBundle { version: version.to_owned(), sha256: sha256.to_owned(), dev, ino }) else {
         return;
     };
-    write_json_atomic(updates, INSTALLED_RECEIPT, "installed-bundle.tmp", &json);
+    if let Err(e) = write_json_atomic(updates, INSTALLED_RECEIPT, "installed-bundle.tmp", &json) {
+        eprintln!("updater: {e}");
+    }
 }
