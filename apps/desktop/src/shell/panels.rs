@@ -473,17 +473,36 @@ impl App {
                 && matches!(side.empty_span, EmptySpan::Outside)
         };
         let clean = self.kernel.slots.untracked(&fast_keys::PANELS_POLL_CLEAN);
+        let mut pre_static_key: Option<u64> = None;
+        let mut pre_fk: Option<fast_keys::PanelsPollFastKey> = None;
         if self.active_session_id().is_some() && side_quiet(self) {
-            if clean.has_visits() && clean.revisit(fast_keys::static_strip_key(self)) {
-                return false;
+            if clean.has_visits() {
+                let sk = fast_keys::static_strip_key(self);
+                if clean.revisit(sk) {
+                    return false;
+                }
+                pre_static_key = Some(sk);
             }
             if let Some((previous, generation)) = clean.current.get()
                 && self.kernel.slots.untracked(&SIDE).resolved_gen() == generation
-                && fast_keys::capture_panels_poll_fast_key(self) == previous
             {
-                return false;
+                let fk = fast_keys::capture_panels_poll_fast_key(self);
+                if fk == previous {
+                    return false;
+                }
+                pre_fk = Some(fk);
             }
         }
+        let pre_guard = (pre_fk.is_some() || pre_static_key.is_some()).then(|| {
+            (
+                rune::tracked::current_mutation_epoch(),
+                crate::plugin_host::epoch(),
+                crate::plugin_host::contrib::epoch(),
+                crate::plugin_host::services::store::generation(),
+                crate::plugin_host::console::version(),
+                self.kernel.slots.untracked(&SIDE).resolved_gen(),
+            )
+        });
         struct Guard(PollSurfaces);
         impl Drop for Guard {
             fn drop(&mut self) {
@@ -496,9 +515,17 @@ impl App {
             match self.panel_session_id() {
                 None => None,
                 Some(sid) => {
-                    let after_fk = fast_keys::capture_panels_poll_fast_key(self);
+                    let post_unchanged = pre_guard.is_some_and(|(tr, pe, ce, sg, cv, rg)| {
+                        rune::tracked::current_mutation_epoch() == tr
+                            && crate::plugin_host::epoch() == pe
+                            && crate::plugin_host::contrib::epoch() == ce
+                            && crate::plugin_host::services::store::generation() == sg
+                            && crate::plugin_host::console::version() == cv
+                            && self.kernel.slots.untracked(&SIDE).resolved_gen() == rg
+                    });
                     let side = self.kernel.slots.untracked(&SIDE);
                     let tabs = side.sessions.get(sid).map(|s| &s.tab_state);
+                    let has_all_tabs = tabs.is_some_and(|s| !s.tabs.all.is_empty());
                     let empty = tabs.is_none_or(|s| {
                         let t = &s.tabs;
                         t.all.is_empty()
@@ -508,24 +535,36 @@ impl App {
                             && s.preview.is_none()
                     });
                     let closed_empty = empty && !side_stored_open(self);
-                    let checked = self
+                    let cached_stamp = self
                         .kernel
                         .slots
                         .untracked(&fast_keys::PANEL_TABS_STAMP)
                         .0
-                        .get()
-                        .filter(|c| {
-                            c.fast_key == after_fk && tabs.is_some_and(|s| !s.tabs.all.is_empty())
-                        });
-                    let can_cache = closed_empty || checked.is_some();
-                    if closed_empty || checked.is_some_and(|c| c.static_strip) {
-                        self.kernel
-                            .slots
-                            .untracked(&fast_keys::PANELS_POLL_CLEAN)
-                            .remember(fast_keys::static_strip_key(self));
+                        .get();
+                    if !closed_empty && (!has_all_tabs || cached_stamp.is_none()) {
+                        None
+                    } else {
+                        let after_fk = match pre_fk {
+                            Some(fk) if post_unchanged => fk,
+                            _ => fast_keys::capture_panels_poll_fast_key(self),
+                        };
+                        let checked = cached_stamp.filter(|c| c.fast_key == after_fk && has_all_tabs);
+                        let can_cache = closed_empty || checked.is_some();
+                        if closed_empty || checked.is_some_and(|c| c.static_strip) {
+                            let sk = match pre_static_key {
+                                Some(sk) if post_unchanged => sk,
+                                _ => fast_keys::static_strip_key(self),
+                            };
+                            self.kernel
+                                .slots
+                                .untracked(&fast_keys::PANELS_POLL_CLEAN)
+                                .remember(sk);
+                        }
+                        can_cache.then_some((
+                            after_fk,
+                            self.kernel.slots.untracked(&SIDE).resolved_gen(),
+                        ))
                     }
-                    can_cache
-                        .then_some((after_fk, self.kernel.slots.untracked(&SIDE).resolved_gen()))
                 }
             }
         } else {
