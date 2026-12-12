@@ -138,9 +138,8 @@ pub fn first_saved() -> Window {
     Window::new(ids.swap_remove(0), fresh)
 }
 
-/// Deterministic 64-bit FNV-1a hash of `bytes` for stable per-server browser window IDs.
-#[cfg(target_arch = "wasm32")]
-fn fnv1a_64(bytes: &[u8]) -> u64 {
+/// Deterministic 64-bit FNV-1a hash of `bytes` for stable per-server browser window and cache keys.
+pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
     const OFFSET_BASIS: u64 = 0xcbf29ce484222325;
     const PRIME: u64 = 0x100000001b3;
     let mut hash = OFFSET_BASIS;

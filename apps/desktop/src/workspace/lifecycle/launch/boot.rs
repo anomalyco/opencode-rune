@@ -253,26 +253,31 @@ const TIER0_READS: [&str; 3] = ["/api/project", opencode_kit::client::SESSION_IN
 #[cfg(not(target_arch = "wasm32"))]
 const TIER1_TELEMETRY_PATHS: [&str; 4] = ["/api/provider", "/api/config", "/api/model", "/api/agent"];
 
-/// True while `boot.js`'s pre-started API map (`window.opencodeStarted`) is still on `window`
-/// before adoption (set only once `/api/info` returned `200 OK`).
+/// True when `boot.js` stashed a settled 2xx `${base}/api/info` entry in `window.opencodeStarted`
+/// (before adoption) matching `server`'s auth header, keeping offline setup cards clean.
 #[cfg(target_arch = "wasm32")]
-fn has_page_started() -> bool {
+fn has_verified_info(server: &Server) -> bool {
     use wasm_bindgen::{JsCast, JsValue};
     let Some(window) = web_sys::window() else { return false };
-    js_sys::Reflect::get(&window, &JsValue::from_str("opencodeStarted")).ok().and_then(|v| v.dyn_into::<js_sys::Map>().ok()).is_some()
+    let Some(map) = js_sys::Reflect::get(&window, &JsValue::from_str("opencodeStarted")).ok().and_then(|v| v.dyn_into::<js_sys::Map>().ok()) else { return false };
+    let url = format!("{}/api/info", server.base.trim_end_matches('/'));
+    let entry = map.get(&JsValue::from_str(&url));
+    if !entry.is_object() { return false; }
+    let want_auth = server.auth_header().unwrap_or("");
+    if !js_sys::Reflect::get(&entry, &JsValue::from_str("auth")).ok().and_then(|v| v.as_string()).is_some_and(|a| a == want_auth) { return false; }
+    let Some(done) = js_sys::Reflect::get(&entry, &JsValue::from_str("done")).ok().filter(JsValue::is_object) else { return false };
+    let status = js_sys::Reflect::get(&done, &JsValue::from_str("status")).ok().and_then(|v| v.as_f64()).unwrap_or(0.0);
+    (200.0..300.0).contains(&status)
 }
 
-/// The page, as it starts: the browser asks for Tier-0 reads (plus any `?session=` newest page)
-/// while the module starts and draws its first frame, and `on_ready`'s reads take up the answers.
+/// The page, as it starts: adopts `window.opencodeStarted` (including any `boot.js` `?session=`
+/// prefetch carrying `X-OpenCode-Capabilities: experimental-media-uri`) and ensures Tier-0 GETs
+/// are in flight while the module starts and draws its first frame.
 #[cfg(target_arch = "wasm32")]
 pub fn start_first_reads() {
-    if has_page_started() { REACHED.store(true, Ordering::Relaxed); }
     let server = initial_server();
-    let session_page = crate::arg("--session").and_then(|raw| crate::switcher::parse_session_id(&raw).map(newest_page));
-    let mut paths: Vec<&str> = Vec::with_capacity(TIER0_READS.len() + usize::from(session_page.is_some()));
-    paths.extend_from_slice(&TIER0_READS);
-    if let Some(page) = session_page.as_deref() { paths.push(page); }
-    server.start_gets(&paths);
+    if has_verified_info(&server) { REACHED.store(true, Ordering::Relaxed); }
+    server.start_gets(&TIER0_READS);
 }
 
 /// The first reads: Tier-0 projects, zero-DOM sessions, and running map, plus optional Tier-1
@@ -309,10 +314,14 @@ impl First {
         let (projects, sessions, active, tier1) = {
             let _ = include_tier1;
             // A page started Tier-0 reads with itself (`start_first_reads`); a retry starts them here.
-            // Never call `server.forget_gets()` on failures so prefetched `?session=` pages survive.
+            // On failure, pop only the remaining Tier-0 entries via zero-timeout reads so stale
+            // errors never linger across retries while `?session=` `/message` prefetches stay intact.
             server.start_gets(&TIER0_READS);
-            let projects = get(projects_path).map_err(|e| e.to_string())?;
-            let sessions = optional_index(get_sessions(sessions_path))?;
+            let drop_started = |paths: &[&str]| {
+                for path in paths { let _ = server.get_json_within_with(path, Duration::ZERO, |_| Ok(())); }
+            };
+            let projects = get(projects_path).map_err(|e| { drop_started(&[sessions_path, active_path]); e.to_string() })?;
+            let sessions = optional_index(get_sessions(sessions_path)).inspect_err(|_| drop_started(&[active_path]))?;
             let active = optional_index(get(active_path))?;
             (projects, sessions, active, None)
         };
@@ -369,10 +378,11 @@ pub struct Ready {
 fn newest_page(id: &str) -> String { format!("/api/session/{id}/message?limit={}&order=desc", session_pages::LATEST) }
 
 /// Asks `server` for the restored session's newest page (`page`, its path) without waiting for
-/// it. On `wasm32`, starts the GET via `server.start_gets` so `Pages::live` adopts it in 0 ms.
+/// it. On `wasm32`, `Pages::live` reads with `X-OpenCode-Capabilities: experimental-media-uri`
+/// (or adopts `boot.js`'s `?session=` prefetch), so headerless `start_gets` is never used here.
 fn ask_page(server: &Server, page: Option<String>) -> Option<session_pages::Early> {
     #[cfg(target_arch = "wasm32")]
-    { if let Some(path) = page.as_deref() { server.start_gets(&[path]); } None }
+    { let _ = (server, page); None }
     #[cfg(not(target_arch = "wasm32"))]
     page.and_then(|path| session_pages::Early::ask(server, path))
 }
@@ -729,13 +739,14 @@ pub(super) fn connect(s: &mut App, tx: &mut Tx) {
     // `--session <id or title words>` opens a session of the app's own server at start; in a
     // browser, of the page's server (`?session=`, the address a session's page has).
     if let Some(raw) = arg("--session").filter(|_| cfg!(target_arch = "wasm32") || active_srv.is_sidecar()) {
+        let already = |id: &str| matches!(&*s.route, Route::Session { id: cur, server } if cur == id && *server == active_srv);
         let q = raw.to_lowercase();
         let found = s.sessions.iter().find(|x| x.id == raw)
             .or_else(|| s.sessions.iter().find(|x| x.title.to_lowercase().contains(&q)))
             .map(|x| x.id.clone());
         if let Some(id) = found {
-            s.open(&id, tx);
-        } else if let Some(id) = crate::switcher::parse_session_id(&raw).map(str::to_owned) {
+            if !already(&id) { s.open(&id, tx); }
+        } else if let Some(id) = crate::switcher::parse_session_id(&raw).map(str::to_owned) && !already(&id) {
             if let Source::Live { requests: Some(r), .. } = &*s.source { r.send(Request::Lookup(id.clone())).ok(); }
             s.open(&id, tx);
         }

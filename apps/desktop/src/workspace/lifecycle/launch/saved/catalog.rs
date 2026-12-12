@@ -37,8 +37,9 @@ pub(crate) fn restore(s: &mut App) {
         return;
     }
     let crate::Source::Live { server, .. } = &*s.source else { return };
-    let Some(saved) = crate::storage::json(GLOBAL, KEY)
-        .filter(|v| v["v"].as_u64() == Some(VERSION) && v["server"].as_str() == Some(server.base.as_str()))
+    let (storage_key, server_id) = super::scope(&server.base, KEY);
+    let Some(saved) = crate::storage::json(GLOBAL, &storage_key)
+        .filter(|v| v["v"].as_u64() == Some(VERSION) && v["server"].as_str() == Some(server_id.as_str()))
     else {
         return;
     };
@@ -120,7 +121,8 @@ pub(crate) fn save(s: &App) {
         .iter()
         .map(|m| json!({ "type": "document", "info": { "model": { "providerID": m.provider, "model": m.id, "variant": m.variant } } }))
         .collect();
-    let value = json!({ "v": VERSION, "server": server.base.as_str(), "providers": providers, "config": config, "models": models, "agents": agents });
+    let (storage_key, server_id) = super::scope(&server.base, KEY);
+    let value = json!({ "v": VERSION, "server": server_id.as_str(), "providers": providers, "config": config, "models": models, "agents": agents });
     // An unchanged catalog writes nothing (`storage::set`).
-    crate::storage::set_json(GLOBAL, KEY, &value);
+    crate::storage::set_json(GLOBAL, &storage_key, &value);
 }

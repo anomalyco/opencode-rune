@@ -318,4 +318,23 @@ pub(crate) fn apply(host: &mut dyn ConnectHost, reply: PickerReadReply, tx: &mut
         if !projected { tx.instant(); }
         crate::catalogs_changed(host, tx);
     }
+    // Home's provider tip (`home::tip`) waits on default-location integrations when only free
+    // OpenCode models are present; deferred launches skip boot-time `sync_catalogs`, so fetch
+    // `/api/integration` lazily once `Models` lands with no non-free models.
+    if landed
+        && list == PickerList::Models
+        && host.server_connected()
+        && !host.models().iter().any(|m| m.provider() != "opencode" || !m.free())
+    {
+        let server = host.server_key();
+        let targets: &[&str] = if slot.is_empty() { &[""] } else { &[slot, ""] };
+        for &target in targets {
+            let loc = (!target.is_empty()).then_some(target);
+            if !host.catalogs().has_exact_integrations(&server, loc)
+                && host.picker_reads().catalog(PickerList::Integrations).needs_ensure(target, false)
+            {
+                step_and_run(host, PickerList::Integrations, CatalogEvent::Ensure { dir: target, force_retry: false }, None, Some(tx));
+            }
+        }
+    }
 }

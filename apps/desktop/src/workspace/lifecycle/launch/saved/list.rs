@@ -59,8 +59,9 @@ pub(crate) fn restore(s: &mut App) -> bool {
     }
     let crate::Source::Live { server, .. } = &*s.source else { return false };
     let server_base = server.base.clone();
-    let Some(saved) = crate::storage::json(GLOBAL, KEY)
-        .filter(|v| v["v"].as_u64() == Some(VERSION) && v["server"].as_str() == Some(server_base.as_str()))
+    let (storage_key, server_id) = super::scope(&server_base, KEY);
+    let Some(saved) = crate::storage::json(GLOBAL, &storage_key)
+        .filter(|v| v["v"].as_u64() == Some(VERSION) && v["server"].as_str() == Some(server_id.as_str()))
     else {
         return false;
     };
@@ -105,9 +106,10 @@ pub(crate) fn save(s: &App) {
         return;
     }
     let projects: Vec<Value> = s.projects.iter().map(project_json).collect();
-    let value = json!({ "v": VERSION, "server": server.base.as_str(), "projects": projects, "sessions": sessions });
+    let (storage_key, server_id) = super::scope(&server.base, KEY);
+    let value = json!({ "v": VERSION, "server": server_id.as_str(), "projects": projects, "sessions": sessions });
     // An unchanged list writes nothing (`storage::set`).
-    crate::storage::set_json(GLOBAL, KEY, &value);
+    crate::storage::set_json(GLOBAL, &storage_key, &value);
 }
 
 /// A session as the server lists it (`opencode_kit::model::parse_session` reads it back).
