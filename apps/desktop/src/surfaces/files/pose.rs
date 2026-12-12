@@ -335,6 +335,27 @@ pub(super) fn code_pose_layer_id(
     ))
 }
 
+/// Whether the narrow Files view currently owns this window's slot 7 `PoseOnly` scroll layer
+/// (a certified HTML preview or wrapped source document).
+pub(crate) fn narrow_owns_pose(app: &App) -> bool {
+    if !app.narrow() || app.settings_open() || !app.narrow_view().starts_with("file") {
+        return false;
+    }
+    let side = app.kernel.slots.untracked(&crate::panels::SIDE);
+    let Some(reg) = crate::panels::peek_resolved_side_region(side) else {
+        return false;
+    };
+    let sid = reg.view_session.as_str();
+    let Some(path) = narrow_files_selected(app, sid) else {
+        return false;
+    };
+    if certified_html_page(app, sid, &path).is_some() {
+        return true;
+    }
+    rune::Tracked::untracked(&app.plugins).is_builtin_plugin("file")
+        && certified_narrow_code(app, sid, &path).is_some()
+}
+
 /// Narrow `Dep::Files` stamp (`0` unless the narrow Files view's selected source file in `sid` is
 /// the certified slot 7 owner), so a change of owner or of its pose key rebuilds the view before a
 /// stale layer could replay.

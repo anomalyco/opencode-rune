@@ -464,23 +464,20 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
     // side insets the frame reaches the screen's edge and the page (`panel`) sits inside them.
     let surface = |frame: El| {
         let frame = frame.grow(1.0).shrink().min_w(0.0).min_h(0.0).ml(panel_inset_x).mt(chrome().top()).mr(panel_inset_x).mb(panel_mb)
-            .fill(p.bg_base).elevate(p.raised).clip_soft(0.0);
+            .fill(p.bg_base).elevate(p.raised);
         let frame = if panel_bleed_bottom { frame.corners([10.0, 10.0, 0.0, 0.0]) } else { frame.radius(10.0) };
         if switching { frame.motion(GLIDE).raise() } else { frame.motion(crate::panels::view::SIDE_SPRING).motion_snaps() }
     };
-    let page = col()
-        .key("panel")
-        .role("main")
-        .on_background_press(|s: &mut App| {
-            let side = s.kernel.slots.get_mut(&crate::panels::SIDE);
-            side.focus.blur();
-            side.menu.close();
-        })
-        // Files dropped anywhere on the page attach, as in Desktop; a timeline image
-        // dragged out of the page attaches only on the composer.
-        .on_drop_files(crate::dropzone::drop)
-        .accepts_files(|path| !session_view::images::drag::is_own(path))
-        .on_drop_hover(crate::dropzone::hover)
+    let top_r = if !s.narrow() && !s.settings_open() && session::pose::timeline_owns_pose(s).is_some() { 0.0 } else { 10.0 };
+    let bottom_switcher_shown = chrome().bottom && kb <= 0.0 && !opencode_ui::style::keyboard_resizes_viewport();
+    let bot_r = if panel_bleed_bottom || (!bottom_switcher_shown && crate::surfaces::files::narrow_owns_pose(s)) { 0.0 } else { 10.0 };
+    let panel_body = col()
+        .key("panel-body")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .clip_corners([top_r, top_r, bot_r, bot_r])
         .child(if s.settings_open() { settings_region(s, p, settings_sz) } else { match &*s.route {
             Route::Home => home_region(
                 s,
@@ -499,6 +496,20 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
             Route::Draft(_) => draft_region(s, p, panel_sz),
         } })
         .child(crate::dropzone::overlay(s, p, panel_sz));
+    let page = col()
+        .key("panel")
+        .role("main")
+        .on_background_press(|s: &mut App| {
+            let side = s.kernel.slots.get_mut(&crate::panels::SIDE);
+            side.focus.blur();
+            side.menu.close();
+        })
+        // Files dropped anywhere on the page attach, as in Desktop; a timeline image
+        // dragged out of the page attaches only on the composer.
+        .on_drop_files(crate::dropzone::drop)
+        .accepts_files(|path| !session_view::images::drag::is_own(path))
+        .on_drop_hover(crate::dropzone::hover)
+        .child(panel_body);
     let panel = if inset_l + inset_r + inset_b > 0.0 {
         surface(col().key("panel-frame").pl(inset_l).pr(inset_r).pb(panel_pb)).child(page.grow(1.0).w_full().min_h(0.0))
     } else {
