@@ -72,6 +72,7 @@ struct FlagsPollStamp {
     flags_slot: (u64, u64),
     shows_sidebar: bool,
     settings_open: bool,
+    free_limit_active: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -436,6 +437,7 @@ pub(crate) fn poll(s: &mut App, tx: &mut rune::Tx) -> bool {
     }
     let shows_sidebar = s.shows_sidebar();
     let settings_open = s.settings_open();
+    let free_limit_active = crate::free_limit::is_active_untracked(s);
     let stamp = FlagsPollStamp {
         source: (rune::Tracked::id(&s.source), rune::Tracked::version(&s.source)),
         checkout: (rune::Tracked::id(s.checkout.tracked()), rune::Tracked::version(s.checkout.tracked())),
@@ -446,6 +448,7 @@ pub(crate) fn poll(s: &mut App, tx: &mut rune::Tx) -> bool {
         flags_slot: (s.kernel.slots.cell_id(&FLAGS), s.kernel.slots.version(&FLAGS)),
         shows_sidebar,
         settings_open,
+        free_limit_active,
     };
     let now = *s.clock;
     if let Some(cached) = s.kernel.slots.untracked(&FLAGS).poll_stamp.get()
@@ -457,7 +460,7 @@ pub(crate) fn poll(s: &mut App, tx: &mut rune::Tx) -> bool {
     let finish = |s: &App, mut stamp: FlagsPollStamp, check_shown: bool| {
         let store = s.kernel.slots.untracked(&FLAGS);
         let srv = crate::servers::runtime::active(s);
-        let default_due = (stamp.shows_sidebar || stamp.settings_open)
+        let default_due = (stamp.shows_sidebar || stamp.settings_open || stamp.free_limit_active)
             .then(|| store.retry_due(srv, None))
             .flatten();
         let shown_due = check_shown
@@ -475,8 +478,8 @@ pub(crate) fn poll(s: &mut App, tx: &mut rune::Tx) -> bool {
         store.poll_stamp.set(Some(FlagsPollCache { stamp, retry_due }));
     };
     let server = crate::servers::runtime::active(s).clone();
-    if shows_sidebar {
-        // Sidebar multi-select reads default-location flags (`createSidebarMultiSelectEnabled`).
+    if shows_sidebar || free_limit_active {
+        // Sidebar multi-select and the free-limit Go onboarding entry read default-location flags.
         apply(s, Event::EnsureDefault(server.clone()), Some(tx));
     }
     if settings_open {
@@ -767,6 +770,12 @@ pub(crate) fn prune_maintenance(s: &mut App, keep_servers: &[ServerKey], live_di
     if s.kernel.slots.try_untracked(&FLAGS).is_some_and(|st| st.has_prunable(keep_servers, live_dirs)) {
         let _ = s.kernel.slots.get_mut(&FLAGS).prune_dead(keep_servers, live_dirs);
     }
+}
+
+/// The server's experimental `go_onboarding` flag at the active server's default location
+/// (`useServerFlag("go_onboarding")`, `packages/app/src/session/composer/free-limit-panel.tsx`).
+pub(crate) fn go_onboarding(s: &App) -> bool {
+    server_flag_state(s, crate::servers::runtime::active(s), "go_onboarding") == Some(true)
 }
 
 /// The server's opt-in `env_secrets` flag at the active composer's workspace directory
