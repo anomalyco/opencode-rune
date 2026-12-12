@@ -39,7 +39,16 @@ pub(crate) const COPY_BYTE_BUDGET: usize = 256 * 1024;
 pub(crate) enum Copying {
     #[default]
     Idle,
-    Running { next: Source, done: usize, hash: DefaultHasher },
+    Running {
+        session: String,
+        flags: u8,
+        structural_rev: u64,
+        first_id: Option<String>,
+        last_copied_id: Option<String>,
+        next: Source,
+        done: usize,
+        hash: DefaultHasher,
+    },
     Done(Source),
 }
 
@@ -118,6 +127,12 @@ fn sync_session(s: &mut dyn FindHost) -> Option<String> {
     if s.find().open().is_some_and(|o| o.session != id) {
         let f = s.find_mut();
         f.matcher.cancel();
+        if let Some(open) = f.open_mut() {
+            let prev_copy = std::mem::take(&mut open.copying);
+            if !matches!(prev_copy, Copying::Idle) {
+                retire(prev_copy);
+            }
+        }
         for effect in f.state.step(Event::SessionChanged { session: &id }) {
             match effect {
                 Effect::RetireAnswer(answer) => retire(answer),
@@ -324,9 +339,32 @@ fn copy_rows(s: &dyn FindHost, current: &str, key: &CopyKey, copying: Copying, l
         return Copying::Idle;
     };
     let shown = key.2.min(t.messages.len());
+    let cur_flags = u8::from(live) << 2 | u8::from(outlines) << 1 | u8::from(user_md);
+    let cur_rev = t.structural_rev();
+    let cur_first = t.messages.first().map(Message::id);
     let (mut next, mut done, mut hash) = match copying {
-        Copying::Running { next, done, hash } => (next, done, hash),
-        _ => {
+        Copying::Running {
+            session,
+            flags,
+            structural_rev,
+            first_id,
+            last_copied_id,
+            next,
+            done,
+            hash,
+        } if session == current
+            && flags == cur_flags
+            && structural_rev == cur_rev
+            && done <= shown
+            && first_id.as_deref() == cur_first
+            && (done == 0 || last_copied_id.as_deref() == t.messages.get(done - 1).map(Message::id)) =>
+        {
+            (next, done, hash)
+        }
+        other => {
+            if !matches!(other, Copying::Idle) {
+                retire(other);
+            }
             let mut hash = DefaultHasher::new();
             (live, outlines, user_md).hash(&mut hash);
             (Source::new(0), 0, hash)
@@ -373,7 +411,17 @@ fn copy_rows(s: &dyn FindHost, current: &str, key: &CopyKey, copying: Copying, l
         done += 1;
     }
     if done < shown {
-        return Copying::Running { next, done, hash };
+        let last_copied_id = done.checked_sub(1).and_then(|i| t.messages.get(i)).map(|m| m.id().to_owned());
+        return Copying::Running {
+            session: current.to_owned(),
+            flags: cur_flags,
+            structural_rev: cur_rev,
+            first_id: cur_first.map(str::to_owned),
+            last_copied_id,
+            next,
+            done,
+            hash,
+        };
     }
     next.len().hash(&mut hash);
     next.shape = hash.finish().max(1);

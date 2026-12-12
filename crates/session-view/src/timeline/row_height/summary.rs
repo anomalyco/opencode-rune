@@ -325,12 +325,24 @@ struct UserEstSlot {
     id: Box<str>,
     len: usize,
     content_sig: u64,
+    mentions_sig: u64,
     width_px: u32,
     bubble_max_px: u32,
     extras_gen: u64,
     flags: u8,
     populated: bool,
     height: f32,
+}
+
+#[derive(Clone, Copy)]
+struct UserEstKey {
+    len: usize,
+    content_sig: u64,
+    mentions_sig: u64,
+    width_px: u32,
+    bubble_max_px: u32,
+    extras_gen: u64,
+    flags: u8,
 }
 
 struct UserEstCache {
@@ -342,26 +354,16 @@ impl UserEstCache {
         Self { slots: Vec::new() }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn lookup(
-        &self,
-        idx: usize,
-        id: &str,
-        len: usize,
-        content_sig: u64,
-        width_px: u32,
-        bubble_max_px: u32,
-        extras_gen: u64,
-        flags: u8,
-    ) -> Option<Option<f32>> {
+    fn lookup(&self, idx: usize, id: &str, key: UserEstKey) -> Option<Option<f32>> {
         let slot = self.slots.get(idx)?;
         if !slot.populated
-            || slot.len != len
-            || slot.width_px != width_px
-            || slot.bubble_max_px != bubble_max_px
-            || slot.flags != flags
-            || slot.extras_gen != extras_gen
-            || slot.content_sig != content_sig
+            || slot.len != key.len
+            || slot.width_px != key.width_px
+            || slot.bubble_max_px != key.bubble_max_px
+            || slot.flags != key.flags
+            || slot.extras_gen != key.extras_gen
+            || slot.mentions_sig != key.mentions_sig
+            || slot.content_sig != key.content_sig
             || &*slot.id != id
         {
             return None;
@@ -369,31 +371,20 @@ impl UserEstCache {
         Some((slot.height >= MIN_ROW_ESTIMATE).then_some(slot.height))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn insert(
-        &mut self,
-        idx: usize,
-        id: &str,
-        len: usize,
-        content_sig: u64,
-        width_px: u32,
-        bubble_max_px: u32,
-        extras_gen: u64,
-        flags: u8,
-        height: f32,
-    ) -> bool {
+    fn insert(&mut self, idx: usize, id: &str, key: UserEstKey, height: f32) -> bool {
         let need_hook = self.slots.is_empty();
         if need_hook {
             self.slots.resize_with(USER_EST_SLOTS, UserEstSlot::default);
         }
         self.slots[idx] = UserEstSlot {
             id: Box::from(id),
-            len,
-            content_sig,
-            width_px,
-            bubble_max_px,
-            extras_gen,
-            flags,
+            len: key.len,
+            content_sig: key.content_sig,
+            mentions_sig: key.mentions_sig,
+            width_px: key.width_px,
+            bubble_max_px: key.bubble_max_px,
+            extras_gen: key.extras_gen,
+            flags: key.flags,
             populated: true,
             height,
         };
@@ -421,17 +412,26 @@ fn user_content_sig(text: &opencode_kit::model::ProseText) -> u64 {
         return text.content_hash();
     }
     let Some(s) = text.as_live_str() else { return 0 };
-    let b = s.as_bytes();
     let mut h = FxHasher::default();
-    b.len().hash(&mut h);
-    b[..b.len().min(16)].hash(&mut h);
-    b[b.len().saturating_sub(16)..].hash(&mut h);
+    s.as_bytes().hash(&mut h);
+    h.finish()
+}
+
+fn user_mentions_sig(mentions: &[opencode_kit::mention::UserMention]) -> u64 {
+    if mentions.is_empty() {
+        return 0;
+    }
+    let mut h = FxHasher::default();
+    mentions.len().hash(&mut h);
+    for m in mentions {
+        (m.range.start, m.range.end, m.kind).hash(&mut h);
+    }
     h.finish()
 }
 
 /// Cached conservative lower-bound height estimate for unmeasured `User` prompts, keyed on
-/// `(msg_id, len, width_px, bubble_max, flags, prompt_extras_gen)` so unmeasured prompts are
-/// neither decompressed nor char-wrap re-scanned on row appends.
+/// `(msg_id, len, full content hash, mentions, width_px, bubble_max, flags, prompt_extras_gen)`
+/// so unmeasured prompts are neither decompressed nor char-wrap re-scanned on row appends.
 pub(super) fn cached_user_estimate(
     id: &str,
     text: &opencode_kit::model::ProseText,
@@ -442,23 +442,27 @@ pub(super) fn cached_user_estimate(
     if len == 0 {
         return None;
     }
-    let width_px = col_w.to_bits();
-    let bubble_max_px = crate::style::bubble_max().to_bits();
-    let flags = u8::from(fold_user) | (u8::from(crate::user_markdown::enabled()) << 1);
-    let extras_gen = opencode_kit::model::prompt_extras_generation();
-    let content_sig = user_content_sig(text);
+    let mentions = opencode_kit::mention::user_mentions(id);
+    if !mentions.is_empty() {
+        return None;
+    }
+    let key = UserEstKey {
+        len,
+        content_sig: user_content_sig(text),
+        mentions_sig: user_mentions_sig(&mentions),
+        width_px: col_w.to_bits(),
+        bubble_max_px: crate::style::bubble_max().to_bits(),
+        extras_gen: opencode_kit::model::prompt_extras_generation(),
+        flags: u8::from(fold_user) | (u8::from(crate::user_markdown::enabled()) << 1),
+    };
     let mut h = FxHasher::default();
-    (id, len, width_px, bubble_max_px, flags).hash(&mut h);
+    (id, key.len, key.width_px, key.bubble_max_px, key.flags, key.mentions_sig).hash(&mut h);
     let idx = (h.finish() as usize) & (USER_EST_SLOTS - 1);
-    if let Some(hit) = USER_EST_CACHE.with_borrow(|c| {
-        c.lookup(idx, id, len, content_sig, width_px, bubble_max_px, extras_gen, flags)
-    }) {
+    if let Some(hit) = USER_EST_CACHE.with_borrow(|c| c.lookup(idx, id, key)) {
         return hit;
     }
     let est = text.with_str(|t_str| estimate_user(id, t_str, col_w, fold_user));
-    let need_hook = USER_EST_CACHE.with_borrow_mut(|c| {
-        c.insert(idx, id, len, content_sig, width_px, bubble_max_px, extras_gen, flags, est.unwrap_or(0.0))
-    });
+    let need_hook = USER_EST_CACHE.with_borrow_mut(|c| c.insert(idx, id, key, est.unwrap_or(0.0)));
     if need_hook {
         ensure_rest_hook();
     }

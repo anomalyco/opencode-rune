@@ -67,42 +67,59 @@ struct IndexStamp {
     ptr: usize,
     structural_rev: u64,
     first_sig: u64,
+    mid_sig: u64,
     last_sig: u64,
+    text_msg_sig: u64,
 }
 
 impl IndexStamp {
-    fn capture(messages: &[Message], structural_rev: u64) -> Self {
+    fn capture(messages: &[Message], structural_rev: u64, last_text_msg: Option<usize>) -> Self {
         Self {
             synced: true,
             len: messages.len(),
             ptr: messages.as_ptr() as usize,
             structural_rev,
             first_sig: msg_sig(messages.first()),
+            mid_sig: msg_sig(messages.get(messages.len() / 2)),
             last_sig: msg_sig(messages.last()),
+            text_msg_sig: last_text_msg.map_or(0, |mi| msg_sig(messages.get(mi))),
         }
     }
 
     #[inline]
-    fn matches(&self, messages: &[Message], structural_rev: u64) -> bool {
+    fn matches(&self, messages: &[Message], structural_rev: u64, last_text_msg: Option<usize>) -> bool {
         self.synced
             && self.len == messages.len()
             && self.ptr == messages.as_ptr() as usize
             && self.structural_rev == structural_rev
             && self.first_sig == msg_sig(messages.first())
+            && self.mid_sig == msg_sig(messages.get(messages.len() / 2))
             && self.last_sig == msg_sig(messages.last())
+            && self.text_msg_sig == last_text_msg.map_or(0, |mi| msg_sig(messages.get(mi)))
     }
 }
 
-/// Compact `O(1)` endpoint fingerprint so direct external mutations to `pub messages` (`push`,
-/// `truncate`, `retain`, `splice`, `last_mut` completion toggle) automatically invalidate stale indices.
+/// Compact `O(1)` message fingerprint covering ID, completion/error flags, and assistant `parts`
+/// shape (count + last part length/gen for prose) so direct external edits (`push`, `truncate`,
+/// `retain`, `splice`, `a.parts.push`, or in-place replacements) invalidate stale indices.
 fn msg_sig(m: Option<&Message>) -> u64 {
     let Some(m) = m else { return 0 };
     let mut h = FxHasher::default();
     std::mem::discriminant(m).hash(&mut h);
     m.id().hash(&mut h);
     match m {
-        Message::Assistant(a) => (a.completed.is_none(), a.has_error()).hash(&mut h),
-        Message::Note { failed, .. } => failed.hash(&mut h),
+        Message::Assistant(a) => {
+            (a.completed.is_none(), a.has_error(), a.parts.len()).hash(&mut h);
+            if let Some(last_pi) = a.parts.len().checked_sub(1) {
+                match a.parts.get(last_pi) {
+                    Some(Part::Text { text }) => (0u8, text.len(), a.part_gen(last_pi)).hash(&mut h),
+                    Some(Part::Reasoning { text, .. }) => (1u8, text.len()).hash(&mut h),
+                    Some(Part::Tool(t)) => (2u8, std::mem::discriminant(&t.status)).hash(&mut h),
+                    None => {}
+                }
+            }
+        }
+        Message::Note { failed, step, .. } => (failed, step.parts.len()).hash(&mut h),
         Message::Notice(n) => std::mem::discriminant(&n.kind).hash(&mut h),
         Message::User { .. } | Message::Compaction(_) => {}
     }
@@ -162,6 +179,14 @@ fn prepend_sorted(v: &mut Vec<usize>, prefix: Vec<usize>, added: usize) {
     *v = next;
 }
 
+fn shrink_vec_slack(v: &mut Vec<usize>) {
+    if v.is_empty() {
+        if v.capacity() > 0 { v.shrink_to_fit(); }
+    } else if v.capacity() > v.len().saturating_mul(2).saturating_add(32) {
+        v.shrink_to(v.len().saturating_add(16));
+    }
+}
+
 /// Thread-safe, zero-lock-on-`&mut` sidecar wrapper holding [`TranscriptIndex`].
 /// Clones reset to unsynced (zero allocation) so `Transcript::clone` stays cheap.
 #[derive(Debug, Default)]
@@ -189,13 +214,21 @@ impl IndexCell {
         guard.ensure_synced(messages, structural_rev);
         f(&mut guard)
     }
+
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).heap_bytes()
+    }
 }
 
 #[derive(Debug, Default)]
 pub(super) struct TranscriptIndex {
     stamp: IndexStamp,
     id_to_idx: FxHashMap<Box<str>, usize>,
-    user_shells: FxHashMap<Arc<str>, usize>,
+    /// Tracks whether any duplicate message ID was observed so removals rebuild safely instead of
+    /// dropping a surviving duplicate occurrence.
+    has_duplicate_ids: bool,
+    /// Maps each composer (`!`) shell ID to `(earliest_idx, latest_idx)` in `messages`.
+    user_shells: FxHashMap<Arc<str>, (usize, usize)>,
     user_indices: Vec<usize>,
     turn_boundaries: Vec<usize>,
     idle_indices: Vec<usize>,
@@ -208,11 +241,52 @@ pub(super) struct TranscriptIndex {
 }
 
 impl TranscriptIndex {
-    #[inline] pub(super) fn is_synced(&self, messages: &[Message], structural_rev: u64) -> bool { self.stamp.matches(messages, structural_rev) }
-    #[inline] pub(super) fn ensure_synced(&mut self, messages: &[Message], structural_rev: u64) { if !self.stamp.matches(messages, structural_rev) { self.rebuild(messages, structural_rev); } }
+    #[inline] fn last_text_msg(&self) -> Option<usize> { self.last_text_part.map(|(mi, _)| mi) }
+    #[inline] pub(super) fn invalidate(&mut self) { self.stamp.synced = false; }
+    #[inline] pub(super) fn is_synced(&self, messages: &[Message], structural_rev: u64) -> bool { self.stamp.matches(messages, structural_rev, self.last_text_msg()) }
+    #[inline] pub(super) fn ensure_synced(&mut self, messages: &[Message], structural_rev: u64) { if !self.is_synced(messages, structural_rev) { self.rebuild(messages, structural_rev); } }
+
+    pub(super) fn heap_bytes(&self) -> usize {
+        let id_map = self.id_to_idx.capacity().saturating_mul(size_of::<Box<str>>() + size_of::<usize>() + 1)
+            .saturating_add(self.id_to_idx.keys().fold(0usize, |a, k| a.saturating_add(k.len())));
+        let shell_map = self.user_shells.capacity().saturating_mul(size_of::<Arc<str>>() + size_of::<(usize, usize)>() + 1)
+            .saturating_add(self.user_shells.keys().fold(0usize, |a, k| a.saturating_add(k.len())));
+        let vecs = self.user_indices.capacity()
+            .saturating_add(self.turn_boundaries.capacity())
+            .saturating_add(self.idle_indices.capacity())
+            .saturating_add(self.incomplete_steps.capacity())
+            .saturating_mul(size_of::<usize>());
+        let memos = self.cached_visible_len.as_ref().map_or(0, |(b, _)| b.len())
+            .saturating_add(self.cached_revert_copy.as_ref().map_or(0, |(b, _, _)| b.len()));
+        id_map.saturating_add(shell_map).saturating_add(vecs).saturating_add(memos)
+    }
+
+    fn record_shell(&mut self, sid: &str, idx: usize) {
+        if let Some((first, last)) = self.user_shells.get_mut(sid) {
+            *first = (*first).min(idx);
+            *last = (*last).max(idx);
+        } else {
+            self.user_shells.insert(Arc::from(sid), (idx, idx));
+        }
+    }
+
+    fn rebuild_shells_from_boundaries(&mut self, messages: &[Message]) {
+        self.user_shells.clear();
+        for &mi in &self.turn_boundaries {
+            if let Some(m) = messages.get(mi) && let Some(sid) = user_shell_id(m) {
+                if let Some((first, last)) = self.user_shells.get_mut(sid) {
+                    *first = (*first).min(mi);
+                    *last = (*last).max(mi);
+                } else {
+                    self.user_shells.insert(Arc::from(sid), (mi, mi));
+                }
+            }
+        }
+    }
 
     pub(super) fn rebuild(&mut self, messages: &[Message], structural_rev: u64) {
         self.id_to_idx.clear();
+        self.has_duplicate_ids = false;
         self.user_shells.clear();
         self.user_indices.clear();
         self.turn_boundaries.clear();
@@ -227,14 +301,13 @@ impl TranscriptIndex {
         }
         for (i, m) in messages.iter().enumerate() {
             let id = m.id();
-            if !self.id_to_idx.contains_key(id) { self.id_to_idx.insert(Box::from(id), i); }
+            if self.id_to_idx.contains_key(id) { self.has_duplicate_ids = true; }
+            else { self.id_to_idx.insert(Box::from(id), i); }
             match m {
                 Message::User { .. } => { self.user_indices.push(i); self.turn_boundaries.push(i); }
                 Message::Note { .. } => {
                     self.turn_boundaries.push(i);
-                    if let Some(sid) = user_shell_id(m) && !self.user_shells.contains_key(sid) {
-                        self.user_shells.insert(Arc::from(sid), i);
-                    }
+                    if let Some(sid) = user_shell_id(m) { self.record_shell(sid, i); }
                 }
                 Message::Notice(n) if n.kind == NoticeKind::Idle => self.idle_indices.push(i),
                 Message::Assistant(a) => {
@@ -249,7 +322,7 @@ impl TranscriptIndex {
         }
         self.recompute_prev_turn_text(messages);
         self.shrink_excess();
-        self.stamp = IndexStamp::capture(messages, structural_rev);
+        self.stamp = IndexStamp::capture(messages, structural_rev, self.last_text_msg());
     }
 
     fn recompute_prev_turn_text(&mut self, messages: &[Message]) {
@@ -267,6 +340,10 @@ impl TranscriptIndex {
     fn shrink_excess(&mut self) {
         if self.id_to_idx.capacity() > self.id_to_idx.len().saturating_mul(2).saturating_add(64) { self.id_to_idx.shrink_to_fit(); }
         if self.user_shells.capacity() > self.user_shells.len().saturating_mul(2).saturating_add(16) { self.user_shells.shrink_to_fit(); }
+        shrink_vec_slack(&mut self.user_indices);
+        shrink_vec_slack(&mut self.turn_boundaries);
+        shrink_vec_slack(&mut self.idle_indices);
+        shrink_vec_slack(&mut self.incomplete_steps);
     }
 
     fn clear_revert_memos(&mut self) { self.cached_visible_len = None; self.cached_revert_copy = None; }
@@ -299,7 +376,8 @@ impl TranscriptIndex {
         let i = messages.len() - 1;
         let m = &messages[i];
         let id = m.id();
-        if !self.id_to_idx.contains_key(id) { self.id_to_idx.insert(Box::from(id), i); }
+        if self.id_to_idx.contains_key(id) { self.has_duplicate_ids = true; }
+        else { self.id_to_idx.insert(Box::from(id), i); }
         match m {
             Message::User { .. } => {
                 self.prev_turn_text_msg = self.last_text_part.map(|(mi, _)| mi);
@@ -309,9 +387,7 @@ impl TranscriptIndex {
             Message::Note { .. } => {
                 self.prev_turn_text_msg = self.last_text_part.map(|(mi, _)| mi);
                 self.turn_boundaries.push(i);
-                if let Some(sid) = user_shell_id(m) && !self.user_shells.contains_key(sid) {
-                    self.user_shells.insert(Arc::from(sid), i);
-                }
+                if let Some(sid) = user_shell_id(m) { self.record_shell(sid, i); }
             }
             Message::Notice(n) if n.kind == NoticeKind::Idle => self.idle_indices.push(i),
             Message::Assistant(a) => {
@@ -324,7 +400,7 @@ impl TranscriptIndex {
             _ => {}
         }
         self.clear_revert_memos();
-        self.stamp = IndexStamp::capture(messages, structural_rev);
+        self.stamp = IndexStamp::capture(messages, structural_rev, self.last_text_msg());
     }
 
     /// Incremental `O(1)` update after `messages[at]` changed completion or error state.
@@ -333,7 +409,7 @@ impl TranscriptIndex {
         if messages.get(at).is_some_and(is_incomplete_assistant) { insert_sorted(&mut self.incomplete_steps, at); }
         else { remove_sorted(&mut self.incomplete_steps, at); }
         self.recompute_open_count(messages);
-        self.stamp = IndexStamp::capture(messages, structural_rev);
+        self.stamp = IndexStamp::capture(messages, structural_rev, self.last_text_msg());
     }
 
     /// Incremental `O(1)` update after an assistant at `at` had a `Part::Text` added or mutated.
@@ -342,7 +418,7 @@ impl TranscriptIndex {
         let new_pi = messages.get(at).and_then(message_last_text);
         self.update_text_caches(at, new_pi, messages, false);
         self.cached_revert_copy = None;
-        self.stamp = IndexStamp::capture(messages, structural_rev);
+        self.stamp = IndexStamp::capture(messages, structural_rev, self.last_text_msg());
     }
 
     /// Incremental update after `messages[at]` was replaced (`merge_from`).
@@ -362,20 +438,13 @@ impl TranscriptIndex {
         if old_idle != new_idle {
             if new_idle { insert_sorted(&mut self.idle_indices, at); } else { remove_sorted(&mut self.idle_indices, at); }
         }
-        if user_shell_id(old) != user_shell_id(new) {
-            self.user_shells.clear();
-            for (i, m) in messages.iter().enumerate() {
-                if let Some(sid) = user_shell_id(m) && !self.user_shells.contains_key(sid) {
-                    self.user_shells.insert(Arc::from(sid), i);
-                }
-            }
-        }
+        if user_shell_id(old) != user_shell_id(new) { self.rebuild_shells_from_boundaries(messages); }
         if is_incomplete_assistant(new) { insert_sorted(&mut self.incomplete_steps, at); }
         else { remove_sorted(&mut self.incomplete_steps, at); }
         self.recompute_open_count(messages);
         self.update_text_caches(at, message_last_text(new), messages, boundary_changed);
         self.clear_revert_memos();
-        self.stamp = IndexStamp::capture(messages, structural_rev);
+        self.stamp = IndexStamp::capture(messages, structural_rev, self.last_text_msg());
     }
 
     /// Incremental update after a message was inserted at `at` (`merge_from`).
@@ -384,13 +453,17 @@ impl TranscriptIndex {
         for v in self.id_to_idx.values_mut() { if *v >= at { *v += 1; } }
         let m = &messages[at];
         let id = m.id();
-        if let Some(existing) = self.id_to_idx.get_mut(id) { *existing = (*existing).min(at); }
-        else { self.id_to_idx.insert(Box::from(id), at); }
-        for v in self.user_shells.values_mut() { if *v >= at { *v += 1; } }
-        if let Some(sid) = user_shell_id(m) {
-            if let Some(existing) = self.user_shells.get_mut(sid) { *existing = (*existing).min(at); }
-            else { self.user_shells.insert(Arc::from(sid), at); }
+        if let Some(existing) = self.id_to_idx.get_mut(id) {
+            self.has_duplicate_ids = true;
+            *existing = (*existing).min(at);
+        } else {
+            self.id_to_idx.insert(Box::from(id), at);
         }
+        for (first, last) in self.user_shells.values_mut() {
+            if *first >= at { *first += 1; }
+            if *last >= at { *last += 1; }
+        }
+        if let Some(sid) = user_shell_id(m) { self.record_shell(sid, at); }
         shift_sorted_from(&mut self.user_indices, at);
         shift_sorted_from(&mut self.turn_boundaries, at);
         shift_sorted_from(&mut self.idle_indices, at);
@@ -405,12 +478,12 @@ impl TranscriptIndex {
         }
         self.recompute_prev_turn_text(messages);
         self.clear_revert_memos();
-        self.stamp = IndexStamp::capture(messages, structural_rev);
+        self.stamp = IndexStamp::capture(messages, structural_rev, self.last_text_msg());
     }
 
-    /// Removes tail IDs in `O(removed)` right before `messages.truncate(at)`.
+    /// Removes tail IDs in `O(removed)` right before `messages.truncate(at)` when IDs are unique.
     pub(super) fn before_truncate(&mut self, at: usize, messages: &[Message]) {
-        if !self.stamp.synced || at >= messages.len() { return; }
+        if !self.stamp.synced || self.has_duplicate_ids || at >= messages.len() { return; }
         let removed = messages.len() - at;
         if removed.saturating_mul(4) < messages.len() {
             for (i, m) in messages[at..].iter().enumerate() {
@@ -419,7 +492,6 @@ impl TranscriptIndex {
         } else {
             self.id_to_idx.retain(|_, v| *v < at);
         }
-        self.user_shells.retain(|_, v| *v < at);
         self.user_indices.truncate(self.user_indices.partition_point(|&i| i < at));
         self.turn_boundaries.truncate(self.turn_boundaries.partition_point(|&i| i < at));
         self.idle_indices.truncate(self.idle_indices.partition_point(|&i| i < at));
@@ -428,50 +500,71 @@ impl TranscriptIndex {
 
     /// Completes incremental truncation right after `messages.truncate(at)`.
     pub(super) fn after_truncate(&mut self, was_synced: bool, at: usize, messages: &[Message], structural_rev: u64) {
-        if !was_synced { self.rebuild(messages, structural_rev); return; }
+        if !was_synced || self.has_duplicate_ids { self.rebuild(messages, structural_rev); return; }
+        let mut need_rescan_shells = false;
+        self.user_shells.retain(|_, (first, last)| {
+            if *first >= at { false }
+            else {
+                if *last >= at { need_rescan_shells = true; }
+                true
+            }
+        });
+        if need_rescan_shells { self.rebuild_shells_from_boundaries(messages); }
         self.recompute_open_count(messages);
         if self.last_text_part.is_some_and(|(m, _)| m >= at) { self.last_text_part = scan_last_text_part(messages, at); }
         self.recompute_prev_turn_text(messages);
         self.clear_revert_memos();
         self.shrink_excess();
-        self.stamp = IndexStamp::capture(messages, structural_rev);
+        self.stamp = IndexStamp::capture(messages, structural_rev, self.last_text_msg());
     }
 
     /// Incremental update after cold-packing drained `..count` from `messages`.
     pub(super) fn on_drain_prefix(&mut self, was_synced: bool, count: usize, messages: &[Message], structural_rev: u64) {
         if !was_synced { self.stamp.synced = false; return; }
+        if self.has_duplicate_ids { self.rebuild(messages, structural_rev); return; }
         self.id_to_idx.retain(|_, v| if *v >= count { *v -= count; true } else { false });
-        self.user_shells.retain(|_, v| if *v >= count { *v -= count; true } else { false });
+        let mut need_rescan_shells = false;
+        self.user_shells.retain(|_, (first, last)| {
+            if *last < count { false }
+            else {
+                if *first < count { need_rescan_shells = true; }
+                *first = first.saturating_sub(count);
+                *last -= count;
+                true
+            }
+        });
         drain_sorted_prefix(&mut self.user_indices, count);
         drain_sorted_prefix(&mut self.turn_boundaries, count);
         drain_sorted_prefix(&mut self.idle_indices, count);
         drain_sorted_prefix(&mut self.incomplete_steps, count);
+        if need_rescan_shells { self.rebuild_shells_from_boundaries(messages); }
         self.recompute_open_count(messages);
         self.last_text_part = self.last_text_part.and_then(|(m, p)| m.checked_sub(count).map(|m| (m, p)));
         self.prev_turn_text_msg = self.prev_turn_text_msg.and_then(|m| m.checked_sub(count));
         self.clear_revert_memos();
         self.shrink_excess();
-        self.stamp = IndexStamp::capture(messages, structural_rev);
+        self.stamp = IndexStamp::capture(messages, structural_rev, self.last_text_msg());
     }
 
     /// Incremental update after cold-unpacking prepended `added` messages onto `messages`.
     pub(super) fn on_prepend(&mut self, was_synced: bool, added: usize, messages: &[Message], structural_rev: u64) {
         if !was_synced { self.rebuild(messages, structural_rev); return; }
         for v in self.id_to_idx.values_mut() { *v += added; }
-        for v in self.user_shells.values_mut() { *v += added; }
+        for (first, last) in self.user_shells.values_mut() { *first += added; *last += added; }
         let (mut p_users, mut p_tb, mut p_idle, mut p_inc) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (i, m) in messages[..added].iter().enumerate() {
             let id = m.id();
-            if let Some(existing) = self.id_to_idx.get_mut(id) { *existing = (*existing).min(i); }
-            else { self.id_to_idx.insert(Box::from(id), i); }
+            if let Some(existing) = self.id_to_idx.get_mut(id) {
+                self.has_duplicate_ids = true;
+                *existing = (*existing).min(i);
+            } else {
+                self.id_to_idx.insert(Box::from(id), i);
+            }
             match m {
                 Message::User { .. } => { p_users.push(i); p_tb.push(i); }
                 Message::Note { .. } => {
                     p_tb.push(i);
-                    if let Some(sid) = user_shell_id(m) {
-                        if let Some(existing) = self.user_shells.get_mut(sid) { *existing = (*existing).min(i); }
-                        else { self.user_shells.insert(Arc::from(sid), i); }
-                    }
+                    if let Some(sid) = user_shell_id(m) { self.record_shell(sid, i); }
                 }
                 Message::Notice(n) if n.kind == NoticeKind::Idle => p_idle.push(i),
                 Message::Assistant(a) if a.completed.is_none() => p_inc.push(i),
@@ -493,13 +586,13 @@ impl TranscriptIndex {
             Some(b) => scan_last_text_msg(messages, b),
         };
         self.clear_revert_memos();
-        self.stamp = IndexStamp::capture(messages, structural_rev);
+        self.stamp = IndexStamp::capture(messages, structural_rev, self.last_text_msg());
     }
 
     /// Refreshes `(ptr, structural_rev, endpoint sigs)` after metadata/capacity-only changes.
     pub(super) fn on_meta_only(&mut self, was_synced: bool, messages: &[Message], structural_rev: u64) {
         if was_synced && self.stamp.len == messages.len() {
-            self.stamp = IndexStamp::capture(messages, structural_rev);
+            self.stamp = IndexStamp::capture(messages, structural_rev, self.last_text_msg());
         } else {
             self.stamp.synced = false;
         }
@@ -507,9 +600,11 @@ impl TranscriptIndex {
 
     #[inline] pub(super) fn hot_index_of(&self, id: &str) -> Option<usize> { self.id_to_idx.get(id).copied() }
     #[inline] pub(super) fn has_user_shell_before(&self, shell_id: &str, shown: usize) -> bool {
-        !self.user_shells.is_empty() && self.user_shells.get(shell_id).is_some_and(|&idx| idx < shown)
+        !self.user_shells.is_empty() && self.user_shells.get(shell_id).is_some_and(|&(first, _)| first < shown)
     }
-    #[inline] pub(super) fn user_shell_msg_index(&self, shell_id: &str) -> Option<usize> { self.user_shells.get(shell_id).copied() }
+    #[inline] pub(super) fn user_shell_latest_index(&self, shell_id: &str) -> Option<usize> {
+        self.user_shells.get(shell_id).map(|&(_, last)| last)
+    }
     #[inline] pub(super) fn has_legacy_tps(&self) -> bool { self.idle_indices.is_empty() }
     #[inline] pub(super) fn open_step_count(&self) -> usize { self.open_step_count }
     #[inline] pub(super) fn incomplete_steps(&self) -> &[usize] { &self.incomplete_steps }
@@ -570,6 +665,19 @@ impl TranscriptIndex {
 }
 
 impl super::Transcript {
+    /// Owned heap bytes held by this transcript's incremental sidecar index.
+    pub fn index_bytes(&self) -> usize { self.index.heap_bytes() }
+    /// Total estimated heap bytes retained by this transcript (hot messages, sidecar indices,
+    /// streaming append proofs, and cold chunks).
+    pub fn heap_bytes(&self) -> usize {
+        let slack = self.messages.capacity().saturating_sub(self.messages.len()).saturating_mul(size_of::<Message>());
+        self.session.capacity()
+            .saturating_add(self.prefix_retained_bytes(self.messages.len()))
+            .saturating_add(slack)
+            .saturating_add(self.append_proof_bytes())
+            .saturating_add(self.index_bytes())
+            .saturating_add(self.cold.heap_bytes())
+    }
     /// `O(1)` index of `id` in hot `self.messages` (first occurrence), or `None` if absent.
     #[inline] pub fn hot_index_of(&self, id: &str) -> Option<usize> { self.index.with_synced(&self.messages, self.structural_rev, |i| i.hot_index_of(id)) }
     /// `O(1)` membership test in hot `self.messages` (excluding cold chunks).

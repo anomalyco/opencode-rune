@@ -57,9 +57,18 @@ impl Transcript {
     #[inline]
     pub fn structural_rev(&self) -> u64 { self.structural_rev }
 
-    /// Advances [`Self::structural_rev`] after direct in-place mutations to `self.messages`.
+    /// Advances [`Self::structural_rev`] and invalidates the incremental index after direct
+    /// external in-place mutations to `self.messages`.
     #[inline]
-    pub fn bump_structural_rev(&mut self) { self.structural_rev = next_transcript_rev(); }
+    pub fn bump_structural_rev(&mut self) {
+        self.structural_rev = next_transcript_rev();
+        self.index.get_mut().invalidate();
+    }
+
+    #[inline]
+    pub(super) fn advance_structural_rev(&mut self) {
+        self.structural_rev = next_transcript_rev();
+    }
 
     /// Verified append-only lineage proof for `Part::Text` at `(message, part)`.
     pub fn text_append_proof(&self, message: usize, part: usize) -> Option<TextAppendProof> {
@@ -88,18 +97,25 @@ impl Transcript {
     }
 
     fn assistant_at(&mut self, id: &str) -> Option<(usize, &mut Assistant)> {
-        if let Some(i) = self.hot_index_of(id)
-            && matches!(self.messages.get(i), Some(Message::Assistant(a)) if a.id == id)
-            && let Some(Message::Assistant(a)) = self.messages.get_mut(i)
-        {
-            return Some((i, a));
+        let idx = self
+            .hot_index_of(id)
+            .filter(|&i| matches!(self.messages.get(i), Some(Message::Assistant(a)) if a.id == id))
+            .or_else(|| {
+                self.messages.iter().enumerate().rev().find_map(|(i, m)| match m {
+                    Message::Assistant(a) if a.id == id => Some(i),
+                    _ => None,
+                })
+            })?;
+        match self.messages.get_mut(idx) {
+            Some(Message::Assistant(a)) => Some((idx, a)),
+            _ => None,
         }
-        self.last_assistant_mut(|a| a.id == id)
     }
 
     fn with_assistant_mut(&mut self, id: &str, f: impl FnOnce(&mut Assistant)) -> Option<usize> {
         let (at, a) = self.assistant_at(id)?;
         f(a);
+        self.index.get_mut().on_meta_only(true, &self.messages, self.structural_rev);
         Some(at)
     }
 
@@ -200,7 +216,7 @@ impl Transcript {
             fresh.shrink_to_fit();
             self.append_proofs.step(AppendEvent::ClearAll);
             self.messages = fresh;
-            self.bump_structural_rev();
+            self.advance_structural_rev();
             self.index.get_mut().rebuild(&self.messages, self.structural_rev);
             return 0;
         }
@@ -303,7 +319,7 @@ impl Transcript {
             }
         }
         if changed != usize::MAX {
-            self.bump_structural_rev();
+            self.advance_structural_rev();
         }
         shrink_messages_slack(&mut self.messages, 8);
         self.index.get_mut().on_meta_only(true, &self.messages, self.structural_rev);
@@ -433,7 +449,7 @@ impl Transcript {
                 let shell = &d["shell"];
                 let shell_id = shell["id"].as_str().filter(|id| !id.is_empty())?;
                 let find_shell = |t: &Transcript| {
-                    let cached = t.index.with_synced(&t.messages, t.structural_rev, |i| i.user_shell_msg_index(shell_id));
+                    let cached = t.index.with_synced(&t.messages, t.structural_rev, |i| i.user_shell_latest_index(shell_id));
                     cached
                         .filter(|&i| t.messages.get(i).is_some_and(|m| super::turn::user_shell_id(m) == Some(shell_id)))
                         .or_else(|| t.messages.iter().enumerate().rev().find_map(|(i, m)| (super::turn::user_shell_id(m) == Some(shell_id)).then_some(i)))
@@ -521,7 +537,7 @@ impl Transcript {
                 let before = self.messages.len();
                 clear_streaming_transcript(&self.messages);
                 self.append_proofs.step(AppendEvent::ClearAll);
-                self.bump_structural_rev();
+                self.advance_structural_rev();
                 self.index.get_mut().on_meta_only(was_synced, &self.messages, self.structural_rev);
                 let ending = !(ty == "session.execution.interrupted" && d["reason"] == "shutdown");
                 let pushed_idle = ending && self.apply_idle(d);
@@ -713,7 +729,7 @@ impl Transcript {
                 if was_synced {
                     self.index.get_mut().before_truncate(at, &self.messages);
                 }
-                self.bump_structural_rev();
+                self.advance_structural_rev();
                 self.messages.truncate(at);
                 shrink_messages_slack(&mut self.messages, 8);
                 self.index.get_mut().after_truncate(was_synced, at, &self.messages, self.structural_rev);
