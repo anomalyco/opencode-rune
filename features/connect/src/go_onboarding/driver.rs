@@ -119,7 +119,10 @@ pub(crate) fn apply_reply(host: &mut dyn ConnectHost, reply: GoReply, tx: &mut T
                 .filter(|s| s.id == sign_in_id)
                 .map(|s| s.phase.clone());
             match phase {
-                Some(SignInPhase::Complete) => dispatch(host, GoEvent::SignInComplete { at: host.now_ms() }, tx),
+                Some(SignInPhase::Complete) => {
+                    let at = host.now_ms();
+                    dispatch(host, GoEvent::SignInComplete { at }, tx);
+                }
                 Some(SignInPhase::Failed) => dispatch(host, GoEvent::SignInError, tx),
                 _ => {}
             }

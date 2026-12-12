@@ -595,21 +595,23 @@ mod scenes {
         }),
         ("go-onboarding-signing-in-browser-failed", |s| {
             crate::scenes::open_scene(s);
+            let now = *s.now_ms;
             super::go_onboarding::preview(
                 s,
-                super::go_onboarding::GoState::SigningIn { started_at: *s.now_ms, null_retries: 0 },
+                super::go_onboarding::GoState::SigningIn { started_at: now, null_retries: 0 },
                 None,
                 true,
             );
         }),
         ("go-onboarding-checkout", |s| {
             crate::scenes::open_scene(s);
+            let now = *s.now_ms;
             let ws = super::go_onboarding::GoWorkspace { id: "wrk_demo".into(), name: Some("Personal".into()) };
             super::go_onboarding::preview(
                 s,
                 super::go_onboarding::GoState::Checkout(super::go_onboarding::CheckoutState {
                     workspace: ws,
-                    started_at: *s.now_ms,
+                    started_at: now,
                     focused: true,
                     errors: 0,
                 }),

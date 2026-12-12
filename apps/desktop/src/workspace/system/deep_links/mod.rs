@@ -214,7 +214,8 @@ pub fn open(s: &mut App, url: &str, tx: &mut Tx) {
         crate::notifications::clicked(s, &click);
         return;
     }
-    let scheme = crate::launch::product().scheme();
+    let product = crate::launch::product();
+    let scheme = product.scheme();
     if let Some(id) = console_return(url, scheme) {
         match crate::windows::handle(&id) {
             Some(w) => w.focus(),
@@ -238,12 +239,10 @@ pub fn open(s: &mut App, url: &str, tx: &mut Tx) {
         }
         return;
     }
-    if let Some(jump) = jump(url, crate::launch::product().scheme()) {
+    if let Some(jump) = jump(url, scheme) {
         run_jump(s, jump, tx);
         return;
     }
-    let product = crate::launch::product();
-    let scheme = product.scheme();
     if let Some(session_id) = session_link(url, scheme) {
         let ready = ready_servers(s);
         let effects = s

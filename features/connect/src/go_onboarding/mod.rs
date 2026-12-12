@@ -61,7 +61,7 @@ impl GoAction {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum SignInPhase {
     Loading,
     Starting,
