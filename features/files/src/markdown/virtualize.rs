@@ -144,6 +144,7 @@ pub(super) fn build_body<H: FilesHost + 'static>(
     let heights = Rc::clone(&slot.heights);
     let recall = Rc::clone(&slot.recall);
     let tables = Rc::clone(&slot.tables);
+    let fences = Rc::clone(&slot.fences);
     let mount_guard = recall.acquire_mount();
 
     let read_w = effective_read_width(slot, page);
@@ -200,6 +201,7 @@ pub(super) fn build_body<H: FilesHost + 'static>(
     let build_heights = Rc::clone(&heights);
     let build_recall = Rc::clone(&recall);
     let build_tables = Rc::clone(&tables);
+    let build_fences = Rc::clone(&fences);
     let build_ctx = Rc::clone(&ctx);
     let build_fn = move |s: &H, row_idx: usize| -> El {
         let _keep_mounted = &mount_guard;
@@ -210,6 +212,7 @@ pub(super) fn build_body<H: FilesHost + 'static>(
             &build_heights,
             &build_recall,
             &build_tables,
+            &build_fences,
             row_idx,
         )
     };
@@ -260,6 +263,7 @@ pub(super) fn build_body<H: FilesHost + 'static>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_virtual_row<H: FilesHost + 'static>(
     host: &H,
     ctx: &SharedRowCtx,
@@ -267,6 +271,7 @@ fn render_virtual_row<H: FilesHost + 'static>(
     heights: &Rc<std::cell::RefCell<super::cache::HeightTable>>,
     recall: &Rc<super::cache::DocRecall>,
     tables: &Rc<std::cell::RefCell<super::tables::TablePlanCache>>,
+    fences: &Rc<std::cell::RefCell<super::index::fences::FenceSyntaxCache>>,
     row_idx: usize,
 ) -> El {
     let Some(&row_meta) = vdoc.rows.get(row_idx) else {
@@ -335,6 +340,22 @@ fn render_virtual_row<H: FilesHost + 'static>(
                 find_view,
                 tables,
                 table_idx,
+                ordinal,
+            );
+        }
+        if let Some((fence_idx, ordinal)) = row_meta.fence_piece() {
+            return super::index::fences::render_piece::<H>(
+                &ctx.pal,
+                &ctx.sid,
+                &ctx.path,
+                vdoc,
+                body,
+                row_meta,
+                find_view,
+                match_range,
+                active_in_row,
+                fences,
+                fence_idx,
                 ordinal,
             );
         }
@@ -443,14 +464,16 @@ fn format_plain_range(src: &str, vdoc: &VirtualDoc, rows: Range<usize>) -> Strin
         },
     }
 
-    let s0 = vdoc
-        .rows
-        .get(rows.start)
-        .map_or(0, |r| r.src_start as usize);
-    let s1 = vdoc
-        .rows
-        .get(rows.end.saturating_sub(1))
-        .map_or(src.len(), |r| r.src_end as usize);
+    let s0 = vdoc.rows.get(rows.start).map_or(0, |r| {
+        r.fence_piece()
+            .and_then(|(fi, _)| vdoc.split_fences.get(fi as usize))
+            .map_or(r.src_start as usize, |f| f.src_start as usize)
+    });
+    let s1 = vdoc.rows.get(rows.end.saturating_sub(1)).map_or(src.len(), |r| {
+        r.fence_piece()
+            .and_then(|(fi, _)| vdoc.split_fences.get(fi as usize))
+            .map_or(r.src_end as usize, |f| f.src_end as usize)
+    });
     let Some(span_src) = src.get(s0..s1.min(src.len())) else {
         return String::new();
     };
