@@ -197,9 +197,17 @@ impl BrowserHost {
     /// installed one, started, else a download that a page waits for.
     fn connect(&mut self, start: Start) {
         self.sync_has_tabs();
-        let EngineEffect::Generation(generation) = self.shared.lock().unwrap_or_else(PoisonError::into_inner).step(EngineEvent::BeginConnect) else {
+        let effect = {
+            let mut s = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            s.step(EngineEvent::BeginConnect)
+        };
+        let EngineEffect::Generation(generation) = effect else {
             return;
         };
+        self.cdp_responses.clear();
+        self.cdp_response_order.clear();
+        self.cancelled_cdp.clear();
+        self.clear_cdp_events();
         let mach_service = self.ensure_mach_receiver();
         let sock = match self.engine_socket() {
             Ok(path) => path,

@@ -191,7 +191,7 @@ pub(super) fn runs_without_engine(action_type: &str) -> bool {
     matches!(
         action_type,
         "tabs.list" | "tabs.focus" | "tabs.close"
-            | "stop" | "console" | "network.list" | "files.list" | "files.get"
+            | "stop" | "console" | "network.list" | "network.get" | "files.list" | "files.get"
             | "trace.analyze" | "cpu.analyze" | "heap.summary" | "heap.query" | "heap.object"
             | "heap.compare" | "lighthouse"
     )
