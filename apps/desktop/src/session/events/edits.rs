@@ -484,13 +484,38 @@ impl TranscriptEdits {
         self.step_reloads.retain(|id| keep(id));
     }
 
-    pub(crate) fn absorb_gaps(&mut self, from: &mut Self) {
+    pub(crate) fn absorb_gaps(&mut self, from: &mut Self, transcripts: &HashMap<String, Transcript>) {
         for (id, gaps) in std::mem::take(&mut from.stream_gaps) {
             self.stream_gaps.entry(id).or_default().extend(gaps);
         }
-        for (id, anchor) in std::mem::take(&mut from.gap_anchors) {
-            self.gap_anchors.entry(id).or_insert(anchor);
+        for (id, incoming) in std::mem::take(&mut from.gap_anchors) {
+            match self.gap_anchors.get_mut(&id) {
+                None => {
+                    self.gap_anchors.insert(id, incoming);
+                }
+                Some(existing) if existing.as_str() != incoming.as_str() => {
+                    if let Some(t) = transcripts.get(&id) {
+                        let incoming_earlier = match (anchor_order(t, &incoming), anchor_order(t, existing)) {
+                            (Some(inc), Some(cur)) => inc < cur,
+                            (Some(_), None) => true,
+                            _ => false,
+                        };
+                        if incoming_earlier {
+                            *existing = incoming;
+                        }
+                    }
+                }
+                Some(_) => {}
+            }
         }
         self.step_reloads.extend(std::mem::take(&mut from.step_reloads));
+    }
+}
+
+fn anchor_order(t: &Transcript, id: &str) -> Option<(u8, usize)> {
+    if let Some(chunk) = t.cold.chunk_index_of(id) {
+        Some((0, chunk))
+    } else {
+        t.hot_index_of(id).map(|idx| (1, idx))
     }
 }

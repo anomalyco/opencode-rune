@@ -534,6 +534,13 @@ impl crate::App {
                     && let Some(pages) = &self.pages.pool
                 {
                     pages.request(self.page_key(&id), true);
+                } else if explicit_open
+                    && !crate::reconnect::down(self)
+                    && !self.queue.starts.has(&id)
+                    && self.transcripts.contains_key(&id)
+                    && self.transcript_edits.has_unhealed_gap(&id)
+                {
+                    self.reload_session(&id);
                 }
                 false
             }

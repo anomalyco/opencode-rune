@@ -610,7 +610,8 @@ impl crate::App {
     pub(super) fn merge_joined(&mut self, page: &Page, owned: Option<Vec<Message>>, from_cache: bool, tx: &mut rune::Tx) {
         let id = &page.key.id;
         let cur_epoch = self.pages.pool.as_ref().map_or(0, Pages::epoch);
-        let stale_cache = !page.explicit_open || (from_cache && self.page_key(id).updated > page.key.updated);
+        let stale_cache = !page.explicit_open
+            || (from_cache && (page.epoch != cur_epoch || self.page_key(id).updated > page.key.updated));
         if !page.history && !from_cache && let Some(pool) = &self.pages.pool { pool.adopt_meta(page); }
         if page.explicit_open && !page.history && !from_cache && page.epoch == cur_epoch { self.pages.sync.server_read(id); }
         // A page this window read goes into the server's copy, for its other windows too.
@@ -652,6 +653,11 @@ impl crate::App {
             }
             let echo_dropped = t.messages.len() != before_reconcile;
             let delivered: Vec<_> = split_older.iter().chain(messages.iter()).map(|m| m.id().to_owned()).collect();
+            let disjoint_preview = cold
+                && !page.history
+                && !t.messages.is_empty()
+                && !messages.is_empty()
+                && !messages.iter().any(|m| t.contains_id(m.id()));
             if cold && !page.history && added == raw_len && page.cursor.is_some() && let Some(last) = t.messages.last() {
                 gaps.insert(id.clone(), last.id().to_owned());
             }
@@ -675,6 +681,20 @@ impl crate::App {
                 }
                 if t.messages.len() != prev_len { t.bump_structural_rev(); }
                 0
+            } else if disjoint_preview {
+                if !stale_cache && let Some(gapped) = stream_gap {
+                    let unseen = gapped.remove(opencode_kit::model::UNSEEN);
+                    for m in &messages {
+                        let Message::Assistant(new) = m else { continue };
+                        let open = new.completed.is_none() && !new.has_error();
+                        if unseen && open { gapped.insert(new.id.clone()); }
+                        if !open { gapped.remove(&new.id); }
+                    }
+                }
+                let from = t.messages.len();
+                t.messages.extend(messages);
+                t.bump_structural_rev();
+                from
             } else if stale_cache {
                 t.merge_from(messages)
             } else {

@@ -170,6 +170,9 @@ pub enum HistoryEvent<'a> {
     /// The transcript was replaced by a newer read that does not adjoin what was loaded, leaving
     /// `cursor` above it (`None`: the start): older pages continue from there.
     Replaced { cursor: Option<String> },
+    /// The transcript was replaced after a reconnect bridge step failed before `cursor`: arm the
+    /// cooldown (`History::Failed`) directly so scrolling up retries after `COOLDOWN`.
+    ReplacedFailed { cursor: String, now: Instant },
 }
 
 #[derive(Debug, PartialEq)]
@@ -204,6 +207,10 @@ impl History {
         let keep = || state.cloned();
         match (state, event) {
             (_, HistoryEvent::Replaced { cursor }) => (Some(cursor.map_or(History::Exhausted, |cursor| History::Idle { cursor, oldest: None })), Effects::none()),
+            (_, HistoryEvent::ReplacedFailed { cursor, now }) => (
+                Some(History::Failed { cursor, oldest: None, until: now + COOLDOWN }),
+                Effects::two(Repaint, WakeAfter(COOLDOWN)),
+            ),
             (Some(current), HistoryEvent::InvalidCursor { sent, exhaust }) if current.cursor() == Some(sent) => {
                 (exhaust.then_some(History::Exhausted), Effects::one(Repaint))
             }

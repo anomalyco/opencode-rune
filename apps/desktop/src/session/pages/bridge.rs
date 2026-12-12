@@ -155,7 +155,9 @@ impl App {
                     self.pages.cursor_recovered.remove(&id);
                 }
                 let cold = self.launch.cold_transcripts.contains_key(&id);
-                let stale_cache = !page.explicit_open || (from_cache && self.page_key(&id).updated > page.key.updated);
+                let cur_epoch = self.pages.pool.as_ref().map_or(0, super::Pages::epoch);
+                let stale_cache = !page.explicit_open
+                    || (from_cache && (page.epoch != cur_epoch || self.page_key(&id).updated > page.key.updated));
                 let revert_stale = if stale_cache { None } else { self.pages.revert_replace.remove(&id) };
                 let slice = owned.as_deref().unwrap_or(&page.messages);
                 if let Some(drop_ids) = revert_stale {
@@ -214,17 +216,32 @@ impl App {
             (Some(bridge), _) => {
                 self.pages.insert_bridge(id, Held { bridge, newest, messages });
             }
-            (None, Some(replace)) => self.finish_bridge(newest, messages, replace, above, tx),
+            (None, Some(replace)) => self.finish_bridge(newest, messages, replace, above, None, tx),
             (None, None) => {}
         }
     }
 
-    fn finish_bridge(&mut self, newest: Page, messages: Vec<Message>, replace: bool, above: Option<String>, tx: &mut rune::Tx) {
+    fn finish_bridge(
+        &mut self,
+        newest: Page,
+        messages: Vec<Message>,
+        replace: bool,
+        above: Option<String>,
+        failed_at: Option<Instant>,
+        tx: &mut rune::Tx,
+    ) {
         let id = newest.key.id.clone();
+        let anchor = self.transcript_edits.gap_anchor(&id).map(str::to_owned);
         self.transcript_edits.clear_gap_anchor(&id);
-        // What is newer than everything read stays (a live delta, a prompt just sent); the
-        // loaded messages before the pages go when the pages do not reach them.
+        // What is newer than everything read stays (a live delta, a prompt just sent, or any
+        // post-gap live SSE arrival including timestamp-less notices); the loaded messages before
+        // the pages go when the pages do not reach them.
         if replace && !messages.is_empty() && let Some(t) = self.transcripts.get_mut(&id) {
+            let anchor_hot_start = anchor.as_deref().and_then(|anc| {
+                t.hot_index_of(anc)
+                    .map(|cut| cut + 1)
+                    .or_else(|| t.cold.contains_id(anc).then_some(0))
+            });
             t.clear_cold();
             let fetched_ids: std::collections::HashSet<&str> = messages.iter().map(Message::id).collect();
             let max_hit = messages.iter().filter_map(|m| t.hot_index_of(m.id())).max();
@@ -240,9 +257,12 @@ impl App {
                 idx += 1;
                 fetched_ids.contains(m.id())
                     || echoes.iter().any(|(s, mid, _)| s.as_str() == id.as_str() && mid.as_str() == m.id())
-                    || match max_hit {
-                        Some(cut) => i > cut,
-                        None => message_created_ms(m).zip(last_ts).is_some_and(|(mc, lc)| mc > lc),
+                    || match anchor_hot_start {
+                        Some(start) => i >= start,
+                        None => match max_hit {
+                            Some(cut) => i > cut,
+                            None => message_created_ms(m).zip(last_ts).is_some_and(|(mc, lc)| mc > lc),
+                        },
                     }
             });
             t.bump_structural_rev();
@@ -251,7 +271,11 @@ impl App {
         self.merge_joined(&newest, Some(messages), false, tx);
         if replace {
             // Older pages continue above the last one read; the timeline is at its end.
-            self.step_history(&id, HistoryEvent::Replaced { cursor: above }, tx);
+            let event = match (above, failed_at) {
+                (Some(cursor), Some(now)) => HistoryEvent::ReplacedFailed { cursor, now },
+                (cursor, _) => HistoryEvent::Replaced { cursor },
+            };
+            self.step_history(&id, event, tx);
             if self.route == Route::here(id.clone()) { session_view::jump::settle(self, tx); }
         }
         self.read_unsettled(&newest.key, first_id.as_deref());
@@ -274,8 +298,7 @@ impl App {
             return self.recover_invalid_cursor(&key.id, &cursor, held_bridge, tx);
         }
         if let Some(held) = held_bridge {
-            self.finish_bridge(held.newest, held.messages, true, Some(cursor.clone()), tx);
-            let _ = self.step_history(&key.id, HistoryEvent::Failed { sent: &cursor, now: Instant::now() }, tx);
+            self.finish_bridge(held.newest, held.messages, true, Some(cursor), Some(Instant::now()), tx);
             if self.route == Route::here(key.id.clone()) {
                 if error.transient() {
                     eprintln!("opencode-rune: session read failed: {error}");
@@ -306,7 +329,7 @@ impl App {
         }
         if already_recovered {
             if let Some(held) = held_bridge {
-                self.finish_bridge(held.newest, held.messages, true, None, tx);
+                self.finish_bridge(held.newest, held.messages, true, None, None, tx);
                 changed = true;
             }
             return changed;
@@ -342,7 +365,8 @@ impl App {
         if fetched.is_empty() {
             return false;
         }
-        let hot_end = match self.transcript_edits.gap_anchor(id) {
+        let anchor = self.transcript_edits.gap_anchor(id);
+        let hot_end = match anchor {
             Some(anc) => match loaded.hot_index_of(anc) {
                 Some(cut) => cut + 1,
                 None if loaded.cold.contains_id(anc) => 0,
@@ -361,7 +385,7 @@ impl App {
         }) {
             return false;
         }
-        if loaded.has_cold() {
+        if loaded.has_cold() || anchor.is_some() {
             return true;
         }
         let oldest_ts = pre_gap.iter().filter(|m| !is_echo(m.id())).filter_map(message_created_ms).min();
