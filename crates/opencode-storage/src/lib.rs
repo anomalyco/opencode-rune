@@ -140,7 +140,8 @@ pub use web::{BootReport, Opening, StorageConfig, desktop_recent_tabs};
 /// `opencode.sqlite` in `data`, the legacy files there (and the updater's in `updates`) imported
 /// for the cut-over `groups`, a fresh profile seeded from Desktop's `official` folders; the old
 /// files' server addresses are classified with `sidecar` (the app's own server's). Web: the
-/// browser's stores; the folders mean nothing there.
+/// browser's stores (`sidecar`'s active URL qualifies `"sidecar"` IndexedDB keys so `?server=A`
+/// and `?server=B` never collide); the folders mean nothing there.
 pub struct AppStorage {
     pub data: Option<std::path::PathBuf>,
     pub updates: Option<std::path::PathBuf>,
@@ -197,12 +198,18 @@ pub fn is_lazy_plugin_namespace(name: &str) -> bool {
     LAZY_PLUGIN_NAMESPACES.contains(&name)
 }
 
+/// Whether `(name, key)` is a deferred window key (`tabs.closed`, `rune.closedDrafts`,
+/// `legacy`, `side.rest`) that the first frame never draws from.
+pub(crate) fn is_window_lazy_key(name: &str, key: &str) -> bool {
+    name.starts_with("opencode.window.") && boot_packet::LAZY_KEYS.contains(&key)
+}
+
 /// Whether a change to `name`/`key` can change the boot record: a boot namespace's row, or a
 /// plugin value its plugin slice may carry (any session's: which sessions show changes too).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn in_boot_record(name: &str, key: &str) -> bool {
     if name.starts_with("opencode.window.") {
-        return !boot_packet::LAZY_KEYS.contains(&key);
+        return !is_window_lazy_key(name, key);
     }
     is_boot_namespace(name)
         || (name.starts_with("plugin.")
@@ -378,9 +385,10 @@ impl Storage {
         self.send(Cmd::CommitSoon);
     }
 
-    /// The first frame is on screen: the work that waited for it (removing imported files, the
-    /// first-run seed from Desktop's database, the blob sweep's clock) starts on the storage
-    /// thread. `done` runs there once a seed put new rows in memory.
+    /// The first frame is on screen: the work that waited for it (native: removing imported files,
+    /// the first-run seed from Desktop's database, the blob sweep's clock; web: rehydrating active
+    /// `opencode.window.*` `LAZY_KEYS` from `localStorage` in a `later(0)` macrotask) runs before
+    /// `done`.
     pub fn first_frame_presented(&self, done: Option<Loaded>) {
         self.inner.backend.first_frame(done);
     }

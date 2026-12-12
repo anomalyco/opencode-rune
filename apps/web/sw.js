@@ -10,6 +10,8 @@ const SHELL = __SHELL__;
 // lazy math/syntax/mermaid/themes/about assets, diagnostic check (`check.js`), and Wasm.
 const LATER = /^(?:(?:fonts|i18n|spell|sounds|icons|snippets)\/|math\/.*\.deflate$|assets\/anomaly-brush\.svg\.body$|themes\.json$|THIRD_PARTY_NOTICES\.md$|check\.js$|highlights\.wasm$|mermaid\.wasm$|spell\.wasm$|app_bg\.wasm$)/;
 const scope = new URL(self.registration.scope);
+const WASM_KEY = new URL('app_bg.wasm', scope);
+const WASM_URL = new URL(`app_bg.wasm?v=${BUILD}`, scope);
 // Percent-encode the scope pathname so `:` can never appear inside it and `/` can never collide
 // with sibling mounts like `/:preview/`.
 const PREFIX = `rune-v2:${encodeURIComponent(scope.pathname)}:`;
@@ -18,14 +20,34 @@ const CACHE = `${PREFIX}${BUILD}`;
 // retain stale ~40 MiB caches indefinitely.
 const LEGACY_CACHE = /^rune-v2-[0-9a-f]{12}$/;
 
+// Lazily seed `app_bg.wasm` into CacheStorage for offline PWA reloads without touching `install`
+// or cloning the live online fetch stream. Prefer `only-if-cached` (zero wire traffic, copies from
+// the browser's HTTP cache that byte-0 preload filled); fall back to a normal cache-respecting
+// fetch only post-install when `allowNetwork` is set (e.g. behind a `no-store` proxy).
+async function seedWasmCache(allowNetwork) {
+  try {
+    const cache = await caches.open(CACHE);
+    if (await cache.match(WASM_KEY)) return;
+    const cached = await fetch(WASM_URL, { cache: 'only-if-cached', mode: 'same-origin' }).catch(() => null);
+    if (cached?.ok) {
+      await cache.put(WASM_KEY, cached).catch(() => {});
+      return;
+    }
+    if (!allowNetwork) return;
+    const fetched = await fetch(WASM_URL).catch(() => null);
+    if (fetched?.ok) {
+      await cache.put(WASM_KEY, fetched).catch(() => {});
+    }
+  } catch {}
+}
+
 self.addEventListener('install', event => {
   event.waitUntil((async () => {
     const cache = await caches.open(CACHE);
-    // `no-cache` revalidates with the server, so what the page just downloaded comes from the
-    // browser's cache (a 304) instead of the network a second time. Cache `app_bg.wasm` alongside
-    // `SHELL` under this worker's `BUILD` so an active worker never pairs its cached `app.js`
-    // with a newer build's `app_bg.wasm` from the network while an upgrade waits.
-    await Promise.all([...new Set([...SHELL, 'app_bg.wasm'])].map(async path => {
+    // Keep install precache minimal (`SHELL` only, aligned with `scripts/web-page.mjs`): leave
+    // `app_bg.wasm` out of the `no-cache` install batch to avoid duplicate ~20 MiB boot I/O and
+    // preserve V8's HTTP-cache-keyed compiled Wasm code cache.
+    await Promise.all([...new Set(SHELL)].map(async path => {
       const url = new URL(path, scope);
       if (await cache.match(url)) return;
       const response = await fetch(url, { cache: 'no-cache' });
@@ -68,6 +90,7 @@ self.addEventListener('activate', event => {
       }
     }
     await self.clients.claim();
+    await seedWasmCache(true);
   })());
 });
 
@@ -80,6 +103,31 @@ self.addEventListener('fetch', event => {
   // The page itself, whatever its query (`?server=…&session=…`): the folder's index.
   const page = request.mode === 'navigate' && (path === '' || path === 'index.html');
   if (!page && !SHELL.includes(path) && !LATER.test(path)) return;
+  if (path === 'app_bg.wasm') {
+    // Route `app_bg.wasm` network/HTTP-cache first with no `no-cache` override and no synchronous
+    // `response.clone()` on online hits so V8 keeps its HTTP-cache-keyed compiled Wasm code cache.
+    // Fall back to CacheStorage only when `fetch(request)` throws offline.
+    const canFallback = !url.searchParams.has('v') || url.searchParams.get('v') === BUILD;
+    const responsePromise = fetch(request).catch(async err => {
+      if (canFallback) {
+        const cache = await caches.open(CACHE);
+        const kept = await cache.match(WASM_KEY);
+        if (kept) return kept;
+      }
+      throw err;
+    });
+    event.respondWith(responsePromise);
+    event.waitUntil(responsePromise.then(async response => {
+      if (!response?.ok || !canFallback) return;
+      const cache = await caches.open(CACHE);
+      if (await cache.match(WASM_KEY)) return;
+      // Wait briefly for the live stream to commit into the HTTP cache before seeding via
+      // `only-if-cached` so we never contend with `compileStreaming` or clone the live body.
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      await seedWasmCache(false);
+    }, () => {}));
+    return;
+  }
   const key = page ? new URL('./', scope) : new URL(path, scope);
   const cachePromise = caches.open(CACHE);
   let writePromise = Promise.resolve();
@@ -87,10 +135,7 @@ self.addEventListener('fetch', event => {
     const cache = await cachePromise;
     const kept = await cache.match(key);
     if (kept) return kept;
-    // Revalidate `app_bg.wasm` on miss so a cache miss never pulls an older HTTP-cache binary.
-    const response = await (path === 'app_bg.wasm'
-      ? fetch(key, { cache: 'no-cache' })
-      : fetch(page ? key : request));
+    const response = await fetch(page ? key : request);
     if (response.ok) {
       const copy = response.clone();
       writePromise = cache.put(key, copy).catch(() => {});
