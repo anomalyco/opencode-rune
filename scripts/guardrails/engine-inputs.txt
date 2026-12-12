@@ -1,7 +1,7 @@
 # Written by scripts/guardrails/engine-revision.mjs --write: the engine's inputs at this ENGINE_REVISION.
 # Inputs: apps/browser-engine, crates/browser-policy, crates/browser-extensions/src/icon.rs, crates/browser-extensions/src/integrity.rs, crates/browser-extensions/src/manifest.rs, crates/browser-pane/src/device.rs
-# same-revision: CEF 158.0.7 (anomalyco/cef-builds 158.0.7+g8900448+chromium-158.0.8127.108) at revision 57: the engine differs from dev's 156.0.26.57 by the CEF 158 pins, the packaging scripts and the CEF 158 extension-prefs fail-closed fix (2ea0e397f), and it fixes dev's hibernate path that did not compile (E0382: prior download gens moved then borrowed). An engine version is CEF + revision, so 158.0.7.57 cannot be mistaken for dev's 156.0.26.57, and no 158.0.7-57 engine has been published
-revision 57
+# same-revision: CEF 158.0.7 (anomalyco/cef-builds 158.0.7+g8900448+chromium-158.0.8127.108) at revision 58: the engine differs from dev's 156.0.26.58 by the CEF 158 pins, the packaging scripts and the CEF 158 extension-prefs fail-closed fix (2ea0e397f). An engine version is CEF + revision, so 158.0.7.58 cannot be mistaken for dev's 156.0.26.58, and no 158.0.7-58 engine has been published
+revision 58
 8687a88fbeedbb2fae93fb890b478664013e66db apps/browser-engine/Cargo.lock
 6807d7f3da36e142150f684017743d59682c5682 apps/browser-engine/Cargo.toml
 528bfc2bc7bfcd5183505505f91f9750e57e325b apps/browser-engine/build.rs
@@ -48,7 +48,7 @@ fc72b5f4902315f02b14f4ec347425eadb513ac8 apps/browser-engine/src/dmabuf_frames/w
 6ea70daf86ba096b4c59bb07350d0a148431b028 apps/browser-engine/src/engine/extensions.rs
 c9819a676d668e4a4232129608b19d5b97060648 apps/browser-engine/src/engine/frames.rs
 fb70ef29d4a5cc7d7b209d37a787a3e4cad45f0b apps/browser-engine/src/engine/guards.rs
-8e626aaa81e9cbeb7b6c39d132796e26213a1dbe apps/browser-engine/src/engine/lifecycle.rs
+bfc6e1af6cd3a5ca29f4785d819d8eb58c7fc41b apps/browser-engine/src/engine/lifecycle.rs
 9f0231b6e074338e079643087622ceeea9c05653 apps/browser-engine/src/engine/nav.rs
 344a310cc8661b70c0654eb444234d9e5e3252b5 apps/browser-engine/src/engine/open_tab.rs
 bd5d0d1ad07e484a066198278ec24d8bdaf6d40b apps/browser-engine/src/engine/picks.rs
