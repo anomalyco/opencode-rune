@@ -302,8 +302,10 @@ impl ReconcileStamp {
     }
 
     /// True while rapid tab cycling (`PendingRouteSideEffects::{Armed, ArmedImmediate}`) targets
-    /// a text-only session with no other reconcile input changed, letting `reconcile_sessions`
-    /// skip multi-tab `BTreeMap` churn until navigation settles.
+    /// an unattached, text-only session (no existing attachment/pin/in-flight command, no
+    /// `Blocked::Replaced` entry needing `Take`, and no browser/preserved tabs) with no other
+    /// reconcile input changed, letting `reconcile_sessions` skip multi-tab `BTreeMap` churn until
+    /// navigation settles.
     pub(in super::super) fn is_deferring_text_route_reconcile(
         &self,
         app: &App,
@@ -316,9 +318,20 @@ impl ReconcileStamp {
         let crate::Route::Session { server: rk, id } = Tracked::untracked(&app.route) else {
             return false;
         };
-        !Tracked::untracked(&app.queue.starts).has(id)
-            && crate::session::meta::open::is_side_effects_armed(app, rk, id)
-            && !super::super::comes_back::has_active_engine_browser_tab(app, id)
+        if Tracked::untracked(&app.queue.starts).has(id)
+            || !crate::session::meta::open::is_side_effects_armed(app, rk, id)
+            || super::super::comes_back::has_active_engine_browser_tab(app, id)
+        {
+            return false;
+        }
+        let browser = Tracked::untracked(&app.workspace_panes.browser);
+        if browser.session_tabs.get(id.as_str()).is_some_and(|ids| !ids.is_empty())
+            || st.sessions.keys().any(|(srv, sid)| srv == rk && sid == id)
+            || st.preserved_wire_tabs.keys().any(|(srv, sid)| srv == rk && sid == id)
+        {
+            return false;
+        }
+        true
     }
 }
 
@@ -360,7 +373,10 @@ fn is_settled_core(app: &App, now: Instant) -> bool {
         return false;
     };
     let cur_rec = reconcile_stamp(app, st);
-    if prev_rec != cur_rec && !prev_rec.is_deferring_text_route_reconcile(app, st, &cur_rec) {
+    if prev_rec != cur_rec
+        && (st.on_screen.is_some()
+            || !prev_rec.is_deferring_text_route_reconcile(app, st, &cur_rec))
+    {
         return false;
     }
     let tunnel_wake = st.tunnels.next_wake();
@@ -440,5 +456,19 @@ impl App {
     #[inline]
     pub(in super::super) fn clear_browser_rpc_peeked_worker_msgs(&self) {
         clear_peeked_worker_msgs(self.kernel.slots.cell_id(&BROWSER_RPC));
+    }
+
+    /// Clears `BROWSER_RPC.on_screen` when leaving a previous session for a deferred text-only
+    /// route so returning to the previous session (`A -> B -> A`) still fires `came_on_screen` /
+    /// `AttachEvent::Take`, carrying forward `rpc_ver` on cached stamps while keeping `route`
+    /// stale until navigation settles.
+    pub(in super::super) fn clear_browser_rpc_on_screen_for_deferred_route(&mut self) {
+        if self.kernel.slots.untracked(&BROWSER_RPC).on_screen.is_none() {
+            return;
+        }
+        let pre_ver = self.kernel.slots.version(&BROWSER_RPC);
+        self.kernel.slots.get_mut(&BROWSER_RPC).on_screen = None;
+        let post_ver = self.kernel.slots.version(&BROWSER_RPC);
+        carry_forward_cdp_rpc_ver(self, pre_ver, post_ver, true);
     }
 }

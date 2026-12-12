@@ -208,7 +208,6 @@ pub(crate) struct PollCadenceDecision {
 pub(crate) struct CadencePreSnap {
     pub(crate) stamp: QuietStamp,
     pub(crate) slash: SlashPollStamp,
-    pub(crate) line_reveal: Option<rpc::LineRevealStamp>,
     pub(crate) tracked_epoch: (u64, u64),
     pub(crate) plugin_epoch: u64,
     pub(crate) contrib_epoch: u64,
@@ -235,6 +234,13 @@ impl CadenceCells {
     pub(crate) fn record_slash(&self, s: &crate::App) {
         let (stamp, pending) = capture_slash_stamp(s);
         self.slash_stamp.set((!pending).then_some(stamp));
+    }
+
+    pub(crate) fn record_line_reveal(&self, s: &crate::App, tx: &Tx) {
+        let (stamp, drip_active) = rpc::capture_line_reveal_stamp(s, tx);
+        let mut lr = self.line_reveal_quiet.get();
+        rpc::step_line_reveal_quiet(&mut lr, rpc::LineRevealQuietEvent::Polled { stamp, drip_active });
+        self.line_reveal_quiet.set(lr);
     }
 
     pub(crate) fn begin(
@@ -264,7 +270,6 @@ impl CadenceCells {
         if decision.mode == PollMode::Quiet {
             decision.skip_mask |= quiet_extra_skip_mask(s, now, timeline_quiet, tx);
         }
-        let mut line_reveal = None;
         if throttle {
             if !slash_pending && self.slash_stamp.get() == Some(slash) {
                 decision.skip_mask |= SKIP_SLASH_IDLE;
@@ -273,7 +278,6 @@ impl CadenceCells {
                 decision.skip_mask |= SKIP_NAV_IDLE;
             }
             let (lr_stamp, lr_active) = rpc::capture_line_reveal_stamp(s, tx);
-            line_reveal = Some(lr_stamp);
             if !lr_active && self.line_reveal_quiet.get() == rpc::LineRevealQuiet::Settled(lr_stamp) {
                 decision.skip_mask |= SKIP_LINE_REVEAL_QUIET;
             } else if lr_active {
@@ -293,7 +297,6 @@ impl CadenceCells {
         let pre = CadencePreSnap {
             stamp,
             slash,
-            line_reveal,
             tracked_epoch: rune::tracked::current_mutation_epoch(),
             plugin_epoch: crate::plugin_host::epoch(),
             contrib_epoch: crate::plugin_host::contrib::epoch(),
@@ -310,22 +313,10 @@ impl CadenceCells {
             || rune::tracked::current_mutation_epoch() != pre.tracked_epoch
             || crate::plugin_host::epoch() != pre.plugin_epoch
             || crate::plugin_host::contrib::epoch() != pre.contrib_epoch;
-        let line_reveal_ran = (skipped_mask & (SKIP_TIMELINE_QUIET | SKIP_LINE_REVEAL_QUIET)) == 0;
         // Reuse `pre` on unchanged `Quiet` / `SameFrame` ticks when zero `Tracked` cells, slots,
         // or plugin epochs moved, avoiding redundant second `QuietStamp` / `SlashPollStamp` /
         // `IdleActivity` capture passes.
         if matches!(mode, PollMode::Quiet | PollMode::SameFrame) && !mutated {
-            if throttle
-                && line_reveal_ran
-                && let Some(stamp) = pre.line_reveal
-            {
-                let mut lr = self.line_reveal_quiet.get();
-                rpc::step_line_reveal_quiet(
-                    &mut lr,
-                    rpc::LineRevealQuietEvent::Polled { stamp, drip_active: rpc::line_hold_active(s) },
-                );
-                self.line_reveal_quiet.set(lr);
-            }
             return;
         }
         let post_stamp = if mode == PollMode::Drag { pre.stamp } else { capture_quiet_stamp(s, tx) };
@@ -355,26 +346,26 @@ impl CadenceCells {
         } else {
             0
         };
+        let mut recheck_now = false;
         if throttle {
-            if line_reveal_ran {
-                let (stamp, drip_active) = rpc::capture_line_reveal_stamp(s, tx);
+            let (post_lr, post_lr_active) = rpc::capture_line_reveal_stamp(s, tx);
+            if post_lr_active {
                 let mut lr = self.line_reveal_quiet.get();
-                rpc::step_line_reveal_quiet(&mut lr, rpc::LineRevealQuietEvent::Polled { stamp, drip_active });
+                rpc::step_line_reveal_quiet(&mut lr, rpc::LineRevealQuietEvent::Invalidate);
                 self.line_reveal_quiet.set(lr);
-            } else if mutated && (skipped_mask & SKIP_LINE_REVEAL_QUIET) != 0 {
-                let (post_lr, post_active) = rpc::capture_line_reveal_stamp(s, tx);
-                if post_active || pre.line_reveal != Some(post_lr) {
-                    let mut lr = self.line_reveal_quiet.get();
-                    rpc::step_line_reveal_quiet(&mut lr, rpc::LineRevealQuietEvent::Invalidate);
-                    self.line_reveal_quiet.set(lr);
-                    if !app_changed {
-                        post_active_mask |= SKIP_LINE_REVEAL_QUIET;
-                    }
+                if (skipped_mask & SKIP_LINE_REVEAL_QUIET) != 0 && !app_changed {
+                    post_active_mask |= SKIP_LINE_REVEAL_QUIET;
                 }
+            } else if self.line_reveal_quiet.get() != rpc::LineRevealQuiet::Settled(post_lr) {
+                // Either `line_reveal.poll` was skipped while inputs moved, or a later system
+                // (e.g. `restore.persist`) mutated route/transcript after `line_reveal.poll` ran.
+                let mut lr = self.line_reveal_quiet.get();
+                rpc::step_line_reveal_quiet(&mut lr, rpc::LineRevealQuietEvent::Invalidate);
+                self.line_reveal_quiet.set(lr);
+                recheck_now = true;
             }
         }
         let (post_slash, post_slash_pending) = capture_slash_stamp(s);
-        let mut recheck_now = false;
         if (skipped_mask & SKIP_SLASH_IDLE) != 0 {
             if post_slash_pending || post_slash != pre.slash {
                 post_active_mask |= SKIP_SLASH_IDLE;
@@ -667,7 +658,7 @@ pub(crate) fn system_skip_flags(name: &'static str) -> u32 {
         "working.sync" | "timeline.dock_morph" | "disclosure.poll" | "timeline.projection"
         | "timeline.images" | "subagents.shells"
         | "timeline_extras.todos" | "timeline_extras.agent_rows" | "splash.poll" => SKIP_TIMELINE_QUIET,
-        "line_reveal.poll" => SKIP_TIMELINE_QUIET | SKIP_LINE_REVEAL_QUIET,
+        "line_reveal.poll" => SKIP_LINE_REVEAL_QUIET,
         "panels.poll" => SKIP_PANELS_QUIET,
         "terminal.poll" => SKIP_TERMINAL_QUIET,
         "composer_input.dropzone" => SKIP_DROPZONE_QUIET,

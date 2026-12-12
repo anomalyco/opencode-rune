@@ -76,19 +76,8 @@ pub(crate) fn step_line_reveal_quiet(state: &mut LineRevealQuiet, event: LineRev
     };
 }
 
-/// True when the active session currently has any buffered Adaptive Drip part in `line_hold`.
-#[inline]
-pub(crate) fn line_hold_active(s: &App) -> bool {
-    match Tracked::untracked(&s.route) {
-        crate::Route::Session { id, .. } => {
-            Tracked::untracked(&s.timeline_fx.line_hold).session_stamp(id) != 0
-        }
-        _ => false,
-    }
-}
-
 /// Captures `(stamp, drip_active)` for `"line_reveal.poll"` in strict O(1) time (zero scans,
-/// zero allocations).
+/// zero allocations, direct `Hold::is_empty()` check).
 pub(crate) fn capture_line_reveal_stamp(s: &App, tx: &Tx) -> (LineRevealStamp, bool) {
     let drip_enabled = session_view::experiments::drip(Tracked::untracked(&s.diag.knobs).as_ref());
     let visible =
@@ -105,6 +94,7 @@ pub(crate) fn capture_line_reveal_stamp(s: &App, tx: &Tx) -> (LineRevealStamp, b
     } else {
         None
     };
+    let drip_active = !Tracked::untracked(&s.timeline_fx.line_hold).is_empty();
     let line_hold_ver = Tracked::version(&s.timeline_fx.line_hold);
     let Some((srv, sid)) = active_route else {
         return (
@@ -115,10 +105,9 @@ pub(crate) fn capture_line_reveal_stamp(s: &App, tx: &Tx) -> (LineRevealStamp, b
                 liveness: [0; 8],
                 flags: u8::from(drip_enabled),
             },
-            false,
+            drip_active,
         );
     };
-    let drip_active = Tracked::untracked(&s.timeline_fx.line_hold).session_stamp(sid) != 0;
     let has_transcript = Tracked::untracked(&s.transcripts).contains_key(sid);
     let reduced_motion = *Tracked::untracked(&s.appearance_state.reduced_motion);
     let sw_reduced = session_view::TimelineHost::software_decorative_reduced(s);

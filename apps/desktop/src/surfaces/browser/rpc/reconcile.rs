@@ -236,6 +236,7 @@ pub(super) fn reconcile_sessions(app: &mut App, now: Instant) -> bool {
             &cur_stamp,
         )
     {
+        app.clear_browser_rpc_on_screen_for_deferred_route();
         return false;
     }
     // Skip new-session starts until `POST /api/session` returns (`created_starts`).

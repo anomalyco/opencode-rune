@@ -108,10 +108,15 @@ pub(crate) fn capture_timeline_quiet_input(s: &crate::App, now: f64) -> Timeline
         crate::Route::Session { id, .. } => Some(id.as_str()),
         _ => None,
     };
-    let busy = active_sid.is_some_and(|sid| {
-        Tracked::untracked(&s.timeline_fx.line_hold).session_stamp(sid) != 0
-            || working.settling_row_key(sid).is_some()
-    }) || working.fades.due(now)
+    let agent_rows_due = s
+        .kernel
+        .slots
+        .try_untracked(&crate::agent_rows::AGENT_ROWS)
+        .is_some_and(|ar| ar.has_due_timer(now));
+    let busy = !Tracked::untracked(&s.timeline_fx.line_hold).is_empty()
+        || active_sid.is_some_and(|sid| working.settling_row_key(sid).is_some())
+        || crate::working::has_due_timer(s, now)
+        || agent_rows_due
         || store.viewing.is_some()
         || store.zoom.gliding()
         || store.has_active_playback()
