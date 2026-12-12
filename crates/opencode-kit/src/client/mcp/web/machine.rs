@@ -138,9 +138,12 @@ pub(super) fn step(state: &mut State, event: Event, cfg: BackoffConfig) -> Effec
         (_, Event::PageShow { persisted: true, online: false } | Event::Resume { online: false }) => {
             (State::Offline, Effect::Interrupt)
         }
-        (_, Event::PageShow { persisted: true, online: true } | Event::Resume { online: true }) => {
-            (State::DialReady { delay: cfg.reconnect_min }, Effect::Interrupt)
-        }
+        // Recover only out of parked/backoff states so a `resume` + `pageshow(persisted: true)`
+        // pair is idempotent and never interrupts a fresh dial already in progress.
+        (
+            State::Offline | State::Backoff { .. },
+            Event::PageShow { persisted: true, online: true } | Event::Resume { online: true },
+        ) => (State::DialReady { delay: cfg.reconnect_min }, Effect::Interrupt),
         (State::DialReady { delay }, Event::BeginTokenFetch) => (State::FetchingToken { delay }, Effect::None),
         (State::FetchingToken { delay }, Event::TokenFetched) => (State::Serving { delay, initialized: false }, Effect::None),
         (State::FetchingToken { delay }, Event::TokenUnsupported) => {

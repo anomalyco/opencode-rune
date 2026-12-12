@@ -134,7 +134,9 @@ fn apply_event(control: &Rc<RefCell<McpControl>>, event: Event) {
     }
 }
 
-fn bind_listener(target: &web_sys::EventTarget, name: &'static str, cb: impl FnMut() + 'static) -> (&'static str, Closure<dyn FnMut()>) {
+type ListenerEntry = (&'static str, Closure<dyn FnMut()>);
+
+fn bind_listener(target: &web_sys::EventTarget, name: &'static str, cb: impl FnMut() + 'static) -> ListenerEntry {
     let closure = Closure::<dyn FnMut()>::new(cb);
     target.add_event_listener_with_callback(name, closure.as_ref().unchecked_ref()).ok();
     (name, closure)
@@ -144,9 +146,9 @@ fn bind_listener(target: &web_sys::EventTarget, name: &'static str, cb: impl FnM
 /// `visibilitychange`, `freeze`, and `resume` events and removing all cleanly on drop.
 struct PageListeners {
     window: web_sys::Window,
-    win_listeners: [(&'static str, Closure<dyn FnMut()>); 3],
+    win_listeners: [ListenerEntry; 3],
     on_pageshow: Closure<dyn FnMut(web_sys::PageTransitionEvent)>,
-    doc: Option<(web_sys::Document, [(&'static str, Closure<dyn FnMut()>); 3])>,
+    doc: Option<(web_sys::Document, [ListenerEntry; 3])>,
 }
 
 impl PageListeners {

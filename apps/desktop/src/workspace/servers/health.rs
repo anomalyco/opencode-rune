@@ -469,10 +469,13 @@ fn run(s: &App, before: Shown, fx: rune::machine::Effects<Effect>, tx: &mut Tx) 
                     h.aliases
                         .iter()
                         .filter(|(_, target)| **target == probe.key)
-                        .map(|(alias_key, _)| opencode_servers::health::Probe {
-                            key: alias_key.clone(),
-                            auth: h.conns.get(alias_key).and_then(|c| c.credentials().auth).unwrap_or_default(),
-                            result: probe.result.clone(),
+                        .filter_map(|(alias_key, _)| {
+                            let auth = h.conns.get(alias_key).and_then(|c| c.credentials().auth)?;
+                            Some(opencode_servers::health::Probe {
+                                key: alias_key.clone(),
+                                auth,
+                                result: probe.result.clone(),
+                            })
                         })
                         .collect()
                 });
