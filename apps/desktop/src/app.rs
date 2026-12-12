@@ -62,7 +62,7 @@ pub(crate) static VIEW_RUNS: Slot<ViewRuns> = Slot::new();
 pub(crate) static DISPLAY_HZ: Slot<DisplayHz> = Slot::new();
 pub(crate) static ACTIVE_RENDERER: Slot<ActiveRenderer> = Slot::new();
 /// Per-code-block soft-wrap overrides keyed by `"{row_key}:{block_index}"` (the timeline's Wrap button).
-pub(crate) static CODE_WRAP: Slot<HashMap<String, bool>> = Slot::new();
+pub(crate) static CODE_WRAP: Slot<crate::view::CodeWrapState> = Slot::new();
 /// This window's display math: its wake when an equation finishes, and its say in when cached
 /// bitmaps go (`rune_kit::math::Client`).
 pub(crate) static MATH: Slot<rune_kit::math::Client> = Slot::new();
@@ -71,8 +71,8 @@ pub(crate) static MATH: Slot<rune_kit::math::Client> = Slot::new();
 pub(crate) static FRAMED: Slot<bool> = Slot::new();
 /// Monotonic fixture send counter for synthetic reply/prompt IDs.
 pub(crate) static FIXTURE_SENDS: Slot<u32> = Slot::new();
-/// The subagent call whose row is under the pointer, its chevron slid in (`subagent_card`).
-pub(crate) static AGENT_HOVER: Slot<Option<String>> = Slot::new();
+/// The subagent call whose row is under the pointer, scoped by session (`subagent_card`).
+pub(crate) static AGENT_HOVER: Slot<Option<(String, String)>> = Slot::new();
 
 #[derive(Default)]
 pub struct App {
@@ -635,7 +635,6 @@ impl App {
 
     /// `App::on_active_trim`: bounded periodic sweep on Rune's 30 s sustained active drawing
     /// schedule (`RestEffect::TrimUnused`, zero idle wakeups). Returns `false` (no redraw).
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn active_trim(s: &mut App, tx: &mut rune::Tx) -> bool { crate::shell::memory_reclaim::active_trim(s, tx) }
 
     /// `id` and its loaded parents, up to 32 steps.
