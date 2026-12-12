@@ -517,9 +517,10 @@ pub(crate) fn desktop_rgba(
                 for sx in 0..n {
                     let u = (cx as f32 - padf + (sx as f32 + 0.5) / n as f32) / pxf;
                     let d = round_box(u - 0.5, v - 0.5, 0.5, RADIUS);
-                    let (mut col, mut a) = ([0.0; 3], sh_a);
+                    // Outer box-shadow only draws outside the tile (never darkening the
+                    // translucent light-mode face interior).
+                    let (mut col, mut a) = if d <= 0.0 { (base_rgb, base_a) } else { ([0.0; 3], sh_a) };
                     if d <= 0.0 {
-                        (col, a) = over(base_rgb, base_a, col, a);
                         if glyph_a > 0.0 {
                             (col, a) = over(ink_rgb, ink_a * glyph_a, col, a);
                         }
