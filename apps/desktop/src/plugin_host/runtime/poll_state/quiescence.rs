@@ -1,5 +1,6 @@
 //! Check VM and host work before skipping a poll or settling back to sleep.
 
+use std::cell::Cell;
 use std::sync::atomic::Ordering;
 
 use rune::{Tracked, Tx};
@@ -111,6 +112,140 @@ fn zero_vm_queues_clean(app: &App, tx: &Tx) -> bool {
         && plugins.watcher.as_ref().is_none_or(|w| !w.has_ready())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct QuiescentCleanKey {
+    /// `[tracked_mutation_epoch, plugin_epoch, contrib_epoch, signal_epoch, store_gen, wake_seq,
+    /// media_wake_seq, goal_epoch, server_sources_ver, servers_ver, servers_health_ver, theme_gen,
+    /// host_window_closed_seq, workspace_removed_seq]`.
+    stamps: [u64; 14],
+    theme_active: usize,
+    locale: usize,
+    flags: u8,
+}
+
+#[derive(Clone, Copy)]
+struct QuiescentCleanEntry {
+    slot_ptr: usize,
+    armed_at_bits: u64,
+    next_due_clock: f64,
+    active_render_anchor: u64,
+    has_dormant_due: bool,
+    has_render_reader: bool,
+    key: QuiescentCleanKey,
+}
+
+thread_local! {
+    /// Per-window O(1) clean certificate for `is_plugins_quiescent`, keyed by `PluginPollSlot`
+    /// address so unchanged ticks bypass full stamp, VM, dormant, and host-queue scans.
+    static QUIESCENT_CLEAN_CACHE: Cell<[Option<QuiescentCleanEntry>; 4]> = const { Cell::new([None; 4]) };
+}
+
+#[inline]
+fn capture_quiescent_clean_key(app: &App, plugins: &PluginHost, tx: &Tx, has_dormant_due: bool) -> QuiescentCleanKey {
+    let flags = u8::from(plugins.dark.get())
+        | (u8::from(plugins.window_blurred.get()) << 1)
+        | (u8::from(crate::storage::is_ready()) << 2)
+        | (u8::from(crate::menubar::is_active()) << 3)
+        | (u8::from(crate::updater::shared_enabled()) << 4)
+        | (u8::from(crate::launch::trace::held().is_some()) << 5)
+        | (u8::from(has_dormant_due && tx.input_waiting()) << 6);
+    QuiescentCleanKey {
+        stamps: [
+            rune::tracked::current_mutation_epoch(),
+            epoch(),
+            crate::plugin_host::contrib::epoch(),
+            crate::plugin_host::signal_epoch(),
+            services::store::generation(),
+            plugins.wake_seq.load(Ordering::Acquire),
+            plugins.media_wake_seq.load(Ordering::Acquire),
+            dormant::goal_epoch(app),
+            crate::plugin_host::server_sources::version(),
+            crate::servers::version(),
+            crate::servers::health::version(),
+            crate::themes::generation(),
+            services::app_meta::host_window_closed_seq(),
+            services::app_meta::workspace_removed_seq(),
+        ],
+        theme_active: crate::themes::active(),
+        locale: opencode_i18n::I18N.locale_untracked(),
+        flags,
+    }
+}
+
+fn clear_quiescent_clean(slot: &PluginPollSlot) {
+    let ptr = std::ptr::from_ref(slot) as usize;
+    QUIESCENT_CLEAN_CACHE.with(|cache| {
+        let mut entries = cache.get();
+        let mut changed = false;
+        for entry in &mut entries {
+            if entry.is_some_and(|e| e.slot_ptr == ptr) {
+                *entry = None;
+                changed = true;
+            }
+        }
+        if changed {
+            cache.set(entries);
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn store_quiescent_clean(
+    app: &App, plugins: &PluginHost, tx: &Tx, slot: &PluginPollSlot,
+    armed_at: f64, next_due_clock: f64, active_render_anchor: u64, has_dormant_due: bool,
+) {
+    let slot_ptr = std::ptr::from_ref(slot) as usize;
+    let entry = QuiescentCleanEntry {
+        slot_ptr,
+        armed_at_bits: armed_at.to_bits(),
+        next_due_clock,
+        active_render_anchor,
+        has_dormant_due,
+        has_render_reader: active_render_anchor != 0,
+        key: capture_quiescent_clean_key(app, plugins, tx, has_dormant_due),
+    };
+    QUIESCENT_CLEAN_CACHE.with(|cache| {
+        let mut entries = cache.get();
+        let pos = entries.iter().position(|e| e.is_some_and(|v| v.slot_ptr == slot_ptr)).unwrap_or(entries.len() - 1);
+        entries[pos] = Some(entry);
+        entries[..=pos].rotate_right(1);
+        cache.set(entries);
+    });
+}
+
+fn try_quiescent_clean_hit(app: &App, slot: &PluginPollSlot, now: f64, tx: &Tx, armed_at: f64) -> bool {
+    let ptr = std::ptr::from_ref(slot) as usize;
+    let armed_bits = armed_at.to_bits();
+    let entry = QUIESCENT_CLEAN_CACHE.with(|cache| {
+        cache
+            .get()
+            .into_iter()
+            .flatten()
+            .find(|e| e.slot_ptr == ptr && e.armed_at_bits == armed_bits)
+    });
+    let Some(entry) = entry else {
+        return false;
+    };
+    if now < armed_at || now + 1e-6 >= entry.next_due_clock || app_half::has_running() {
+        return false;
+    }
+    let plugins = Tracked::untracked(&app.plugins);
+    let focused_pill = tx.focused().and_then(|k| k.strip_prefix("plugin-titlebar-"));
+    if plugins.asked.get()
+        || plugins.titlebar_focus.as_deref() != focused_pill
+        || !plugins.dormant.asked.borrow().is_empty()
+        || !plugins.events.borrow().is_empty()
+        || !plugins.pending_requests.borrow().is_empty()
+        || plugins.watcher.as_ref().is_some_and(hot::Watcher::has_ready)
+    {
+        return false;
+    }
+    if capture_quiescent_clean_key(app, plugins, tx, entry.has_dormant_due) != entry.key {
+        return false;
+    }
+    !entry.has_render_reader || services::timeline::render_anchor_state(app) == (entry.active_render_anchor, true)
+}
+
 fn arm_zero_vm_quiescent(app: &App, now: f64, tx: &Tx, next_dormant_at: Option<f64>) {
     let Some(slot) = app.kernel.slots.try_untracked(&PLUGIN_POLL_STATE) else {
         return;
@@ -120,6 +255,7 @@ fn arm_zero_vm_quiescent(app: &App, now: f64, tx: &Tx, next_dormant_at: Option<f
     let mut state = slot.state.get();
     let _ = step(&mut state, PollEvent::SettledZeroVm { now, next_dormant_at, stamp, can_arm });
     slot.state.set(state);
+    clear_quiescent_clean(slot);
 }
 
 /// Steps [`PluginPollState::ZeroVmQuiescent`] at the top of `lifecycle::poll`, skipping
@@ -140,10 +276,14 @@ pub(crate) fn check_zero_vm_quiescent(app: &App, now: f64, tx: &Tx) -> bool {
         // State transitions to `Dirty` immediately when `queues_clean == false`; avoid stamp work.
         let _ = step(&mut state, PollEvent::MarkDirty);
         slot.state.set(state);
+        clear_quiescent_clean(slot);
         return false;
     };
     let effect = step(&mut state, PollEvent::CheckZeroVm { now, stamp, queues_clean });
     slot.state.set(state);
+    if effect != PollEffect::SkipQuiescent {
+        clear_quiescent_clean(slot);
+    }
     effect == PollEffect::SkipQuiescent
 }
 
@@ -160,10 +300,18 @@ pub(crate) fn is_plugins_quiescent(app: &App, now: f64, tx: &Tx) -> bool {
     match slot.state.get() {
         PluginPollState::Dirty => false,
         PluginPollState::ZeroVmQuiescent { armed_at, due, stamp } => {
-            now >= armed_at
+            if try_quiescent_clean_hit(app, slot, now, tx, armed_at) {
+                return true;
+            }
+            let ok = now >= armed_at
                 && now + 1e-6 < due
                 && zero_vm_queues_clean(app, tx)
-                && capture_zero_vm_stamp(app, tx, due.is_finite()) == stamp
+                && capture_zero_vm_stamp(app, tx, due.is_finite()) == stamp;
+            if ok {
+                let plugins = Tracked::untracked(&app.plugins);
+                store_quiescent_clean(app, plugins, tx, slot, armed_at, due, 0, due.is_finite());
+            }
+            ok
         }
         PluginPollState::Quiescent {
             armed_at,
@@ -179,6 +327,9 @@ pub(crate) fn is_plugins_quiescent(app: &App, now: f64, tx: &Tx) -> bool {
             wake_seq,
             vm_fingerprint,
         } => {
+            if try_quiescent_clean_hit(app, slot, now, tx, armed_at) {
+                return true;
+            }
             if now < armed_at
                 || now + 1e-6 >= next_sleep_check_at
                 || next_vm_timer_at.is_some_and(|t| now + 1e-6 >= t)
@@ -197,21 +348,7 @@ pub(crate) fn is_plugins_quiescent(app: &App, now: f64, tx: &Tx) -> bool {
             {
                 return false;
             }
-            let running_vms = lifecycle::running_vm_count(app);
-            let scan = if running_vms == 0 {
-                VmScan {
-                    has_running_vm: false,
-                    any_watches_raw_transcript: false,
-                    any_watches_session_transcript: false,
-                    queues_clean: true,
-                    earliest_deadline: None,
-                    fingerprint: 0,
-                }
-            } else {
-                let cur_closed_seq = services::app_meta::host_window_closed_seq();
-                let cur_removed_seq = services::app_meta::workspace_removed_seq();
-                scan_vms(plugins, cur_closed_seq, cur_removed_seq)
-            };
+            let scan = scan_running_vms(app, plugins);
             if !scan.queues_clean || scan.fingerprint != vm_fingerprint {
                 return false;
             }
@@ -233,12 +370,16 @@ pub(crate) fn is_plugins_quiescent(app: &App, now: f64, tx: &Tx) -> bool {
             if matches!(dormant_state, DormantReadiness::ReadyNow) {
                 return false;
             }
-            if let DormantReadiness::DueAfter(rem) = dormant_state {
-                let due = now + rem.max(0.0);
-                if next_dormant_at.is_none_or(|c| due + 1e-2 < c) || now + 1e-6 >= due {
-                    return false;
+            let dormant_live_due = match dormant_state {
+                DormantReadiness::DueAfter(rem) => {
+                    let due = now + rem.max(0.0);
+                    if next_dormant_at.is_none_or(|c| due + 1e-2 < c) || now + 1e-6 >= due {
+                        return false;
+                    }
+                    Some(due)
                 }
-            }
+                _ => None,
+            };
             if !host_queues_clean(app, plugins, cached_epoch, store_gen, false, anchor_synced) {
                 return false;
             }
@@ -254,7 +395,19 @@ pub(crate) fn is_plugins_quiescent(app: &App, now: f64, tx: &Tx) -> bool {
                 (Some(c), Some(l)) => l < c,
                 _ => false,
             };
-            !timer_armed_earlier && live_next_timer_at.is_none_or(|t| now + 1e-6 < t)
+            let ok = !timer_armed_earlier && live_next_timer_at.is_none_or(|t| now + 1e-6 < t);
+            if ok && !app_half::has_running() {
+                let mut next_due = next_sleep_check_at;
+                for due in [next_vm_timer_at, next_dormant_at, live_next_timer_at, dormant_live_due]
+                    .into_iter()
+                    .flatten()
+                {
+                    next_due = next_due.min(due);
+                }
+                let has_dormant_due = next_dormant_at.is_some() || dormant_live_due.is_some();
+                store_quiescent_clean(app, plugins, tx, slot, armed_at, next_due, cur_anchor, has_dormant_due);
+            }
+            ok
         }
     }
 }
@@ -332,6 +485,20 @@ struct VmScan {
 #[inline]
 fn mix(acc: u64, v: u64) -> u64 {
     acc.rotate_left(13) ^ v.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+fn scan_running_vms(app: &App, plugins: &PluginHost) -> VmScan {
+    if lifecycle::running_vm_count(app) == 0 {
+        return VmScan {
+            has_running_vm: false,
+            any_watches_raw_transcript: false,
+            any_watches_session_transcript: false,
+            queues_clean: true,
+            earliest_deadline: None,
+            fingerprint: 0,
+        };
+    }
+    scan_vms(plugins, services::app_meta::host_window_closed_seq(), services::app_meta::workspace_removed_seq())
 }
 
 fn scan_vms(plugins: &PluginHost, cur_closed_seq: u64, cur_removed_seq: u64) -> VmScan {
@@ -440,23 +607,9 @@ pub(crate) fn check_quiescent(app: &App, snap: PollSnap, tx: &mut Tx) -> bool {
     if !allow_quiesce() {
         return false;
     }
-    let running_vms = lifecycle::running_vm_count(app);
     let has_app_half = app_half::has_running();
     let plugins = rune::Tracked::untracked(&app.plugins);
-    let scan = if running_vms == 0 {
-        VmScan {
-            has_running_vm: false,
-            any_watches_raw_transcript: false,
-            any_watches_session_transcript: false,
-            queues_clean: true,
-            earliest_deadline: None,
-            fingerprint: 0,
-        }
-    } else {
-        let cur_closed_seq = services::app_meta::host_window_closed_seq();
-        let cur_removed_seq = services::app_meta::workspace_removed_seq();
-        scan_vms(plugins, cur_closed_seq, cur_removed_seq)
-    };
+    let scan = scan_running_vms(app, plugins);
     let dormant_state = dormant::readiness(app, tx.input_waiting());
     let dormant_ready = matches!(dormant_state, dormant::DormantReadiness::ReadyNow);
     let (active_render_anchor, timeline_anchor_synced) = services::timeline::render_anchor_state(app);
@@ -527,6 +680,7 @@ pub(crate) fn check_quiescent(app: &App, snap: PollSnap, tx: &mut Tx) -> bool {
         }),
     );
     slot.state.set(state);
+    clear_quiescent_clean(slot);
     if effect == PollEffect::SkipQuiescent {
         sync_timer_wake(slot, snap.now, live_next_timer_at, tx);
         true
@@ -560,6 +714,7 @@ pub(crate) fn settle(app: &App, snap: PollSnap, changed: bool, asked: bool, dorm
         let mut st = slot.state.get();
         let _ = step(&mut st, PollEvent::MarkDirty);
         slot.state.set(st);
+        clear_quiescent_clean(slot);
         return;
     }
     let exit_epoch = epoch();
@@ -572,22 +727,8 @@ pub(crate) fn settle(app: &App, snap: PollSnap, changed: bool, asked: bool, dorm
         && exit_store_gen == snap.entry_store_gen
         && exit_wake_seq == snap.entry_wake_seq
         && exit_transcript == snap.transcript_stamp;
-    let running_vms = lifecycle::running_vm_count(app);
     let has_app_half = app_half::has_running();
-    let scan = if running_vms == 0 {
-        VmScan {
-            has_running_vm: false,
-            any_watches_raw_transcript: false,
-            any_watches_session_transcript: false,
-            queues_clean: true,
-            earliest_deadline: None,
-            fingerprint: 0,
-        }
-    } else {
-        let cur_closed_seq = services::app_meta::host_window_closed_seq();
-        let cur_removed_seq = services::app_meta::workspace_removed_seq();
-        scan_vms(plugins, cur_closed_seq, cur_removed_seq)
-    };
+    let scan = scan_running_vms(app, plugins);
     let any_live_vm = scan.has_running_vm || has_app_half;
     let dormant_ready = matches!(dormant_state, dormant::DormantReadiness::ReadyNow);
     let (active_render_anchor, timeline_anchor_synced) = services::timeline::render_anchor_state(app);
@@ -616,6 +757,7 @@ pub(crate) fn settle(app: &App, snap: PollSnap, changed: bool, asked: bool, dorm
             let mut st = slot.state.get();
             let _ = step(&mut st, PollEvent::MarkDirty);
             slot.state.set(st);
+            clear_quiescent_clean(slot);
         }
         return;
     }
@@ -643,4 +785,5 @@ pub(crate) fn settle(app: &App, snap: PollSnap, changed: bool, asked: bool, dorm
         },
     );
     slot.state.set(state);
+    clear_quiescent_clean(slot);
 }

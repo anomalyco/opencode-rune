@@ -6,7 +6,6 @@ use opencode_plugin_spec as spec;
 
 use super::super::{Completer, Data, JsError, JsResult, json_to_data, map};
 use super::ServerReqParams;
-use crate::App;
 use crate::plugin_host::cx;
 
 #[allow(clippy::too_many_arguments)]
@@ -57,7 +56,17 @@ pub(super) fn dispatch_server_response(
                 });
             }
             (local, _) => {
+                let is_local = local.is_some();
                 let path = local.unwrap_or(path);
+                let Some(srv) = app.live_server_cloned() else {
+                    let error = if is_local {
+                        "This app has no local server"
+                    } else {
+                        "This window has no server"
+                    };
+                    done.complete(server_err(error.into()));
+                    return;
+                };
                 let goal_probe = (is_builtin_goal
                     && normalize_method(&method) == "POST"
                     && (path == "/api/rpc/opencode.goal/get"
@@ -72,17 +81,14 @@ pub(super) fn dispatch_server_response(
                         .to_owned();
                     let srv_id = super::super::session::server_id(crate::servers::runtime::active(app));
                     let epoch = crate::plugin_host::dormant::goal_epoch(app);
-                    Some((srv_id, sid, epoch))
+                    let queue = crate::plugin_host::runtime::event_wakes::goal_settlement_queue(app);
+                    Some((srv_id, sid, epoch, queue))
                 })
                 .flatten();
-                app.job(move |srv| {
-                    let settled = finish_server_request(srv, &method, &path, body, &params, done, goal_probe.is_some());
-                    if let (Some((srv_id, sid, epoch)), Some(is_empty)) = (goal_probe, settled) {
-                        Box::new(move |app: &mut App, _: &mut rune::Tx| {
-                            crate::plugin_host::dormant::note_goal_settled(app, &srv_id, &sid, epoch, is_empty);
-                        }) as crate::jobs::Apply
-                    } else {
-                        Box::new(|_: &mut App, _: &mut rune::Tx| {}) as crate::jobs::Apply
+                crate::plugin_host::tasks::run(move || {
+                    let settled = finish_server_request(&srv, &method, &path, body, &params, done, goal_probe.is_some());
+                    if let (Some((srv_id, sid, epoch, queue)), Some(is_empty)) = (goal_probe, settled) {
+                        queue.push(srv_id, sid, epoch, is_empty);
                     }
                 });
             }

@@ -53,6 +53,10 @@ module.exports = plugin.defineWindow((ctx) => {
         }));
     }
 
+    function nowSeconds() {
+        return Date.now() / 1000;
+    }
+
     function cancelAttachTimer() {
         if (attachTimer != null) {
             task.cancel(attachTimer);
@@ -120,7 +124,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 const token = effect.token;
                 attachTimer = task.delay(effect.delay, () => {
                     attachTimer = null;
-                    dispatch({ type: "attach.due", token });
+                    dispatch({ type: "attach.due", token, now: nowSeconds() });
                 });
             } else if (effect.type === "cancel-attach") {
                 cancelAttachTimer();
@@ -194,12 +198,27 @@ module.exports = plugin.defineWindow((ctx) => {
             if (t && t.key === session.id && t.directory === session.directory) {
                 return;
             }
-            dispatch({ type: "attach", key: session.id, directory: session.directory });
+            dispatch({ type: "attach", key: session.id, directory: session.directory, now: nowSeconds() });
         } else if (state.target != null || state.pace.kind !== "idle") {
             dispatch({ type: "detach" });
         }
     }
     Sessions.RoutedChanged.Connect(attach);
+    if (Server.Connected != null) {
+        Server.Connected.Connect((up) => {
+            const routed = Sessions.Routed();
+            dispatch({
+                type: "server.connected",
+                up: Boolean(up),
+                now: nowSeconds(),
+                routedKey: routed && routed.id !== "" ? routed.id : null,
+                routedDirectory: routed && routed.id !== "" ? routed.directory : null,
+            });
+            if (up) {
+                attach(routed);
+            }
+        });
+    }
     attach(Sessions.Routed());
 
     Server.OnEvent("rpc.opencode.goal.changed").Connect((event) => {
