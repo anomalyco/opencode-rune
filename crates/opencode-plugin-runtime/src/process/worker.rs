@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use super::{
     DetachedSpawnGuard, Encoding, End, Event, Job, Killer, Life, LifeEvent, MAX_OUTPUT_BYTES,
-    RESOLVER, floor_char_boundary, platform,
+    RESOLVER, platform, truncate_bounded,
 };
 
 /// On the supervisor queue: starts `job`'s process and the threads that read and wait for it.
@@ -165,10 +165,7 @@ impl StderrFile {
         let mut decoder = Decoder::new(encoding);
         let mut text = decoder.decode(&bytes);
         text.push_str(&decoder.flush());
-        if text.len() > MAX_OUTPUT_BYTES {
-            let cut = floor_char_boundary(&text, MAX_OUTPUT_BYTES);
-            text.truncate(cut);
-        }
+        truncate_bounded(&mut text, MAX_OUTPUT_BYTES);
         text
     }
 }
@@ -222,9 +219,31 @@ impl Decoder {
     }
 
     fn decode(&mut self, chunk: &[u8]) -> String {
-        let utf16 = *self.utf16.get_or_insert_with(|| utf16_like(chunk));
         let mut bytes = std::mem::take(&mut self.carry);
         bytes.extend_from_slice(chunk);
+        if bytes.is_empty() {
+            return String::new();
+        }
+        let utf16 = match self.utf16 {
+            Some(flag) => flag,
+            None => {
+                // Hold back an undecided 1-byte `0xFF` UTF-16LE BOM prefix (or a 2..=3 byte
+                // `[non-NUL, 0x00, ..]` BOM-less UTF-16LE prefix) until enough bytes arrive,
+                // without delaying normal short UTF-8 prompts.
+                let undecided_utf16 = (bytes.len() == 1 && bytes[0] == 0xff)
+                    || ((2..4).contains(&bytes.len())
+                        && !bytes.starts_with(&[0xff, 0xfe])
+                        && bytes[0] != 0
+                        && bytes[1] == 0);
+                if undecided_utf16 {
+                    self.carry = bytes;
+                    return String::new();
+                }
+                let flag = utf16_like(&bytes);
+                self.utf16 = Some(flag);
+                flag
+            }
+        };
         if utf16 {
             let mut cut = bytes.len() & !1;
             // Hold back a trailing UTF-16 high surrogate so a surrogate pair split across a
@@ -244,13 +263,43 @@ impl Decoder {
             }
             return text;
         }
-        let valid = match std::str::from_utf8(&bytes) {
-            Ok(_) => bytes.len(),
-            Err(e) if e.error_len().is_none() => e.valid_up_to(),
-            Err(_) => bytes.len(),
+        // Fast path when the entire chunk is valid UTF-8 (zero copy).
+        let bytes = match String::from_utf8(bytes) {
+            Ok(s) => return s,
+            Err(e) => e.into_bytes(),
         };
-        self.carry = bytes.split_off(valid);
-        String::from_utf8_lossy(&bytes).into_owned()
+        // Walk past earlier invalid UTF-8 bytes so a valid incomplete multi-byte sequence at the
+        // end of the chunk is still carried over intact to the next chunk.
+        let mut out = String::with_capacity(bytes.len());
+        let mut pos = 0;
+        while pos < bytes.len() {
+            match std::str::from_utf8(&bytes[pos..]) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    pos = bytes.len();
+                }
+                Err(err) => {
+                    let valid_len = err.valid_up_to();
+                    if valid_len > 0 {
+                        if let Ok(valid) = std::str::from_utf8(&bytes[pos..pos + valid_len]) {
+                            out.push_str(valid);
+                        }
+                        pos += valid_len;
+                    }
+                    match err.error_len() {
+                        Some(bad_len) => {
+                            out.push(char::REPLACEMENT_CHARACTER);
+                            pos += bad_len;
+                        }
+                        None => {
+                            self.carry = bytes[pos..].to_vec();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     fn flush(&mut self) -> String {

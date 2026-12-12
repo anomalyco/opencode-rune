@@ -54,7 +54,7 @@ fn untrack_doc(doc_id: u64) {
 
 /// Closes every Office document opened by `half` from VMs other than `keep_vm` and cancels any
 /// in-flight `Office.OpenAsync` reads from those VMs so late arrivals never leak into `REGISTRY`.
-pub(super) fn reap(half: &Half, keep_vm: Option<u64>) {
+pub(crate) fn reap(half: &Half, keep_vm: Option<u64>) {
     let token = Rc::as_ptr(&half.token) as usize;
     PENDING_OPENS.with_borrow_mut(|pending| {
         pending.retain(|_, (owner_tok, owner_vm, weak)| {
@@ -63,7 +63,7 @@ pub(super) fn reap(half: &Half, keep_vm: Option<u64>) {
     });
     let to_close: Vec<u64> = OWNED_DOCS.with_borrow_mut(|docs| {
         let mut gone = Vec::new();
-        docs.retain(|&doc_id, &(owner_tok, owner_vm)| {
+        docs.retain(|&doc_id, &mut (owner_tok, owner_vm)| {
             let remove = owner_tok == token && Some(owner_vm) != keep_vm;
             if remove {
                 gone.push(doc_id);
@@ -170,24 +170,7 @@ fn finish_open(
     };
     let size = bytes.len();
     if bytes.starts_with(ZIP) {
-        let doc_id = opencode_feature_office::registry::open(kind, bytes, size, waker, move |ans| {
-            done.resolve(spec::OfficeFile {
-                size: i64::try_from(ans.size).unwrap_or(i64::MAX),
-                signature: spec::OfficeSignature::Zip,
-                document: ans.document.map(|doc| spec::OfficeDocument {
-                    id: doc.id as i64,
-                    kind: match doc.kind {
-                        crate::office::Kind::Document => spec::OfficeKind::Docx,
-                        crate::office::Kind::Spreadsheet => spec::OfficeKind::Xlsx,
-                        crate::office::Kind::Presentation => spec::OfficeKind::Pptx,
-                    },
-                    pages: doc.pages as i64,
-                    sheets: doc.sheets,
-                }),
-                error: ans.error,
-            });
-        });
-        if let Some(id) = doc_id {
+        if let Some(id) = registry::open(kind, bytes, size, waker, done.into_raw()) {
             track_doc(token, vm, id);
         }
     } else {

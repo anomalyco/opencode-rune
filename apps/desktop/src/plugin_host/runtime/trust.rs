@@ -10,7 +10,7 @@ use super::boot::save_record;
 use super::lifecycle::{drive, sync};
 use crate::App;
 use crate::palette::Pal;
-use crate::plugin_host::{Life, LifeEvent, Trust, TrustEffect, TrustEvent, console};
+use crate::plugin_host::{Life, LifeEvent, Origin, Trust, TrustEffect, TrustEvent, console};
 use crate::view::UI;
 use opencode_ui::widgets::{self, DialogKind, DialogSize, Fit, button};
 use rune_kit::ButtonVariant;
@@ -78,11 +78,14 @@ fn step_trust_inner(app: &mut App, i: usize, event: TrustEvent, broadcast: bool)
     let was_unknown = matches!(app.plugins.list[i].trust, Trust::Unknown { .. });
     let trust = std::mem::replace(&mut app.plugins.list[i].trust, Trust::NotNeeded);
     let (trust, effects) = trust.step(event);
-    let deferred_now = was_unknown && matches!(trust, Trust::Deferred { .. });
+    let deferred_hash = match &trust {
+        Trust::Deferred { hash } if was_unknown => Some(hash.clone()),
+        _ => None,
+    };
     app.plugins.list[i].trust = trust;
     let id = app.plugins.list[i].manifest.id.clone();
-    if broadcast && deferred_now {
-        sync::broadcast_trust_deferred(app, &id);
+    if broadcast && deferred_hash.is_some() {
+        sync::broadcast_trust_deferred(app, &id, deferred_hash);
     }
     for effect in effects {
         match effect {
@@ -106,19 +109,27 @@ fn step_trust_inner(app: &mut App, i: usize, event: TrustEvent, broadcast: bool)
                 app.plugins.trusted.remove(&id);
             }
             TrustEffect::Load => {
-                drive(app, i, LifeEvent::Load);
-                if broadcast {
+                let start_now = if broadcast {
+                    let files = match &app.plugins.list[i].origin {
+                        Origin::Dir { files, .. } => Some(files.clone()),
+                        Origin::Embedded { .. } => None,
+                    };
                     match &app.plugins.list[i].trust {
                         Trust::Granted { hash } => {
                             let hash = hash.clone();
-                            sync::broadcast_trust_granted(app, &id, hash, true);
+                            sync::broadcast_trust_granted(app, &id, hash, true, files)
                         }
                         Trust::GrantedThisRun { hash } => {
                             let hash = hash.clone();
-                            sync::broadcast_trust_granted(app, &id, hash, false);
+                            sync::broadcast_trust_granted(app, &id, hash, false, files)
                         }
-                        _ => {}
+                        _ => true,
                     }
+                } else {
+                    true
+                };
+                if start_now {
+                    drive(app, i, LifeEvent::Load);
                 }
             }
             TrustEffect::Report(e) => console::push(&id, LogLevel::Error, &e),

@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,8 +14,8 @@ use rune_psychoscript::bridge::{HostCtx, Val};
 use rune_psychoscript::{Completer, Data, JsError, JsFn, JsResult, JsVal};
 
 use super::{
-    Control, Encoding, End, Event, MAX_OUTPUT_BYTES, Spec, floor_char_boundary, launch,
-    push_bounded,
+    Control, Encoding, End, Event, MAX_EXIT_ERROR_BYTES, MAX_OUTPUT_BYTES, Spec, launch,
+    push_bounded, truncate_bounded,
 };
 use crate::bindings::{
     HostHandle, TypedCompleter, records::process_handle as handle_keys, services::process as binding,
@@ -26,11 +26,13 @@ use crate::js::{arg_opt_bool, arg_str, async_method, call_fn_val, map, method};
 /// avoids `Instant` addition overflow or leaking near-immortal timeout threads).
 const MAX_TIMEOUT_S: f64 = 2_147_483.0;
 
-/// Queued process output/exit events with tracked buffered UTF-8 byte budget.
+/// Queued process output/exit events with tracked buffered UTF-8 byte budget and the set of
+/// live process ids permitted to enqueue new events.
 #[derive(Default)]
 pub struct InboxQueue {
     events: Vec<(u64, Event)>,
     bytes: usize,
+    accepted: HashSet<u64>,
 }
 
 fn event_bytes(event: &Event) -> usize {
@@ -116,6 +118,7 @@ impl Procs {
                     let mut old = std::mem::take(&mut q.events);
                     for (id, event) in old.drain(..) {
                         let Some(p) = procs.get(&id) else {
+                            q.accepted.remove(&id);
                             discarded.push((id, event));
                             continue;
                         };
@@ -193,6 +196,9 @@ impl Procs {
             keep
         });
         let dropped = if let Ok(mut q) = self.inbox.lock() {
+            // Retire reaped process ids atomically with pruning `q.events` so late worker
+            // callbacks for reaped processes are dropped immediately and never refill the inbox.
+            q.accepted.retain(|id| procs.contains_key(id));
             let mut kept = Vec::new();
             let mut kept_bytes = 0usize;
             let mut dropped = Vec::new();
@@ -315,7 +321,17 @@ fn spawn(
 ) -> JsResult<Val> {
     let spec = spec_from_contract(raw_spec, false);
     let detached = spec.detached;
+    let sig_fn = script_signal.val(ctx);
+    let output_val = call_fn_val(ctx, sig_fn, Val::UNDEFINED, &[])?;
+    let exited_val = call_fn_val(ctx, sig_fn, Val::UNDEFINED, &[])?;
+    let output = JsVal::pin(ctx, output_val)
+        .ok_or_else(|| JsError::runtime("Process.Spawn: failed to pin Output signal"))?;
+    let exited = JsVal::pin(ctx, exited_val)
+        .ok_or_else(|| JsError::runtime("Process.Spawn: failed to pin Exited signal"))?;
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut q) = procs.inbox.lock() {
+        q.accepted.insert(id);
+    }
     let inbox = procs.inbox.clone();
     let has_pending = procs.has_pending.clone();
     let waker = get_waker();
@@ -324,33 +340,36 @@ fn spawn(
         let dropped_event = {
             let lock = inbox.lock();
             if let Ok(mut q) = lock {
-                match event {
-                    Event::Output { stream, mut text } => {
-                        let avail = MAX_OUTPUT_BYTES.saturating_sub(q.bytes);
-                        if avail == 0 {
-                            Some(Event::Output { stream, text })
-                        } else {
-                            if text.len() > avail {
-                                let cut = floor_char_boundary(&text, avail);
-                                text.truncate(cut);
-                            }
-                            if !text.is_empty() {
-                                q.bytes = q.bytes.saturating_add(text.len());
-                                q.events.push((id, Event::Output { stream, text }));
-                                has_pending.store(true, Ordering::Release);
-                                wake = true;
-                                None
-                            } else {
+                if !q.accepted.contains(&id) {
+                    Some(event)
+                } else {
+                    match event {
+                        Event::Output { stream, mut text } => {
+                            let avail = MAX_OUTPUT_BYTES.saturating_sub(q.bytes);
+                            if avail == 0 {
                                 Some(Event::Output { stream, text })
+                            } else {
+                                truncate_bounded(&mut text, avail);
+                                if !text.is_empty() {
+                                    q.bytes = q.bytes.saturating_add(text.len());
+                                    q.events.push((id, Event::Output { stream, text }));
+                                    has_pending.store(true, Ordering::Release);
+                                    wake = true;
+                                    None
+                                } else {
+                                    Some(Event::Output { stream, text })
+                                }
                             }
                         }
-                    }
-                    Event::Exit { code, error } => {
-                        q.bytes = q.bytes.saturating_add(error.len());
-                        q.events.push((id, Event::Exit { code, error }));
-                        has_pending.store(true, Ordering::Release);
-                        wake = true;
-                        None
+                        Event::Exit { code, mut error } => {
+                            q.accepted.remove(&id);
+                            truncate_bounded(&mut error, MAX_EXIT_ERROR_BYTES);
+                            q.bytes = q.bytes.saturating_add(error.len());
+                            q.events.push((id, Event::Exit { code, error }));
+                            has_pending.store(true, Ordering::Release);
+                            wake = true;
+                            None
+                        }
                     }
                 }
             } else {
@@ -362,13 +381,6 @@ fn spawn(
             w();
         }
     });
-    let sig_fn = script_signal.val(ctx);
-    let output_val = call_fn_val(ctx, sig_fn, Val::UNDEFINED, &[])?;
-    let exited_val = call_fn_val(ctx, sig_fn, Val::UNDEFINED, &[])?;
-    let output = JsVal::pin(ctx, output_val)
-        .ok_or_else(|| JsError::runtime("Process.Spawn: failed to pin Output signal"))?;
-    let exited = JsVal::pin(ctx, exited_val)
-        .ok_or_else(|| JsError::runtime("Process.Spawn: failed to pin Exited signal"))?;
     procs.procs.borrow_mut().insert(
         id,
         Proc {
@@ -444,7 +456,8 @@ fn run(
             }
             drop(text);
         }
-        Event::Exit { code, error } => {
+        Event::Exit { code, mut error } => {
+            truncate_bounded(&mut error, MAX_EXIT_ERROR_BYTES);
             let (stdout, stderr, done) = {
                 let Ok(mut o) = out.lock() else { return };
                 (std::mem::take(&mut o.0), std::mem::take(&mut o.1), o.2.take())

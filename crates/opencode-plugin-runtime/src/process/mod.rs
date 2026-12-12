@@ -28,6 +28,10 @@ use std::time::Duration;
 /// (`16 MiB`, matching `websocket/native.rs`) so runaway child output cannot OOM the host.
 pub const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 
+/// Maximum UTF-8 bytes retained for a process exit error string (preserving exit delivery while
+/// preventing unbounded heap growth).
+pub(super) const MAX_EXIT_ERROR_BYTES: usize = 64 * 1024;
+
 /// Largest valid UTF-8 char boundary in `s` at or before `index`.
 pub(super) fn floor_char_boundary(s: &str, mut index: usize) -> usize {
     if index >= s.len() {
@@ -37,6 +41,16 @@ pub(super) fn floor_char_boundary(s: &str, mut index: usize) -> usize {
         index -= 1;
     }
     index
+}
+
+/// Truncates `text` in place to at most `max_bytes` UTF-8 bytes on a valid char boundary and
+/// shrinks excess heap capacity when a much larger buffer was truncated.
+pub(super) fn truncate_bounded(text: &mut String, max_bytes: usize) {
+    if text.len() > max_bytes {
+        let cut = floor_char_boundary(text, max_bytes);
+        text.truncate(cut);
+        text.shrink_to_fit();
+    }
 }
 
 /// Appends as much of `chunk` into `dst` as fits within `max_bytes` total UTF-8 bytes on a valid

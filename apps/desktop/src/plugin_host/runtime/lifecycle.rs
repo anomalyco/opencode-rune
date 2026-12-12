@@ -19,7 +19,7 @@ use super::{app_half, dormant, hot, plugin, poll_state, sources, vm};
 use crate::App;
 use crate::plugin_host::{
     FlyoutEvent, Hot, HotEffect, Life, LifeEffect, LifeEvent, Origin, Overlay, Trust, TrustEvent,
-    bump, console, cx, epoch, mark, project_request, requests, server_sources, servers, services, stores, tasks,
+    bump, console, cx, epoch, mark, project_request, requests, servers, services, stores, tasks,
 };
 use crate::shell::perf::spans;
 
@@ -54,8 +54,13 @@ fn start(app: &mut App, i: usize) {
         let id = app.plugins.list[i].manifest.id.clone();
         stores::load(app, vec![id.clone()], false, move |app, tx| {
             if let Some(i) = app.plugins.find(&id).filter(|&i| matches!(app.plugins.list[i].life, Life::Loading)) {
-                if app.plugins.disabled.contains(&id) {
+                if app.plugins.disabled.contains(&id) || sync::has_pending_teardown(&id) {
                     app.plugins.list[i].life = Life::Disabled;
+                    crate::plugin_host::contrib::bump();
+                    bump();
+                    poll_state::mark_dirty(app);
+                } else if !app.plugins.list[i].trust.allows() {
+                    app.plugins.list[i].life = Life::AwaitingTrust;
                     crate::plugin_host::contrib::bump();
                     bump();
                     poll_state::mark_dirty(app);
@@ -112,6 +117,20 @@ pub(super) fn start_app_half(app: &mut App, id: &str) -> bool {
 /// [`start`] once plugin `i`'s values are in memory.
 fn start_loaded(app: &mut App, i: usize) {
     let id = app.plugins.list[i].manifest.id.clone();
+    if app.plugins.disabled.contains(&id) || sync::has_pending_teardown(&id) {
+        app.plugins.list[i].life = Life::Disabled;
+        crate::plugin_host::contrib::bump();
+        bump();
+        poll_state::mark_dirty(app);
+        return;
+    }
+    if !app.plugins.list[i].trust.allows() {
+        app.plugins.list[i].life = Life::AwaitingTrust;
+        crate::plugin_host::contrib::bump();
+        bump();
+        poll_state::mark_dirty(app);
+        return;
+    }
     super::first_screen::migrate_pairing_keep_screen_active(app, &id);
     let precompiled = app.plugins.list[i].precompiled.take();
     let (manifest, origin, tier) = {
@@ -319,9 +338,13 @@ pub fn reload(app: &mut App, i: usize, prepared: Option<hot::Prepared>) {
         step_trust_local(app, i, TrustEvent::FilesChanged(prepared.hash.clone()));
         if !app.plugins.list[i].trust.allows() {
             let id = app.plugins.list[i].manifest.id.clone();
-            sync::broadcast_trust_invalidated(app, &id, prepared.hash.clone());
-            app_half::stop(&id);
-            return drive(app, i, LifeEvent::NeedTrust);
+            let files = match &app.plugins.list[i].origin {
+                Origin::Dir { files, .. } => Some(files.clone()),
+                Origin::Embedded { .. } => None,
+            };
+            drive(app, i, LifeEvent::NeedTrust);
+            sync::broadcast_trust_invalidated(app, &id, prepared.hash.clone(), files);
+            return;
         }
     }
     let p = &app.plugins.list[i];
@@ -334,6 +357,8 @@ pub fn reload(app: &mut App, i: usize, prepared: Option<hot::Prepared>) {
     let p = &app.plugins.list[i];
     let Some(script) = p.script() else { return };
     let half = p.half.clone();
+    #[cfg(all(feature = "office", not(target_arch = "wasm32")))]
+    let prev_vm = half.adopted_vm.get();
     let result = cx::enter(app, || script.reload_compiled(prepared.sources, prepared.compiled, prepared.compile));
     let vm = script.vm_id();
     let id = app.plugins.list[i].manifest.id.clone();
@@ -346,6 +371,8 @@ pub fn reload(app: &mut App, i: usize, prepared: Option<hot::Prepared>) {
         }
         Err(e) => {
             half.made.borrow_mut().take();
+            #[cfg(all(feature = "office", not(target_arch = "wasm32")))]
+            services::office::reap(&half, prev_vm);
             Err(e.message)
         }
     };
@@ -713,10 +740,8 @@ pub fn toggle(app: &mut App, id: &str, tx: &mut Tx) {
             app.plugins.disabled.insert(id.to_owned());
             // A plugin from outside the app: the OK goes with the switch, so on again asks again.
             step_trust_local(app, i, TrustEvent::Revoke);
-            // Broadcast sibling window disables before stopping the shared app half.
+            // Coordinate sibling window disables before stopping the shared app half + server sources.
             sync::broadcast_disable(app, id, revoke_trust);
-            app_half::stop(id);
-            server_sources::forget(id);
         }
         // Deferred after "Not now" (switch OFF): the first click re-opens the trust prompt.
         Life::AwaitingTrust => {
@@ -724,8 +749,9 @@ pub fn toggle(app: &mut App, id: &str, tx: &mut Tx) {
             let allows = p.trust.allows();
             app.plugins.disabled.remove(id);
             if allows {
-                drive(app, i, LifeEvent::Load);
-                sync::broadcast_enable(app, id);
+                if sync::broadcast_enable(app, id) {
+                    drive(app, i, LifeEvent::Load);
+                }
             } else {
                 step_trust(app, i, TrustEvent::Ask);
             }
@@ -734,8 +760,9 @@ pub fn toggle(app: &mut App, id: &str, tx: &mut Tx) {
             let allows = p.trust.allows();
             app.plugins.disabled.remove(id);
             if allows {
-                drive(app, i, LifeEvent::Load);
-                sync::broadcast_enable(app, id);
+                if sync::broadcast_enable(app, id) {
+                    drive(app, i, LifeEvent::Load);
+                }
             } else {
                 step_trust(app, i, TrustEvent::Ask);
                 drive(app, i, LifeEvent::NeedTrust);

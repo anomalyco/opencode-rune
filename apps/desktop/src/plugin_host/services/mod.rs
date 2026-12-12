@@ -18,7 +18,7 @@ pub mod images;
 mod net;
 pub mod notifications;
 #[cfg(all(feature = "office", not(target_arch = "wasm32")))]
-mod office;
+pub(crate) mod office;
 mod plugins;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod power;
