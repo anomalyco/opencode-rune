@@ -20,11 +20,12 @@
 //!     `(private_commit - live) - commit_overhead >= 48 MiB`, or `peak_live - live >= 4 MiB`,
 //!   - `Active`: `peak_live - live >= 16 MiB`, `(anon - live) - anon_overhead > 24 MiB`, or
 //!     `(private_commit - live) - commit_overhead >= 48 MiB`.
-//! - Runs one post-boot `HeapOptimizeResources` + multi-heap `HeapCompact` (`GetProcessHeaps`)
-//!   pass 15 s after launch ready (when input is quiet and no full rest/compaction has run yet)
-//!   so startup allocation spikes settle and `HeapBaseline` anchors low.
-//! - Uses only `HeapOptimizeResources` and `HeapCompact` (never calls `EmptyWorkingSet` or
-//!   `SetProcessWorkingSetSizeEx`, avoiding forced working-set trim faults).
+//! - Runs one post-boot `HeapOptimizeResources` + `HeapCompact(GetProcessHeap(), 0)` pass 15 s
+//!   after launch ready (when input is quiet and no full rest/compaction has run yet) so startup
+//!   allocation spikes settle and `HeapBaseline` anchors low.
+//! - Uses only `HeapOptimizeResources` and `HeapCompact(GetProcessHeap(), 0)` (never enumerates
+//!   foreign private heaps via `GetProcessHeaps` and never calls `EmptyWorkingSet` or
+//!   `SetProcessWorkingSetSizeEx`).
 
 use std::cell::Cell;
 use std::sync::Mutex;
@@ -46,11 +47,9 @@ const COMPACT_COOLDOWN: Duration = Duration::from_secs(90);
 /// do not immediately collide with the front-end optimize worker.
 const OPTIMIZE_TO_COMPACT_GAP: Duration = Duration::from_secs(2);
 
-/// Delay after launch ready before the one-shot post-boot `SegmentHeap` optimize + multi-heap
+/// Delay after launch ready before the one-shot post-boot `SegmentHeap` optimize + default-heap
 /// compact baseline pass runs.
 const POST_BOOT_DELAY: Duration = Duration::from_secs(15);
-/// Maximum process heap handles enumerated for secondary `HeapCompact` passes.
-const MAX_PROCESS_HEAPS: usize = 256;
 
 /// Excess `SegmentHeap` working-set overhead (`anon - live`) above baseline triggering `Maintenance` compaction.
 const MAINTENANCE_OVERHEAD_BYTES: u64 = 8 * 1024 * 1024;
@@ -262,29 +261,28 @@ enum Effect {
     None,
     /// Lightweight front-end `HeapOptimizeResources` pass (`crate::optimize_windows_heaps_bg`).
     Optimize,
-    /// Full off-UI `HeapOptimizeResources` + `HeapCompact` compaction.
+    /// Full off-UI `HeapOptimizeResources` + `HeapCompact(GetProcessHeap(), 0)` compaction.
     Compact,
-    /// One-shot post-boot `HeapOptimizeResources` + multi-heap `HeapCompact` (`GetProcessHeaps`).
-    PostBootCompact,
 }
 
 /// Explicit state machine scheduling the one-shot post-boot Windows `SegmentHeap` baseline pass
-/// 15 s after launch ready (superseded if a full rest or compaction runs earlier).
+/// 15 s after launch ready. Stays `Scheduled` until a compaction worker actually acquires the
+/// single-flight guard (or full rest compacts earlier) so a busy/failed spawn retries cleanly.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum PostBootState { #[default] WaitingReady, Scheduled { due: Instant }, Done }
 
 #[derive(Clone, Copy, Debug)]
 enum PostBootEvent {
     Poll { ready: bool, now: Instant, input_quiet: bool, gate_busy: bool },
-    Compacted,
+    Spawned,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PostBootEffect { None, Run }
+enum PostBootEffect { None, TryCompact }
 
 fn step_post_boot(state: &mut PostBootState, event: PostBootEvent) -> PostBootEffect {
     match (*state, event) {
-        (_, PostBootEvent::Compacted) => { *state = PostBootState::Done; PostBootEffect::None }
+        (_, PostBootEvent::Spawned) => { *state = PostBootState::Done; PostBootEffect::None }
         (PostBootState::WaitingReady, PostBootEvent::Poll { ready: true, now, .. }) => {
             *state = PostBootState::Scheduled { due: now + POST_BOOT_DELAY };
             PostBootEffect::None
@@ -292,8 +290,7 @@ fn step_post_boot(state: &mut PostBootState, event: PostBootEvent) -> PostBootEf
         (PostBootState::Scheduled { due }, PostBootEvent::Poll { now, input_quiet: true, gate_busy: false, .. })
             if now >= due =>
         {
-            *state = PostBootState::Done;
-            PostBootEffect::Run
+            PostBootEffect::TryCompact
         }
         _ => PostBootEffect::None,
     }
@@ -385,7 +382,7 @@ fn step(state: &mut State, event: Event) -> Effect {
                 kind: SweepKind::Maintenance,
                 optimize_ready_at: now + COMPACT_COOLDOWN,
             };
-            Effect::PostBootCompact
+            Effect::Compact
         }
         (_, Event::FullRest { now, live }) => {
             *state = State::Armed {
@@ -607,66 +604,28 @@ impl Drop for FinishGuard {
     }
 }
 
-/// Compacts eligible secondary process heaps via `GetProcessHeaps` + `HeapCompact(h, 0)` after
-/// `compact_now()` has already optimized and compacted the default process heap under
-/// `WIN_HEAP_OPT_RUNNING`.
-#[allow(unsafe_code)]
-fn compact_secondary_process_heaps() {
-    use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::System::Memory::{GetProcessHeap, GetProcessHeaps, HeapCompact};
-
-    // SAFETY: `GetProcessHeap` / `GetProcessHeaps` are read-only process heap queries; bounds are
-    // checked against the returned count, null and default handles are skipped, and `dwFlags = 0`
-    // acquires each heap's serialization lock inside `HeapCompact`.
-    unsafe {
-        let default_heap = GetProcessHeap();
-        let mut stack_buf: [HANDLE; 64] = [std::ptr::null_mut(); 64];
-        let n = GetProcessHeaps(stack_buf.len() as u32, stack_buf.as_mut_ptr()) as usize;
-        if n == 0 {
-            return;
-        }
-        if n <= stack_buf.len() {
-            for &h in &stack_buf[..n] {
-                if !h.is_null() && h != default_heap {
-                    let _ = HeapCompact(h, 0);
-                }
-            }
-            return;
-        }
-        let cap = n.min(MAX_PROCESS_HEAPS);
-        let mut heap_buf: Vec<HANDLE> = vec![std::ptr::null_mut(); cap];
-        let got = GetProcessHeaps(heap_buf.len() as u32, heap_buf.as_mut_ptr()) as usize;
-        if got > 0 && got <= heap_buf.len() {
-            for &h in &heap_buf[..got] {
-                if !h.is_null() && h != default_heap {
-                    let _ = HeapCompact(h, 0);
-                }
-            }
-        }
-    }
-}
-
 fn mark_post_boot_done() {
     POST_BOOT.with(|c| {
         let mut s = c.get();
-        let _ = step_post_boot(&mut s, PostBootEvent::Compacted);
+        let _ = step_post_boot(&mut s, PostBootEvent::Spawned);
         c.set(s);
     });
 }
 
-fn spawn_compact_bg(now: Instant) {
+fn spawn_compact_bg(now: Instant) -> bool {
     crate::shell::perf::process::note_compact_started(now);
     if !crate::compact_windows_heap_bg(move |compact_now| {
         let mut guard = FinishGuard(CompactOutcome::Aborted);
         compact_now();
-        compact_secondary_process_heaps();
         let live = sample_live_bytes();
         let os = live.map(|_| sample_os_memory()).unwrap_or_default();
         guard.0 = CompactOutcome::Sampled { live, os };
     }) {
         crate::shell::perf::process::note_compact_cancelled();
         let _ = step_gate(Event::SpawnBusy);
+        return false;
     }
+    true
 }
 
 pub(super) fn note_input_activity() {
@@ -677,8 +636,8 @@ pub(super) fn note_input_activity() {
     });
 }
 
-/// Passive poll hook driving the one-shot post-boot `SegmentHeap` optimize + multi-heap compact
-/// baseline 15 s after launch ready (1 ns TLS fast-path no-op once completed).
+/// Passive poll hook driving the one-shot post-boot `SegmentHeap` optimize + default-heap compact
+/// baseline 15 s after launch ready (1 ns TLS fast-path no-op once spawned).
 pub(super) fn poll_post_boot(launch_ready: bool, window_input_quiet: bool) {
     if POST_BOOT.with(Cell::get) == PostBootState::Done {
         return;
@@ -693,11 +652,11 @@ pub(super) fn poll_post_boot(launch_ready: bool, window_input_quiet: bool) {
         c.set(s);
         e
     });
-    if eff == PostBootEffect::Run {
+    if eff == PostBootEffect::TryCompact {
         let live = sample_live_bytes();
         let os = live.map(|_| sample_os_memory()).unwrap_or_default();
-        if step_gate(Event::PostBoot { now, live, os }) == Effect::PostBootCompact {
-            spawn_compact_bg(now);
+        if step_gate(Event::PostBoot { now, live, os }) == Effect::Compact && spawn_compact_bg(now) {
+            mark_post_boot_done();
         }
     }
 }
@@ -720,9 +679,10 @@ pub(super) fn on_sweep(kind: SweepKind, window_input_quiet: bool) {
     }) {
         Effect::None => {}
         Effect::Optimize => crate::optimize_windows_heaps_bg(),
-        Effect::Compact | Effect::PostBootCompact => {
-            mark_post_boot_done();
-            spawn_compact_bg(now);
+        Effect::Compact => {
+            if spawn_compact_bg(now) {
+                mark_post_boot_done();
+            }
         }
     }
 }

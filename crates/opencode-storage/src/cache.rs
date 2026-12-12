@@ -13,14 +13,19 @@ mod trim;
 /// Whether `(name, key)` is a large boot-only row evictable to [`StateVal::Stored`] once clean
 /// (keeping `opencode.window.*.dat` resident so window-close snapshots never block the UI thread).
 pub(crate) fn is_cold_boot_row(name: &str, key: &str) -> bool {
-    (name == "rune.dev" && key == "plugins.contributions")
-        || (name == "opencode.global.dat" && is_launch_boot_key(key))
+    name == "rune.dev" && key == "plugins.contributions"
 }
 
-fn is_launch_boot_key(key: &str) -> bool {
-    matches!(key, "rune.launch.list" | "rune.launch.catalog" | "rune.launch.gutters")
-        || key.starts_with("rune.launch.list.")
-        || key.starts_with("rune.launch.catalog.")
+/// Whether `(name, key)` is a consumed launch first-screen row (`rune.launch.*` in
+/// `opencode.global.dat`): stays eager in `BootPacket` at startup (including on `wasm32`), then
+/// evicts to [`StateVal::Stored`] after post-boot reads complete. On native, late reads of an
+/// evicted launch row return `Lookup::Pending` without blocking a second window's UI thread on
+/// SQLite; on `wasm32`, `localStorage` re-reads are synchronous and instant.
+pub(crate) fn is_launch_boot_row(name: &str, key: &str) -> bool {
+    name == "opencode.global.dat"
+        && (matches!(key, "rune.launch.list" | "rune.launch.catalog" | "rune.launch.gutters")
+            || key.starts_with("rune.launch.list.")
+            || key.starts_with("rune.launch.catalog."))
 }
 
 /// A `state` row's value in memory.
@@ -471,7 +476,7 @@ impl Cache {
     /// [`StateVal::Stored`], caching its `(len, xxh3)` digest on native so subsequent unchanged
     /// writes skip both RAM allocation and SQLite I/O.
     pub fn evict_cold_row(&mut self, name: &str, key: &str) -> usize {
-        if !is_cold_boot_row(name, key)
+        if (!is_cold_boot_row(name, key) && !is_launch_boot_row(name, key))
             || self.dirty_state.get(name).is_some_and(|m| m.contains_key(key))
         {
             return 0;

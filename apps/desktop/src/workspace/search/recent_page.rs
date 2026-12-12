@@ -148,20 +148,31 @@ pub fn reloads_on(ty: &str, data: &Value) -> bool {
 
 /// One trailing-edge reload per server (`recent-sessions.tsx:133-146,319-322,334-344`).
 #[derive(Default)]
-pub enum Reload { #[default] BeforeFirstPage, Idle, Scheduled(Instant) }
-enum Event { Invalidate, Poll, Refresh, Listed }
+pub enum Reload {
+    #[default]
+    BeforeFirstPage,
+    Idle,
+    Scheduled(Instant),
+    /// Older listed roots were pruned while this server was parked (0-tab cap); refetch the full
+    /// page once this server becomes the window's active foreground server.
+    Truncated,
+}
+enum Event { Invalidate, Truncate, Poll { foreground: bool }, Refresh, Listed }
 enum Effect { None, Wake(Duration), Fetch }
 
 impl Reload {
     fn step(&mut self, event: Event, now: Instant) -> Effect {
         match event {
-            Event::Invalidate | Event::Refresh if matches!(self, Self::BeforeFirstPage) => (),
-            Event::Listed if matches!(self, Self::BeforeFirstPage) => *self = Self::Idle,
+            Event::Invalidate | Event::Refresh | Event::Truncate if matches!(self, Self::BeforeFirstPage) => (),
+            Event::Listed if matches!(self, Self::BeforeFirstPage | Self::Truncated) => *self = Self::Idle,
             Event::Listed => (),
+            Event::Truncate => if matches!(self, Self::Idle) { *self = Self::Truncated; },
             Event::Invalidate => *self = Self::Scheduled(now + Duration::from_millis(250)),
             Event::Refresh => *self = Self::Idle,
-            Event::Poll => match *self {
+            Event::Poll { foreground } => match *self {
                 Self::BeforeFirstPage | Self::Idle => (),
+                Self::Truncated if foreground => { *self = Self::Idle; return Effect::Fetch; }
+                Self::Truncated => (),
                 Self::Scheduled(at) if now < at => return Effect::Wake(at - now),
                 Self::Scheduled(_) => { *self = Self::Idle; return Effect::Fetch; }
             },
@@ -222,9 +233,49 @@ impl PrunePolicy {
     }
 }
 
-/// Maximum descendant depth protected beneath an active family root (matches
-/// `shell/memory_reclaim/keep.rs` and `session_cost`).
-const MAX_FAMILY_DEPTH: usize = 32;
+/// Cycle-safe, arbitrary-depth ancestor membership test shared with `memory_reclaim/keep.rs`.
+/// Returns `true` if `cur` or any transitive `parent_of` ancestor belongs to `seeds` (including an
+/// unloaded seed parent ID whose own `SessionInfo` has not landed yet). Zero heap allocation for
+/// chains of depth `<= 16`.
+pub(crate) fn has_ancestor_in<'s, 'k>(
+    mut cur: &'s str,
+    seeds: &HashSet<&'k str>,
+    mut parent_of: impl FnMut(&str) -> Option<&'s str>,
+) -> bool {
+    const INLINE_CAP: usize = 16;
+    let mut inline: [&str; INLINE_CAP] = [""; INLINE_CAP];
+    let mut len = 0usize;
+    while len < INLINE_CAP {
+        if seeds.contains(cur) { return true; }
+        if inline[..len].contains(&cur) { return false; }
+        inline[len] = cur;
+        len += 1;
+        let Some(p) = parent_of(cur) else { return false };
+        cur = p;
+    }
+    let mut seen: HashSet<&str> = HashSet::with_capacity(INLINE_CAP * 2);
+    seen.extend(inline);
+    loop {
+        if seeds.contains(cur) { return true; }
+        if !seen.insert(cur) { return false; }
+        let Some(p) = parent_of(cur) else { return false };
+        cur = p;
+    }
+}
+
+fn mark_family<'a>(
+    id: &'a str,
+    id_to_idx: &HashMap<&str, usize>,
+    protected: &mut [bool],
+    seeds: &mut [bool],
+    seed_ids: &mut HashSet<&'a str>,
+) {
+    seed_ids.insert(id);
+    if let Some(&idx) = id_to_idx.get(id) {
+        protected[idx] = true;
+        seeds[idx] = true;
+    }
+}
 
 /// Minimum `sessions` vector capacity retained before `shrink_to` reclaims peak list spikes.
 #[cfg(not(target_arch = "wasm32"))]
@@ -310,15 +361,14 @@ impl App {
     pub(crate) fn prune_sessions_on_reclaim(&mut self, parked_zero_tab: bool) -> bool {
         let here = crate::servers::runtime::active(self).clone();
         let policy = PrunePolicy::reclaim(parked_zero_tab);
-        let keep = {
+        let (keep, evicted_root) = {
             let list = rune::Tracked::untracked(&self.sessions);
             let Some(keep) = self.compute_session_keep_mask(&here, 0, &[], list, policy) else {
                 return false;
             };
-            if keep.iter().all(|&k| k) {
-                return false;
-            }
-            keep
+            if keep.iter().all(|&k| k) { return false; }
+            let evicted_root = list.iter().enumerate().any(|(i, s)| !keep[i] && s.parent.is_none() && !s.is_archived());
+            (keep, evicted_root)
         };
         let mut i = 0usize;
         self.sessions.retain(|_| { let k = keep[i]; i += 1; k });
@@ -327,39 +377,33 @@ impl App {
         if self.sessions.capacity() > floor.saturating_add(SHRINK_TRIGGER_SLACK) {
             self.sessions.shrink_to(floor.saturating_add(SHRINK_HEADROOM));
         }
-        self.prune_recent_page_entries();
+        let dropped_recent = self.prune_recent_page_entries();
+        if parked_zero_tab && (evicted_root || dropped_recent) {
+            self.recent_reload.step(Event::Truncate, Instant::now());
+        }
         self.session_search.invalidate();
         true
     }
 
     /// Drops evicted session IDs from `recent_page.entries` while keeping `range` intact, skipping
     /// any mutation to `Tracked<Page>` when all indexed entries still survive.
-    fn prune_recent_page_entries(&mut self) {
+    fn prune_recent_page_entries(&mut self) -> bool {
         let needs_prune = {
             let entries = &rune::Tracked::untracked(&self.recent_page).entries;
             if entries.is_empty() {
                 false
             } else {
-                let live: HashSet<&str> = rune::Tracked::untracked(&self.sessions)
-                    .iter()
-                    .map(|s| s.id.as_str())
-                    .collect();
-                entries.keys().any(|id| !live.contains(id.as_str()))
+                let live: HashSet<&str> = rune::Tracked::untracked(&self.sessions).iter().map(|s| s.id.as_str()).collect();
+                entries.keys().any(|id| !live.contains(&**id))
             }
         };
-        if !needs_prune {
-            return;
-        }
-        let live: HashSet<Arc<str>> = rune::Tracked::untracked(&self.sessions)
-            .iter()
-            .map(|s| s.id.clone_arc())
-            .collect();
+        if !needs_prune { return false; }
+        let live: HashSet<Arc<str>> = rune::Tracked::untracked(&self.sessions).iter().map(|s| s.id.clone_arc()).collect();
         let entries = &mut self.recent_page.entries;
         entries.retain(|id, _| live.contains(id));
         let target = entries.len().saturating_mul(2).max(64);
-        if entries.capacity() > target.saturating_add(64) {
-            entries.shrink_to(target);
-        }
+        if entries.capacity() > target.saturating_add(64) { entries.shrink_to(target); }
+        true
     }
 
     /// Bounds monotonic `ServerData::sessions` growth across long multi-server runs by trimming
@@ -425,127 +469,73 @@ impl App {
         let starts = rune::Tracked::untracked(&self.queue.starts);
 
         let mut id_to_idx: HashMap<&str, usize> = HashMap::with_capacity(len);
-        for (i, s) in list.iter().enumerate() {
-            id_to_idx.entry(s.id.as_str()).or_insert(i);
-        }
-        let parent_idx: Vec<Option<usize>> = list
-            .iter()
-            .map(|s| s.parent.as_deref().and_then(|p| id_to_idx.get(p).copied()))
-            .collect();
+        for (i, s) in list.iter().enumerate() { id_to_idx.entry(s.id.as_str()).or_insert(i); }
+        let parent_idx: Vec<Option<usize>> = list.iter().map(|s| s.parent.as_deref().and_then(|p| id_to_idx.get(p).copied())).collect();
         let mut protected = vec![false; len];
         let mut family_seeds = vec![false; len];
+        let mut family_seed_ids: HashSet<&str> = HashSet::new();
         protected[..incoming_len.min(len)].fill(true);
-        let mark = |id: &str, keep_family: bool, prot: &mut [bool], seeds: &mut [bool]| {
-            if let Some(&idx) = id_to_idx.get(id) {
-                prot[idx] = true;
-                if keep_family {
-                    seeds[idx] = true;
-                }
-            }
-        };
+        let pins = self.kernel.slots.try_untracked(&crate::tabs::pins::PINS);
+        let nav = self.kernel.slots.try_untracked(&crate::shell::navigation::NEW_NAV);
+        let shells = self.kernel.slots.try_untracked(&crate::subagents::SHELLS);
+        let mark_one = |id: &str, prot: &mut [bool]| { if let Some(&idx) = id_to_idx.get(id) { prot[idx] = true; } };
         for tab in tabs {
-            if !tab.is_draft() && tab.server == *here {
-                mark(&tab.id, true, &mut protected, &mut family_seeds);
-            }
+            if !tab.is_draft() && tab.server == *here { mark_family(&tab.id, &id_to_idx, &mut protected, &mut family_seeds, &mut family_seed_ids); }
         }
-        if let Some(pins) = self.kernel.slots.try_untracked(&crate::tabs::pins::PINS) {
+        if let Some(pins) = pins {
             for r in pins.doc.refs() {
-                if r.server == *here {
-                    mark(&r.session_id, false, &mut protected, &mut family_seeds);
-                }
+                if r.server == *here { mark_family(&r.session_id, &id_to_idx, &mut protected, &mut family_seeds, &mut family_seed_ids); }
             }
         }
-        if let Some(nav) = self.kernel.slots.try_untracked(&crate::shell::navigation::NEW_NAV) {
+        if let Some(nav) = nav {
             for key in nav.groups.doc.membership.keys() {
-                if let Some((srv, id)) = key.split_once('\0')
-                    && srv == here.as_str()
-                {
-                    mark(id, false, &mut protected, &mut family_seeds);
-                }
+                if let Some((srv, id)) = key.split_once('\0') && srv == here.as_str() { mark_one(id, &mut protected); }
             }
         }
         for key in &self.project_state.recent.pins {
-            if let Some((srv, id)) = key.split_once('\0')
-                && srv == here.as_str()
-            {
-                mark(id, false, &mut protected, &mut family_seeds);
-            }
+            if let Some((srv, id)) = key.split_once('\0') && srv == here.as_str() { mark_family(id, &id_to_idx, &mut protected, &mut family_seeds, &mut family_seed_ids); }
         }
-        for id in &other_shown {
-            mark(id, true, &mut protected, &mut family_seeds);
-        }
-        if let crate::Route::Session { id, server } = route
-            && server == here
-        {
-            mark(id, true, &mut protected, &mut family_seeds);
+        for id in &other_shown { mark_family(id, &id_to_idx, &mut protected, &mut family_seeds, &mut family_seed_ids); }
+        if let crate::Route::Session { id, server } = route && server == here {
+            mark_family(id, &id_to_idx, &mut protected, &mut family_seeds, &mut family_seed_ids);
         }
         if let Some(opening) = opening.as_ref() {
-            mark(&opening.id, true, &mut protected, &mut family_seeds);
-            if let crate::Route::Session { id, server } = &opening.from
-                && server == here
-            {
-                mark(id, true, &mut protected, &mut family_seeds);
+            mark_family(&opening.id, &id_to_idx, &mut protected, &mut family_seeds, &mut family_seed_ids);
+            if let crate::Route::Session { id, server } = &opening.from && server == here {
+                mark_family(id, &id_to_idx, &mut protected, &mut family_seeds, &mut family_seed_ids);
             }
         }
-        for id in running {
-            mark(id, true, &mut protected, &mut family_seeds);
-        }
-        for p in pending {
-            mark(p.session(), false, &mut protected, &mut family_seeds);
-        }
-        for (sid, _) in requests {
-            mark(sid, false, &mut protected, &mut family_seeds);
-        }
+        for id in running { mark_family(id, &id_to_idx, &mut protected, &mut family_seeds, &mut family_seed_ids); }
+        for p in pending { mark_one(p.session(), &mut protected); }
+        for (sid, _) in requests { mark_one(sid, &mut protected); }
         for (sid, inbox) in inboxes {
-            if !inbox.items.is_empty() || inbox.compaction.is_some() {
-                mark(sid, false, &mut protected, &mut family_seeds);
-            }
+            if !inbox.items.is_empty() || inbox.compaction.is_some() { mark_one(sid, &mut protected); }
         }
-        for sid in unsent.session_ids() {
-            mark(sid, false, &mut protected, &mut family_seeds);
-        }
-        for id in verify {
-            mark(id, false, &mut protected, &mut family_seeds);
-        }
-        for sid in transcripts.keys() {
-            mark(sid, true, &mut protected, &mut family_seeds);
-        }
-        if let Some(shells) = self.kernel.slots.try_untracked(&crate::subagents::SHELLS) {
-            for sh in shells.running() {
-                mark(&sh.session, false, &mut protected, &mut family_seeds);
-            }
+        for sid in unsent.session_ids() { mark_one(sid, &mut protected); }
+        for id in verify { mark_one(id, &mut protected); }
+        for sid in transcripts.keys() { mark_family(sid, &id_to_idx, &mut protected, &mut family_seeds, &mut family_seed_ids); }
+        if let Some(shells) = shells {
+            for sh in shells.running() { mark_one(&sh.session, &mut protected); }
             match &shells.activity.panel {
-                crate::subagents::activity::Panel::Shell { shell, .. } => {
-                    mark(&shell.session, true, &mut protected, &mut family_seeds);
-                }
-                crate::subagents::activity::Panel::Script { script, .. } => {
-                    mark(&script.session, true, &mut protected, &mut family_seeds);
-                }
+                crate::subagents::activity::Panel::Shell { shell, .. } => mark_family(&shell.session, &id_to_idx, &mut protected, &mut family_seeds, &mut family_seed_ids),
+                crate::subagents::activity::Panel::Script { script, .. } => mark_family(&script.session, &id_to_idx, &mut protected, &mut family_seeds, &mut family_seed_ids),
                 _ => {}
             }
-            for key in shells.activity.stopping.keys() {
-                mark(key, false, &mut protected, &mut family_seeds);
-            }
+            for key in shells.activity.stopping.keys() { mark_one(key, &mut protected); }
             let scope = if self.live() { here.as_str() } else { "" };
             if let Some(tracker) = shells.jobs.get(scope) {
                 for job in tracker.running() {
-                    mark(job.owner(), false, &mut protected, &mut family_seeds);
-                    mark(&job.session_id, false, &mut protected, &mut family_seeds);
+                    mark_one(job.owner(), &mut protected);
+                    mark_one(&job.session_id, &mut protected);
                 }
             }
         }
         for (i, s) in list.iter().enumerate() {
-            if !protected[i] && (stops.has(&s.id) || starts.has(&s.id)) {
-                protected[i] = true;
-            }
+            if !protected[i] && (stops.has(&s.id) || starts.has(&s.id)) { protected[i] = true; }
         }
         let arch_limit = crate::inbox_model::ARCHIVED_LIMIT;
-        for a in self.inbox_archived().iter().take(arch_limit) {
-            mark(&a.id, false, &mut protected, &mut family_seeds);
-        }
-        let mut archived_roots: Vec<usize> = (0..len)
-            .filter(|&i| list[i].parent.is_none() && list[i].is_archived())
-            .collect();
+        for a in self.inbox_archived().iter().take(arch_limit) { mark_one(&a.id, &mut protected); }
+        let mut archived_roots: Vec<usize> = (0..len).filter(|&i| list[i].parent.is_none() && list[i].is_archived()).collect();
         if archived_roots.len() > arch_limit {
             archived_roots.select_nth_unstable_by_key(arch_limit, |&i| {
                 let s = &list[i];
@@ -553,44 +543,51 @@ impl App {
             });
             archived_roots.truncate(arch_limit);
         }
-        for i in archived_roots {
-            protected[i] = true;
-        }
-        // Resolve each family seed (open tab, shown route, opening session, sibling window,
-        // running session, resident transcript, open shell panel) up to its topmost loaded
-        // ancestor (cycle-safe, O(N)) and protect all loaded descendants up to `MAX_FAMILY_DEPTH`
-        // (32) so open tabs' subagent trees, `session_cost`, browser RPC, and Inbox stay exact.
+        for i in archived_roots { protected[i] = true; }
+        // Cycle-safe, arbitrary-depth O(N) family traversal: resolve each loaded seed up to its
+        // topmost loaded ancestor (also recording any unloaded parent ID into `family_seed_ids`),
+        // then memoize ancestor reachability across all nodes so descendants at any depth or under
+        // an unloaded open/running/pinned parent stay 100% protected.
         let mut family_roots = vec![false; len];
         let mut walked = vec![false; len];
         for start in 0..len {
-            if !family_seeds[start] {
-                continue;
-            }
+            if !family_seeds[start] { continue; }
             family_roots[start] = true;
             let mut cur = start;
             while let Some(p) = parent_idx[cur] {
-                if walked[cur] {
-                    break;
-                }
+                if walked[cur] { break; }
                 walked[cur] = true;
                 cur = p;
             }
             family_roots[cur] = true;
+            if let Some(missing_parent) = list[cur].parent.as_deref() {
+                family_seed_ids.insert(missing_parent);
+            }
         }
+        // State codes: 0 = unknown, 1 = visiting (cycle guard), 2 = outside family, 3 = in family.
+        let mut state = vec![0u8; len];
         for i in 0..len {
-            if protected[i] {
-                continue;
-            }
-            let mut cur = i;
-            for _ in 0..=MAX_FAMILY_DEPTH {
-                if family_roots[cur] {
-                    protected[i] = true;
-                    break;
-                }
-                let Some(p) = parent_idx[cur] else { break };
-                cur = p;
-            }
+            if family_roots[i] || family_seed_ids.contains(list[i].id.as_str()) { state[i] = 3; }
         }
+        let mut path: Vec<usize> = Vec::new();
+        for start in 0..len {
+            if state[start] != 0 { continue; }
+            path.clear();
+            let mut cur = start;
+            let verdict = loop {
+                if state[cur] == 3 { break 3u8; }
+                if state[cur] == 2 || state[cur] == 1 { break 2u8; }
+                if list[cur].parent.as_deref().is_some_and(|p| family_seed_ids.contains(p)) {
+                    path.push(cur);
+                    break 3u8;
+                }
+                state[cur] = 1;
+                path.push(cur);
+                match parent_idx[cur] { Some(p) => cur = p, None => break 2u8 }
+            };
+            for &node in &path { state[node] = verdict; }
+        }
+        for i in 0..len { if state[i] == 3 { protected[i] = true; } }
         mark_ancestors(&parent_idx, &mut protected);
         // Bound unread root pinning outside `SESSION_INDEX_LIMIT` (and within `policy.max_roots` on
         // 0-tab parked servers), prioritizing manual unread marks before recency-ordered auto unread.
@@ -732,7 +729,8 @@ impl App {
             Reload::Scheduled(at) if now < at => Some(at),
             _ => None,
         };
-        match self.recent_reload.step(Event::Poll, now) {
+        let foreground = *crate::servers::runtime::active(self) == crate::servers::runtime::desired(self);
+        match self.recent_reload.step(Event::Poll { foreground }, now) {
             Effect::Wake(delay) => {
                 let clock = *self.clock;
                 let due = target.unwrap_or_else(|| now + delay);

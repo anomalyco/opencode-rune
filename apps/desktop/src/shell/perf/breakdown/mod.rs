@@ -38,8 +38,9 @@
 //!   its active and parked server halves in `App::checkout`).
 //! - **Calling VM:** because `start_export` runs synchronously inside `Diagnostics.PerfExportAsync`,
 //!   the calling plugin window VM is currently borrowed and its `try_borrow` returns `0`; each VM's
-//!   last observed post-turn `allocated_bytes` is cached per `vm_id` so exports report its real
-//!   bytes instead of `0 B`.
+//!   last observed exclusive `allocated_bytes` (excluding `protos_shared` / `host` so shared
+//!   `seen_vm_shared` pools are never double-counted) is cached per window/app scope and `vm_id`
+//!   so exports report its real exclusive bytes instead of `0 B` without wiping sibling windows.
 //! - Walks active and parked server halves without swapping or bumping `Tracked` cells,
 //!   deduplicating shared `Rc<ServerPeer>`, `Arc`, `Arc<Project>`, `Arc<[u8]>`, `Rc<[Shown]>`,
 //!   `rune::ImageId`, and `Rc<Half>` handles (including `app.projects` across active + parked
@@ -283,9 +284,31 @@ fn pages_bytes(
 }
 
 thread_local! {
-    /// Last non-zero `Script::allocated_bytes_dedup().total()` observed per live `vm_id`, so
-    /// re-entrant `start_export` calls from a borrowed plugin VM report real bytes instead of `0 B`.
-    static LAST_VM_ALLOCATED: RefCell<HashMap<u64, usize>> = RefCell::new(HashMap::new());
+    /// Last observed exclusive VM bytes (`heap_chunks + heap_payload + protos_owned + atoms +
+    /// vm_tables`, excluding shared pools) per `(window_id, vm_id)` so re-entrant `start_export`
+    /// calls from a borrowed window VM report real exclusive bytes without double-counting
+    /// `seen_vm_shared` or wiping sibling windows' caches.
+    static LAST_WINDOW_VM_ALLOCATED: RefCell<HashMap<String, HashMap<u64, usize>>> =
+        RefCell::new(HashMap::new());
+    /// Process-wide equivalent for `app_half` VMs keyed by `vm_id`.
+    static LAST_APP_VM_ALLOCATED: RefCell<HashMap<u64, usize>> = RefCell::new(HashMap::new());
+}
+
+#[inline]
+fn vm_exclusive_bytes(alloc: rune_psychoscript::AllocatedBytes) -> usize {
+    alloc
+        .heap_chunks
+        .saturating_add(alloc.heap_payload)
+        .saturating_add(alloc.protos_owned)
+        .saturating_add(alloc.atoms)
+        .saturating_add(alloc.vm_tables)
+}
+
+fn shrink_vm_cache<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
+    let target = map.len().saturating_add(8);
+    if map.capacity() > map.len().saturating_mul(2).saturating_add(16) {
+        map.shrink_to(target);
+    }
 }
 
 /// Returns the `app.plugins.*` rows in their stable export order.
@@ -334,24 +357,42 @@ fn collect_plugins(app: &App, seen_bytes: &mut HashSet<usize>) -> [(&'static str
     // One shared dedup set across all window and app VMs so shared `BootImage`, `Arc<ProtoMeta>`,
     // compiled modules, runtime host globals, and script host tables are counted once.
     let mut seen_vm_shared: HashSet<usize> = HashSet::new();
-    let mut live_vm_ids: Vec<u64> = Vec::with_capacity(plugins.list.len().saturating_add(8));
+    let window_id = Tracked::untracked(&app.window).id.as_str();
+    let mut live_win_vms: Vec<u64> = Vec::with_capacity(plugins.list.len());
+    let mut live_app_vms: Vec<u64> = Vec::new();
     let mut host_tables = 0usize;
 
-    let mut script_bytes = |script: &Script| {
+    let mut script_bytes = |script: &Script, is_window: bool| {
         let vm_id = script.vm_id();
         if let Some(id) = vm_id {
-            live_vm_ids.push(id);
+            if is_window { live_win_vms.push(id); } else { live_app_vms.push(id); }
         }
-        let live = script.allocated_bytes_dedup(&mut seen_vm_shared).total();
+        let alloc = script.allocated_bytes_dedup(&mut seen_vm_shared);
+        let live = alloc.total();
         let vm = if live > 0 {
             if let Some(id) = vm_id {
-                LAST_VM_ALLOCATED.with(|c| {
-                    c.borrow_mut().insert(id, live);
-                });
+                let exclusive = vm_exclusive_bytes(alloc);
+                if is_window {
+                    LAST_WINDOW_VM_ALLOCATED.with(|c| {
+                        let mut outer = c.borrow_mut();
+                        if !outer.contains_key(window_id) && outer.len() >= 32 {
+                            outer.clear();
+                        }
+                        outer.entry(window_id.to_owned()).or_default().insert(id, exclusive);
+                    });
+                } else {
+                    LAST_APP_VM_ALLOCATED.with(|c| { c.borrow_mut().insert(id, exclusive); });
+                }
             }
             live
         } else if let Some(id) = vm_id {
-            LAST_VM_ALLOCATED.with(|c| c.borrow().get(&id).copied().unwrap_or(0))
+            if is_window {
+                LAST_WINDOW_VM_ALLOCATED.with(|c| {
+                    c.borrow().get(window_id).and_then(|m| m.get(&id)).copied().unwrap_or(0)
+                })
+            } else {
+                LAST_APP_VM_ALLOCATED.with(|c| c.borrow().get(&id).copied().unwrap_or(0))
+            }
         } else {
             0
         };
@@ -363,23 +404,39 @@ fn collect_plugins(app: &App, seen_bytes: &mut HashSet<usize>) -> [(&'static str
     };
     for plugin in &plugins.list {
         if let Some(script) = plugin.script() {
-            vm_window = vm_window.saturating_add(script_bytes(script));
+            vm_window = vm_window.saturating_add(script_bytes(script, true));
         }
         add_half(&plugin.half);
     }
 
     let mut vm_app = 0usize;
     let _ = crate::plugin_host::runtime::app_half::each(|half| {
-        vm_app = vm_app.saturating_add(script_bytes(&half.script));
+        vm_app = vm_app.saturating_add(script_bytes(&half.script, false));
         add_half(&half.half);
         None::<()>
     });
-    LAST_VM_ALLOCATED.with(|c| {
-        let mut map = c.borrow_mut();
-        map.retain(|id, _| live_vm_ids.contains(id));
-        if map.capacity() > map.len().saturating_mul(2).saturating_add(16) {
-            map.shrink_to(map.len().saturating_add(8));
+    LAST_WINDOW_VM_ALLOCATED.with(|c| {
+        let mut outer = c.borrow_mut();
+        let drop_window = if let Some(inner) = outer.get_mut(window_id) {
+            inner.retain(|id, _| live_win_vms.contains(id));
+            if inner.is_empty() {
+                true
+            } else {
+                shrink_vm_cache(inner);
+                false
+            }
+        } else {
+            false
+        };
+        if drop_window {
+            outer.remove(window_id);
         }
+        shrink_vm_cache(&mut outer);
+    });
+    LAST_APP_VM_ALLOCATED.with(|c| {
+        let mut map = c.borrow_mut();
+        map.retain(|id, _| live_app_vms.contains(id));
+        shrink_vm_cache(&mut map);
     });
 
     let boot_image = rune_psychoscript::boot_image_retained_bytes_dedup(&mut seen_vm_shared);

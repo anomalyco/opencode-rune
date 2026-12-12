@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::{Cache, Doc, DocGuard, Namespace, StateGuard, StateVal, is_cold_boot_row};
+use super::{Cache, Doc, DocGuard, Namespace, StateGuard, StateVal, is_cold_boot_row, is_launch_boot_row};
 
 /// Soft ceiling on retained `preview_sums` dedup hashes across `trim_cold` passes.
 const MAX_PREVIEW_SUMS: usize = 256;
@@ -63,7 +63,9 @@ impl Cache {
                 }
                 let dirty = self.dirty_state.get(name);
                 for (key, val) in rows {
-                    if (!lazy && !is_cold_boot_row(name, key)) || dirty.is_some_and(|m| m.contains_key(key)) {
+                    if (!lazy && !is_cold_boot_row(name, key) && !is_launch_boot_row(name, key))
+                        || dirty.is_some_and(|m| m.contains_key(key))
+                    {
                         continue;
                     }
                     if let StateVal::Present(text) = val {
