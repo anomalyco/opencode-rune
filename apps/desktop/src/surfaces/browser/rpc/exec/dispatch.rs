@@ -11,7 +11,8 @@ use super::read::FrameCmdState;
 use super::wake::{WakePolicy, WakePoll};
 use super::{
     ActiveCommand, ExecPhase, StepOutcome, capture, dialog, engine_failure_outcome, files, input,
-    nav, op_fail, profile, read, snapshot, verify_authorized_state, wake,
+    nav, op_fail, profile, read, recover_engine, runs_without_engine, snapshot,
+    verify_authorized_state, wake,
 };
 use crate::App;
 
@@ -65,6 +66,13 @@ pub(in super::super) fn start_command(
         return false;
     }
     att.last_activity = now;
+    // A crash or hang left the engine dead: this command spawns one fresh engine and waits for it,
+    // instead of failing on the dead one's last stderr for the rest of the run. Every command
+    // starts here, and nothing mid-command does, so a respawn that dies during this command
+    // surfaces its own failure instead of retrying underneath the command.
+    if cmd.is_inspect() || !runs_without_engine(cmd.action_type().unwrap_or_default()) {
+        recover_engine(app);
+    }
     let _ = att.sync_tabs(app);
     let policy = wake::classify_command(&cmd);
     let target_hid = cmd.tab_id().and_then(|wid| att.resolve_tab(app, wid).ok());

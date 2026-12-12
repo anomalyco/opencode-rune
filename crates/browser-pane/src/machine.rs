@@ -707,8 +707,7 @@ fn normalize_shutdown_status(status: EngineStatus) -> EngineStatus {
 
 #[cfg(feature = "engine")]
 fn is_transient_fault(fault: &crate::installer::Fault) -> bool {
-    use crate::installer::Fault;
-    matches!(fault, Fault::Stopped { .. } | Fault::OutOfMemory | Fault::Hung | Fault::Exited(_))
+    fault.is_transient()
 }
 
 /// Capabilities advertised by the running (or most recently run) engine's `Ready` message.
