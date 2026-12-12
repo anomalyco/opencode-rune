@@ -308,9 +308,7 @@ pub(super) fn session_version_with(
     let mut h = std::hash::DefaultHasher::new();
     (
         &info.title,
-        // Once the transcript is in memory, avoid hashing raw `info.updated` timestamp ticks when
-        // all observable session/message state is unchanged.
-        t.is_none().then_some(info.updated),
+        info.updated,
         info.revert(),
         cost.to_bits(),
         messages,

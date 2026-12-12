@@ -169,7 +169,7 @@ function computeContentSig(o, limit, compactionTrigger, reconcile, unattributedT
         for (let j = 0; j < b.items.length; j++) {
             const it = b.items[j];
             const r = it.ref;
-            const rs = r ? `${r.kind || ""}:${r.messageID || ""}:${r.partID || ""}:${r.source || ""}:${r.name || ""}:${r.index ?? ""}` : "";
+            const rs = r ? `${r.kind || ""}:${r.messageID || ""}:${r.partID || ""}:${r.toolName || ""}:${r.source || ""}:${r.name || ""}:${r.index ?? ""}:${r.idx ?? ""}` : "";
             parts.push(`I:${it.id || ""}:${it.label || ""}:${it.tokens}:${it.chars}:${it.inTok ?? ""}:${it.outTok ?? ""}:${rs}`);
         }
     }
@@ -412,6 +412,7 @@ function flushUsageFetch(sid) {
 
     const { env, dbStates, key, fallbackLimit } = job;
     const existing = dbStates[sid];
+    const hadError = !!(existing && existing.kind === "error");
     const prev = existing
         ? (existing.kind === "ready" ? { srv: existing.srv, _snap: existing._snap, _snapKey: existing._snapKey } : existing.prev)
         : job.prev;
@@ -436,7 +437,7 @@ function flushUsageFetch(sid) {
                     const snap = snapshotFromServer(sid, srv, limit, prevSnap);
                     const sKey = `${sid}:${limit || 0}`;
                     const unchanged = !!(prevSnap && snap === prevSnap);
-                    commit({ kind: "ready", key, srv, _snap: snap, _snapKey: sKey }, unchanged);
+                    commit({ kind: "ready", key, srv, _snap: snap, _snapKey: sKey }, unchanged && !hadError);
                 }
             } else {
                 commit({ kind: "error", key, reason: UPGRADE_SERVER_ERR, prev }, false);
@@ -530,6 +531,27 @@ function load(env, dbStates, sid, session) {
     return cachedEmptySnapshot(sid, "empty", null, session, env.Models);
 }
 
+function refreshError(dbStates, sid) {
+    const st = sid ? dbStates[sid] : null;
+    return st && st.kind === "error" ? (st.reason || UPGRADE_SERVER_ERR) : null;
+}
+
+function retry(dbStates, sid) {
+    if (!sid) return;
+    const cur = dbStates[sid];
+    if (cur && cur.kind === "error" && cur.prev) {
+        dbStates[sid] = { kind: "ready", key: "", ...cur.prev };
+    } else {
+        delete dbStates[sid];
+    }
+    const ctrl = fetchCtrl[sid];
+    if (ctrl) {
+        clearFetchTimer(ctrl);
+        ctrl.pending = null;
+        ctrl.lastStartMs = 0;
+    }
+}
+
 async function fetchRawIndex(env, sid) {
     const srvRaw = await tryServerGet(env, `/api/experimental/session/${sid}/context/raw?includePrompt=true`, 8);
     if (srvRaw && Array.isArray(srvRaw.parts)) {
@@ -571,7 +593,7 @@ function createMediaCollector() {
         const uri = typeof entry.uri === "string" ? entry.uri : "";
         const raw = entry.data || (entry.media && entry.media.data) || (uri.startsWith("data:") ? uri : "");
         const s = typeof raw === "string" ? raw : "";
-        if (!s && uri.startsWith("media:")) { unresolved = true; if (mime.startsWith("image/")) return; }
+        if (!s && uri.startsWith("media:") && mime.startsWith("image/")) return;
         const b64Len = s.startsWith("data:") ? Math.max(0, s.length - s.indexOf(",") - 1) : s.length;
         const bytes = b64Len > 0 ? Math.round(b64Len * 0.75) : 0;
         const name = String(entry.name || fallbackName || (mime.startsWith("image/") ? "image" : modOf(mime)));
@@ -719,4 +741,4 @@ async function fetchItemText(env, sid, item, throughSeq) {
     return { ok: false, error: UPGRADE_SERVER_ERR };
 }
 
-module.exports = { load, fetchItemText, fetchRawIndex, fmtTok, fmtBytes, fmtPct, bucketLabel };
+module.exports = { load, refreshError, retry, fetchItemText, fetchRawIndex, fmtTok, fmtBytes, fmtPct, bucketLabel };
