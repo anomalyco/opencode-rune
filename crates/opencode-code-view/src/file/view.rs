@@ -379,24 +379,25 @@ fn gutter_base(l: &CodeLook, st: &CodeDocState, n: u32, fill: Color, num_color: 
     gutter
 }
 
-fn wrap_ellipses(
+fn wrap_ellipses<T>(
     shown: &str,
     lead: bool,
     trail: bool,
-    on_lead: impl FnOnce(u32),
-    on_trail: impl FnOnce(usize, usize),
+    spans: &mut T,
+    on_lead: impl FnOnce(&mut T, u32),
+    on_trail: impl FnOnce(&mut T, usize, usize),
 ) -> String {
     let ell = '…'.len_utf8();
     let mut buf = String::with_capacity(shown.len() + usize::from(lead) * ell + usize::from(trail) * ell);
     if lead {
         buf.push('…');
-        on_lead(ell as u32);
+        on_lead(spans, ell as u32);
     }
     buf.push_str(shown);
     if trail {
         let a = buf.len();
         buf.push('…');
-        on_trail(a, buf.len());
+        on_trail(spans, a, buf.len());
     }
     buf
 }
@@ -434,13 +435,13 @@ fn code_col_base(l: &CodeLook, st: &CodeDocState, n: u32) -> El {
     {
         let (shown, mut cspans) = crate::expand_tabs_color_cow(shaped, cspans);
         if truncated {
-            let buf = wrap_ellipses(&shown, lead_ell, trail_ell, |shift| {
-                for sp in &mut cspans {
+            let buf = wrap_ellipses(&shown, lead_ell, trail_ell, &mut cspans, |out, shift| {
+                for sp in out.iter_mut() {
                     sp.start = sp.start.saturating_add(shift);
                     sp.end = sp.end.saturating_add(shift);
                 }
-                cspans.insert(0, rune::ColorSpan::new(0, shift, l.faint));
-            }, |a, b| cspans.push(rune::ColorSpan::new(a as u32, b as u32, l.faint)));
+                out.insert(0, rune::ColorSpan::new(0, shift, l.faint));
+            }, |out, a, b| out.push(rune::ColorSpan::new(a as u32, b as u32, l.faint)));
             text(buf).color_spans_shared(Rc::from(cspans))
         } else if cspans.is_empty() {
             text(shown)
@@ -459,13 +460,13 @@ fn code_col_base(l: &CodeLook, st: &CodeDocState, n: u32) -> El {
         let spans = l.spans(cap, &hl, &match_bgs, None);
         let (shown, mut spans) = expand_tabs(shaped, spans);
         let buf = if truncated {
-            wrap_ellipses(&shown, lead_ell, trail_ell, |shift| {
-                for sp in &mut spans {
+            wrap_ellipses(&shown, lead_ell, trail_ell, &mut spans, |out, shift| {
+                for sp in out.iter_mut() {
                     sp.start = sp.start.saturating_add(shift);
                     sp.end = sp.end.saturating_add(shift);
                 }
-                spans.insert(0, rune::Span { color: Some(l.faint), ..rune::Span::new(0, shift as usize) });
-            }, |a, b| spans.push(rune::Span { color: Some(l.faint), ..rune::Span::new(a, b) }))
+                out.insert(0, rune::Span { color: Some(l.faint), ..rune::Span::new(0, shift as usize) });
+            }, |out, a, b| out.push(rune::Span { color: Some(l.faint), ..rune::Span::new(a, b) }))
         } else {
             shown
         };
