@@ -31,7 +31,7 @@ pub use boot::{leave_install_folder, warm_gpu_if_asked};
 #[cfg(target_os = "linux")]
 pub use boot::exit_after_appimage_install_if_asked;
 #[cfg(target_os = "macos")]
-pub use boot::stage_warm_if_asked;
+pub use update_ready::stage_warm_if_asked;
 pub use boot::{Accepted, FIRST_PATIENCE, First, GRACE, Ready, defer, deferred, initial_server, window_title};
 #[cfg(not(target_arch = "wasm32"))]
 pub use boot::{apply_app_icon, attach_console, head_start, instance_id, print_version_if_asked, product, unwind_check_if_asked, write_profile};
@@ -710,6 +710,8 @@ fn first_reads(s: &mut App, tx: &mut Tx) -> bool {
             crate::reconnect::heard(s);
             rune::marks::mark("server.first_reads");
             step(s, landed, tx);
+            #[cfg(target_arch = "wasm32")]
+            tx.wake_after(Duration::ZERO);
             s.poll_sends();
             s.show_outbox();
             s.pump_outbox();
@@ -720,6 +722,8 @@ fn first_reads(s: &mut App, tx: &mut Tx) -> bool {
         // hasn't answered the unavailable panel (`view::session_state`).
         Err(e) => {
             let shown = step(s, landed, tx);
+            #[cfg(target_arch = "wasm32")]
+            tx.wake_after(Duration::ZERO);
             if shown { s.diag.status = e.into(); }
             shown
         }
@@ -755,7 +759,7 @@ pub(crate) fn quit_last() {
     rune::exit_deadline(std::time::Duration::from_secs(deadline));
     // Landed and closed: the file's lock goes before the update helper takes over (skipping a
     // full WAL truncate checkpoint on update handoff while keeping WAL frames synced and durable).
-    crate::storage::close_with(if crate::updater::handoff_quit() {
+    crate::storage::close_with(if crate::updater::installs_on_quit() || crate::updater::handoff_quit() {
         opencode_storage::FlushReason::UpdateRestart
     } else {
         opencode_storage::FlushReason::Quit

@@ -16,7 +16,7 @@ use super::{
 use crate::machine::checkpoint::IDLE_CHECKPOINT_MS;
 use crate::machine::draft_gc::{self, DraftGcEffect, DraftGcEvent};
 use crate::machine::write_behind::{self as wb, WriteBehindEvent};
-use crate::native::{boot_record, sql};
+use crate::native::{boot_record, handoff_packet, sql};
 use crate::{FlushReason, FlushReport, StorageError};
 
 /// The page size a file is rewritten to (`Writer::repage`), and the largest file rewritten.
@@ -122,8 +122,8 @@ impl Wal {
     }
 
     /// True when every committed WAL frame is durably synced (or no frames remain).
-    pub(super) fn is_synced(self) -> bool {
-        !matches!(self, Self::Dirty { sync: WalSync::Unsynced { .. }, .. })
+    pub(super) fn is_durable(self) -> bool {
+        matches!(self, Self::Clean | Self::BootStale | Self::Dirty { sync: WalSync::Synced { .. }, .. })
     }
 }
 
@@ -348,6 +348,7 @@ impl Writer {
     /// lose while changes keep coming; a quiet spell's checkpoint (`IDLE_CHECKPOINT_MS`) and the
     /// quit's come sooner.
     pub(super) fn wal_unsynced(&mut self, boot: bool) {
+        self.pending_handoff = None;
         let wal_bytes = self.wal_file.len(&self.conn);
         self.tracer.note_wal(wal_bytes);
         self.wal_event(WalEvent::UnsyncedCommitted { boot, now: Instant::now(), wal_bytes });
@@ -381,6 +382,7 @@ impl Writer {
                 let wrote = self.conn.total_changes() != changes_before;
                 stats::record_durable_tx(wrote);
                 if wrote {
+                    self.pending_handoff = None;
                     let wal_bytes = self.wal_file.len(&self.conn);
                     self.tracer.note_wal(wal_bytes);
                     self.wal_event(WalEvent::DurableCommitted { boot, wal_bytes });
@@ -418,7 +420,7 @@ impl Writer {
         }
     }
 
-    fn has_pending(&self) -> bool {
+    pub(super) fn has_pending(&self) -> bool {
         wb::has_pending(&self.state) || wb::has_pending(&self.docs) || wb::has_pending(&self.windows) || wb::has_pending(&self.previews) || wb::has_pending(&self.caches)
     }
 
@@ -454,7 +456,7 @@ impl Writer {
         self.quit_checkpoint(reason);
         if full_quit {
             rune_core::marks::mark("writer.checkpointed");
-        } else if update_restart && self.wal.is_synced() {
+        } else if update_restart && self.wal.is_durable() {
             rune_core::marks::mark("writer.wal_synced");
         } else if reason == FlushReason::Hide {
             self.conn.execute_batch("PRAGMA shrink_memory").ok();
@@ -478,6 +480,10 @@ impl Writer {
         let (page, pages) = (get("page_size"), get("page_count"));
         if page <= REPAGE_TO || page * pages > REPAGE_MAX {
             return;
+        }
+        self.pending_handoff = None;
+        if let Some(db) = self.conn.path().filter(|p| !p.is_empty()) {
+            handoff_packet::remove(std::path::Path::new(db));
         }
         let t = Instant::now();
         // VACUUM moves every page: the draft journal's place goes with it, so it's reserved

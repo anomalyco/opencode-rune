@@ -62,22 +62,25 @@ impl App {
                 tx.unclipped_flights();
             }
             // A queued delivery launches out of the tray into its new bubble while the tray
-            // collapses smoothly in lockstep with the timeline (only when pinned at the tail so a
-            // scrolled-up timeline never flies a bubble downward over the composer).
-            let from = if smooth
-                && e.done.queued_delivery
-                && e.data["sessionID"]
-                    .as_str()
-                    .is_some_and(|sid| self.timeline_fx.ends.at_end(sid))
+            // collapses. As for direct sends, never fly over pills or a detached timeline. Both
+            // ends are the rows this window and the projection drew: the strip row keeps its
+            // prompt's first key through an edit (`queued-{origin}`), and a files-only delivery
+            // mounts `ui-{id}`, never a bubble.
+            let from = if e.done.queued_delivery
+                && crate::queue::QueueHost::queue_flights(self, id)
+                && self.timeline_fx.ends.can_launch_prompt(id)
+                && let Some(face) = &e.done.queued_face
             {
-                if let Some(qid) = e.data["inboxID"].as_str() {
-                    tx.motion(opencode_ui::roll::SLIDE);
-                    let gate = session_view::TimelineHost::working_state(self)
-                        .fades
-                        .launch(qid);
-                    tx.launch_gated(format!("queued-{qid}"), format!("u-{qid}/bubble"), gate);
-                }
-                e.data["inboxID"].as_str().map(|id| format!("u-{id}"))
+                let key = crate::queue::row_key_id(
+                    crate::queue::QueueHost::queue_ops(self).get(id),
+                    &face.id,
+                );
+                tx.motion(opencode_ui::roll::SLIDE);
+                let gate = session_view::TimelineHost::working_state(self)
+                    .fades
+                    .launch(&face.id);
+                tx.launch_gated(key, face.face.clone(), gate);
+                Some(face.row.clone())
             } else {
                 None
             };
@@ -91,7 +94,9 @@ impl App {
                 *self.kernel.slots.get_mut(&TAIL_CHANGE) = TailChange::Live { route, from };
             }
         }
-        self.react_with(e, Some(tx)) | promoted
+        let reacted = self.react_with(e, Some(tx));
+        // An inbox event can admit the next waiting Requeue; this commit still owns the `Tx`.
+        reacted | promoted | crate::queue::flush_descents(self, tx)
     }
 
     pub(super) fn showing_here(&self, sid: &str) -> bool {
@@ -250,6 +255,9 @@ impl App {
             changed |= done.inbox | landed;
             crate::background::admitted(self, ty, data, sid);
         }
+        if done.transcript && matches!(ty, "session.user.message" | "session.prompted") && !sid.is_empty() {
+            crate::queue::prompt_delivered_landed(self, sid, data["messageID"].as_str().unwrap_or(""), done.inbox);
+        }
         if ty.starts_with("shell.") {
             changed |= crate::subagents::shells::event(self, ty, data);
         }
@@ -269,10 +277,15 @@ impl App {
             self.selected_landed(sid, selected);
         }
         changed |= done.info || (done.usage_only && self.shows_session_usage(sid));
-        // What the tab saved of its session (its folder) follows the move.
-        if ty == "session.moved" && done.info {
-            self.note_tab_titles();
-            self.ensure_session_worktrees(sid, true);
+        if ty == "session.moved" {
+            // Re-selecting a restored folder leaves both directory and project unchanged.
+            if let Some(directory) = data["location"]["directory"].as_str() {
+                changed |= crate::location_missing::moved(self, sid, directory);
+            }
+            if done.info {
+                self.note_tab_titles();
+                self.ensure_session_worktrees(sid, true);
+            }
         }
         if matches!(ty, "session.archived" | "session.unarchived" | "session.deleted") {
             self.session_search.invalidate();

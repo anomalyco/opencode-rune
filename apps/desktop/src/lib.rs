@@ -539,6 +539,8 @@ pub fn run_native() {
     launch::stage_warm_if_asked();
     #[cfg(target_os = "macos")]
     launch::update_ready::signal_main_entered();
+    #[cfg(target_os = "macos")]
+    rune::promote_launch_qos();
     #[cfg(feature = "office")]
     office::check_if_asked();
     launch::unwind_check_if_asked();

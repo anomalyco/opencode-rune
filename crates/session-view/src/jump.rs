@@ -220,6 +220,12 @@ impl Ends {
     /// Whether session `id`'s timeline follows its end, where what lands shows.
     pub fn at_end(&self, id: &str) -> bool { self.follow.get(id).is_none_or(Follow::following) }
 
+    /// A window-level launch bypasses the timeline mask. Use it only when
+    /// the destination is pinned and the way out of the composer is clear.
+    pub fn can_launch_prompt(&self, id: &str) -> bool {
+        self.at_end(id) && !self.recall.marks(id).has_activity_lane()
+    }
+
     /// A timeline that mounts afresh starts on its end.
     pub fn forget(&mut self, id: &str) { self.reset_follow(id); self.recall.forget(id); }
 
@@ -555,6 +561,7 @@ pub fn timeline_scroll_with_top<S: TimelineHost>(
         el().key("timeline-top-mask")
             .pin(Some(0.0), Some(0.0), Some(0.0), None)
             .h(top)
+            .corners([10.0, 10.0, 0.0, 0.0])
             .fill(p.bg_base)
             .inert()
             .a11y_hidden()
@@ -569,7 +576,7 @@ pub fn timeline_scroll_with_top<S: TimelineHost>(
             .inert()
             .a11y_hidden()
     });
-    // `packages/app/src/index.css:99-106`: solid `bg_base` through `clear`, then 4-segment
+    // `packages/app/src/index.css` session-timeline-scroll: solid through the pills, then a 20 pt
     // smoothstep fade (0.16 / 0.50 / 0.84 / 1.0) into transparent.
     let bottom_fade = (edge > 0.0).then(|| {
         let t0 = (clear / edge).clamp(0.0, 1.0);
@@ -590,18 +597,23 @@ pub fn timeline_scroll_with_top<S: TimelineHost>(
             .inert()
             .a11y_hidden()
     });
-    col()
+    let stage = col()
+        .key(format!("timeline-stage-{id}"))
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .child(scroll);
+    let fade = col()
         .key(format!("timeline-fade-{id}"))
         .grow(1.0)
         .shrink()
         .min_h(0.0)
         .w_full()
         .fill(p.bg_base)
-        .clip_soft(0.0)
-        .child(scroll)
-        .children(top_mask)
-        .children(top_fade)
-        .children(bottom_fade)
+        .clip_soft(0.0);
+    let fade = if top > 0.0 { fade.corners([10.0, 10.0, 0.0, 0.0]) } else { fade };
+    fade.child(stage).children(top_mask).children(top_fade).children(bottom_fade)
 }
 
 /// The timeline `scroll` with the button and the `pills` (the subagent capsule, the todo pill)

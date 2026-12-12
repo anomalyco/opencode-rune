@@ -13,6 +13,7 @@ use opencode_kit::client::rewrite::{Progress, Replace};
 use opencode_kit::client::{Server, Ticket, TicketKind, Write};
 use opencode_kit::model::{Delivery, InboxItem};
 use opencode_kit::wire_error::WireError;
+use rune::Tx;
 use rune::machine::Attempt;
 
 use super::QueueHost;
@@ -57,6 +58,26 @@ impl Runs {
 
     pub(crate) fn remove(&mut self, session: &str, attempt: Attempt) {
         self.0.remove(&(session.to_owned(), attempt.0));
+    }
+
+    /// Aborts and clears every in-flight rewrite chain on this server.
+    pub fn abort_all(&mut self) {
+        for run in self.0.values() {
+            run.lock().unwrap_or_else(std::sync::PoisonError::into_inner).abort.store(true, Ordering::SeqCst);
+        }
+        self.0.clear();
+    }
+
+    /// Aborts and clears any in-flight rewrite chains belonging to `session`.
+    pub fn abort_session(&mut self, session: &str) {
+        self.0.retain(|(s, _), run| {
+            if s == session {
+                run.lock().unwrap_or_else(std::sync::PoisonError::into_inner).abort.store(true, Ordering::SeqCst);
+                false
+            } else {
+                true
+            }
+        });
     }
 }
 
@@ -131,7 +152,7 @@ pub fn execute_rewrite(srv: &Server, task: RewriteTask, on_progress: impl Fn(Que
 }
 
 /// Applies a [`QueueReply`] back onto `host` on the UI thread.
-pub fn apply_reply(host: &mut dyn QueueHost, reply: QueueReply) {
+pub fn apply_reply(host: &mut dyn QueueHost, reply: QueueReply, tx: &mut Tx) {
     match reply {
         QueueReply::Progress { session, attempt, progress } => queue_progress(host, &session, attempt, progress),
         QueueReply::Finished { session, attempt, ok, hidden, why, listed } => {
@@ -152,12 +173,18 @@ pub fn apply_reply(host: &mut dyn QueueHost, reply: QueueReply) {
             let now = host.clock();
             let event = if ok { Event::Succeeded { attempt, now } } else { Event::Failed { attempt, hidden, why, now } };
             super::step_queue(host, &session, event);
+            if !ok && !had_listed {
+                super::sync_queue(host, &session, None);
+            }
+            super::transfer::reconcile(host, &session);
         }
         QueueReply::DeferredFailed { session, attempt, now } => {
             super::step_queue(host, &session, Event::Failed { attempt, hidden: Vec::new(), why: None, now });
         }
         QueueReply::Restored { session, id, result, listed, removed } => super::restore::apply_restored(host, &session, &id, result, listed, removed),
     }
+    // A change that finished here can have admitted the next one (a waiting Requeue included).
+    super::transfer::flush(host, tx);
 }
 
 pub(super) fn run_queue_op(host: &mut dyn QueueHost, session: &str, attempt: Attempt, operation: Operation) {
@@ -168,31 +195,51 @@ pub(super) fn run_queue_op(host: &mut dyn QueueHost, session: &str, attempt: Att
         Operation::Remove { .. } | Operation::Undo { .. } | Operation::Delete { .. } => Write::Cancel { session: s, item: id },
         Operation::Edit(_) | Operation::First { .. } | Operation::Reorder { .. } => return run_rewrite(host, session, attempt, operation),
     };
-    // Fixture runs act locally, as if the server agreed at once.
+    // Fixture runs act locally, as if the server agreed at once. A story may hold that answer
+    // to show the optimistic tray row and its later confirmation or refusal.
     if host.is_fixture() {
-        return super::queue_settled(host, session, attempt.0, Ok(()));
+        if let Operation::Requeue { id } = &operation {
+            super::transfer::admit(host, session, id, attempt.0);
+        }
+        if host.hold_queue_replies() {
+            return;
+        }
+        return super::queue_settled(host, session, attempt.0, Ok(()), None);
     }
     let ticket = Ticket { kind: TicketKind::Inbox, session: session.to_owned(), attempt: attempt.0 };
     // The write says nothing itself when it can't go: `step_queue`'s one toast does.
     if host.write_quiet(Write::Tracked { ticket, write: Box::new(write) }) != super::Offered::Sent {
-        return super::queue_settled(host, session, attempt.0, Err(None));
+        return super::queue_settled(host, session, attempt.0, Err(None), None);
     }
-    // Promote `Operation::Steer` into the timeline on Frame 0 so `tx.launch_gated` mounts its
-    // target immediately; `rollback_optimistic_op` reverts to `Delivery::Queue` if refused.
-    if let Operation::Steer { id } = &operation {
-        if let Some(inbox) = host.inboxes_mut().get_mut(session) {
-            inbox.set_delivery(id, Delivery::Steer);
+    match &operation {
+        // Promote `Operation::Steer` into the timeline on Frame 0 so `tx.launch_gated` mounts
+        // its target immediately; `rollback_optimistic_op` reverts to `Delivery::Queue` if refused.
+        Operation::Steer { id } => {
+            if let Some(inbox) = host.inboxes_mut().get_mut(session) {
+                inbox.set_delivery(id, Delivery::Steer);
+            }
+            host.on_steered(session, id);
         }
-        host.on_steered(session, id);
+        // A Requeue mounts its tray row in this commit so the message face can fly down from
+        // the Pending bubble; the reply that follows confirms or dissolves the move.
+        Operation::Requeue { id } => super::transfer::admit(host, session, id, attempt.0),
+        _ => {}
     }
 }
 
 /// An edit or reorder: its chain runs off the app's thread and reports back here.
 fn run_rewrite(host: &mut dyn QueueHost, session: &str, attempt: Attempt, operation: Operation) {
     if host.is_fixture() {
+        if let Operation::Edit(e) = &operation
+            && !e.moved.is_empty()
+        {
+            super::step_queue(host, session, Event::Moved { attempt, moved: e.moved.clone() });
+        }
         fixture_rewrite(host, session, &operation);
         let now = host.clock();
-        return super::step_queue(host, session, Event::Succeeded { attempt, now });
+        super::step_queue(host, session, Event::Succeeded { attempt, now });
+        super::sync_queue(host, session, None);
+        return;
     }
     if !host.can_write() {
         let now = host.clock();
@@ -268,11 +315,7 @@ fn fixture_rewrite(host: &mut dyn QueueHost, session: &str, operation: &Operatio
                 inbox.items.extend(queued);
             }
             Operation::Edit(e) if e.delivery == Delivery::Queue => {
-                if let Some(item) = inbox.items.iter_mut().find(|i| i.id == e.original) {
-                    item.text.clone_from(&e.text);
-                    item.files.clone_from(&e.prompt.files);
-                    item.delivery = e.delivery;
-                }
+                remap_fixture_queued_edit(inbox, e);
             }
             Operation::Edit(e) => {
                 steered_id = Some(e.as_ref().clone());
@@ -282,6 +325,65 @@ fn fixture_rewrite(host: &mut dyn QueueHost, session: &str, operation: &Operatio
     }
     if let Some(e) = steered_id {
         optimistic_steer_edit(host, session, &e, true);
+    }
+}
+
+fn remap_fixture_queued_edit(inbox: &mut opencode_kit::model::Inbox, e: &EditOp) {
+    for (old, next) in &e.moved {
+        if let Some(item) = inbox.items.iter_mut().find(|i| i.id == *old) {
+            item.id.clone_from(next);
+            if *old == e.original {
+                item.text.clone_from(&e.text);
+                item.files.clone_from(&e.prompt.files);
+                item.delivery = e.delivery;
+            }
+        }
+        if old == next {
+            continue;
+        }
+        let had_payload = opencode_kit::model::inbox_payload(old).is_some();
+        let comments = opencode_kit::model::user_comments(old).to_vec();
+        let secrets = opencode_kit::model::user_secrets(old).to_vec();
+        if *old == e.original {
+            let _ = opencode_kit::model::parse_inbox_item(&serde_json::json!({
+                "id": next,
+                "type": "user",
+                "delivery": "queue",
+                "payload": e.admission,
+            }));
+            opencode_kit::mention::set_user_path_attachments(next, e.prompt.paths.clone());
+            if !had_payload && !comments.is_empty() {
+                opencode_kit::model::set_user_comments(next, comments);
+            }
+        } else {
+            let files = opencode_kit::model::user_files(old).to_vec();
+            let paths = opencode_kit::mention::user_path_attachments(old).to_vec();
+            if let Some(payload) = opencode_kit::model::inbox_payload(old) {
+                let _ = opencode_kit::model::parse_inbox_item(&serde_json::json!({
+                    "id": next,
+                    "type": "user",
+                    "delivery": "queue",
+                    "payload": payload,
+                }));
+            }
+            if !files.is_empty() {
+                opencode_kit::model::set_user_files(next, files);
+            }
+            if !paths.is_empty() {
+                opencode_kit::mention::set_user_path_attachments(next, paths);
+            }
+            if !comments.is_empty() && opencode_kit::model::user_comments(next).is_empty() {
+                opencode_kit::model::set_user_comments(next, comments);
+            }
+        }
+        if !secrets.is_empty() && opencode_kit::model::user_secrets(next).is_empty() {
+            opencode_kit::model::set_user_secrets(next, secrets);
+        }
+        opencode_kit::model::forget_inbox_payload(old);
+        opencode_kit::model::set_user_files(old, Vec::new());
+        opencode_kit::mention::set_user_path_attachments(old, Vec::new());
+        opencode_kit::model::set_user_comments(old, Vec::new());
+        opencode_kit::model::set_user_secrets(old, Vec::new());
     }
 }
 
@@ -314,13 +416,31 @@ pub(super) fn rollback_optimistic_op(
     op: &Operation,
     keep_listed: bool,
 ) {
+    let delivered = |h: &dyn QueueHost, id: &str| h.transcripts().get(session).is_some_and(|t| t.contains_id(id));
     match op {
         Operation::Steer { id } if !keep_listed => {
+            let already_delivered = delivered(host, id);
             if let Some(inbox) = host.inboxes_mut().get_mut(session) {
-                inbox.set_delivery(id, Delivery::Queue);
+                if already_delivered {
+                    inbox.remove(id);
+                } else {
+                    inbox.set_delivery(id, Delivery::Queue);
+                }
             }
-            if !host.transcripts().get(session).is_some_and(|t| t.contains_id(id)) {
+            if !already_delivered {
                 host.on_steer_reverted(session, id);
+            }
+        }
+        // A refused Move to queue brings the Pending bubble back where it was; if the server
+        // already delivered the prompt into the transcript, remove the optimistic tray row.
+        Operation::Requeue { id } if !keep_listed => {
+            let already_delivered = delivered(host, id);
+            if let Some(inbox) = host.inboxes_mut().get_mut(session) {
+                if already_delivered {
+                    inbox.remove(id);
+                } else if inbox.items.iter().any(|i| i.id == *id) {
+                    inbox.set_delivery(id, Delivery::Steer);
+                }
             }
         }
         Operation::Edit(e) if e.delivery == Delivery::Steer && !e.admitted => {
@@ -328,7 +448,7 @@ pub(super) fn rollback_optimistic_op(
             if !keep_listed && let Some(inbox) = host.inboxes_mut().get_mut(session) {
                 inbox.remove(&id);
             }
-            let still_present = host.transcripts().get(session).is_some_and(|t| t.contains_id(&id))
+            let still_present = delivered(host, &id)
                 || host.inboxes().get(session).is_some_and(|ib| ib.items.iter().any(|i| i.id == id));
             if !still_present {
                 opencode_kit::model::set_user_files(&id, Vec::new());
