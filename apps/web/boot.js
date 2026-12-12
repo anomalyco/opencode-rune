@@ -707,12 +707,14 @@ function startFirstReads(targetServer = server ?? params.get('server'), targetPa
     controllers.push(controller);
     const entry = { auth, controller, promise: null, done: undefined };
     entry.promise = fetch(url, { headers, credentials: fetchCredentials, cache: 'no-store', redirect: 'manual', signal: controller.signal }).then(async (r) => {
-      // Only discard 401/403/redirects while `map` is still speculative (`window.opencodeStarted === map`).
-      // Once Wasm has adopted `map`, preserve `{ status, headers, body }` so `ureq_web` observes
-      // the real HTTP status (or 302 on opaque redirect) instead of turning it into `CONN_FAILED`.
-      if ((r.type === 'opaqueredirect' || r.status === 401 || r.status === 403) && window.opencodeStarted === map) {
+      // Only discard 401/403 and opaque/explicit 3xx redirects while `map` is still speculative
+      // (`window.opencodeStarted === map`). Once Wasm has adopted `map`, preserve
+      // `{ status, headers, body, type, redirected }` so `ureq_web` surfaces HTTP 3xx / 401 / 403
+      // directly instead of turning them into `CONN_FAILED`.
+      const isRedirect = r.type === 'opaqueredirect' || (r.status >= 300 && r.status < 400);
+      if ((isRedirect || r.status === 401 || r.status === 403) && window.opencodeStarted === map) {
         map.delete(url);
-        throw new Error(r.type === 'opaqueredirect' ? 'redirected' : `http status: ${r.status}`);
+        throw new Error(isRedirect ? `redirected: ${r.status || 302}` : `http status: ${r.status}`);
       }
       entry.done = await readBoundedBody(r, url);
       return entry.done;

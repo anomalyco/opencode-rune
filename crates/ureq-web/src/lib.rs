@@ -8,13 +8,15 @@
 #![cfg(target_arch = "wasm32")]
 #![forbid(unsafe_code)]
 
+mod abort;
+
 use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::io::{Cursor, Read};
 use std::marker::PhantomData;
-use std::rc::Rc;
 use std::time::Duration;
 
+pub use abort::{abort_tag, abort_tag_prefix, with_abort_tag};
 pub use http;
 use rune_core::time::Instant;
 use wasm_bindgen::closure::Closure;
@@ -417,73 +419,9 @@ extern "C" {
     fn read_ahead(promise: &js_sys::Promise, url: &str) -> JsValue;
 }
 
-struct ActiveAbort {
-    id: u64,
-    tag: String,
-    controller: web_sys::AbortController,
-    aborted: Rc<Cell<bool>>,
-}
-
 thread_local! {
     static STARTED: RefCell<Vec<Started>> = const { RefCell::new(Vec::new()) };
     static SWEEP_ARMED: Cell<bool> = const { Cell::new(false) };
-    static ABORT_TAG: RefCell<Option<(String, Rc<Cell<bool>>)>> = const { RefCell::new(None) };
-    static ACTIVE_ABORTS: RefCell<Vec<ActiveAbort>> = const { RefCell::new(Vec::new()) };
-    static NEXT_ABORT_ID: Cell<u64> = const { Cell::new(1) };
-}
-
-struct TagScopeGuard(Option<(String, Rc<Cell<bool>>)>);
-impl Drop for TagScopeGuard {
-    fn drop(&mut self) { ABORT_TAG.with_borrow_mut(|slot| *slot = self.0.take()); }
-}
-
-/// Suspends `ABORT_TAG` while a JSPI fiber waits so sibling fibers never inherit its tag.
-struct InFlightAbortGuard {
-    id: Option<u64>,
-    saved_tag: Option<(String, Rc<Cell<bool>>)>,
-}
-impl Drop for InFlightAbortGuard {
-    fn drop(&mut self) {
-        if let Some(id) = self.id.take() { ACTIVE_ABORTS.with_borrow_mut(|a| a.retain(|e| e.id != id)); }
-        if let Some(tag) = self.saved_tag.take() { ABORT_TAG.with_borrow_mut(|slot| *slot = Some(tag)); }
-    }
-}
-
-fn register_in_flight_abort(controller: Option<&web_sys::AbortController>) -> (InFlightAbortGuard, Option<Rc<Cell<bool>>>) {
-    let saved_tag = ABORT_TAG.with_borrow_mut(Option::take);
-    let (id, flag) = match (&saved_tag, controller) {
-        (Some((tag, flag)), Some(controller)) => {
-            let id = NEXT_ABORT_ID.with(|n| { let cur = n.get(); n.set(cur.wrapping_add(1).max(1)); cur });
-            ACTIVE_ABORTS.with_borrow_mut(|a| a.push(ActiveAbort { id, tag: tag.clone(), controller: controller.clone(), aborted: Rc::clone(flag) }));
-            (Some(id), Some(Rc::clone(flag)))
-        }
-        (Some((_, flag)), None) => (None, Some(Rc::clone(flag))),
-        (None, _) => (None, None),
-    };
-    (InFlightAbortGuard { id, saved_tag }, flag)
-}
-
-/// Runs `f` with `tag` attached to any `fetch` started synchronously inside it; returns
-/// `(value, aborted)` where `aborted` is true iff [`abort_tag`]/[`abort_tag_prefix`] fired.
-pub fn with_abort_tag<R>(tag: &str, f: impl FnOnce() -> R) -> (R, bool) {
-    let flag = Rc::new(Cell::new(false));
-    let prev = ABORT_TAG.with_borrow_mut(|slot| slot.replace((tag.to_owned(), Rc::clone(&flag))));
-    let _guard = TagScopeGuard(prev);
-    (f(), flag.get())
-}
-
-/// Aborts every in-flight `fetch` registered under `tag`, returning how many were cancelled.
-pub fn abort_tag(tag: &str) -> usize { abort_matching(|entry_tag| entry_tag == tag) }
-
-/// Aborts every in-flight `fetch` whose tag starts with `prefix`, returning how many were cancelled.
-pub fn abort_tag_prefix(prefix: &str) -> usize { abort_matching(|entry_tag| entry_tag.starts_with(prefix)) }
-
-fn abort_matching(matches: impl Fn(&str) -> bool) -> usize {
-    let controllers: Vec<web_sys::AbortController> = ACTIVE_ABORTS.with_borrow(|active| {
-        active.iter().filter(|e| matches(&e.tag)).map(|e| { e.aborted.set(true); e.controller.clone() }).collect()
-    });
-    for controller in &controllers { controller.abort(); }
-    controllers.len()
 }
 
 /// How long a started GET waits to be taken up before it's dropped, so slow cold boots never
@@ -629,10 +567,25 @@ fn take_started(url: &str, headers: &[(&str, &str)], can_wait: bool) -> Option<S
     taken
 }
 
-/// Immutable content-addressed media blobs are the only API GETs safe for browser HTTP caching;
+/// Only content-addressed `GET /api/experimental/media/<64-lowercase-hex>` responses
+/// (`packages/protocol/src/groups/media.ts:5-11`) are immutable and safe for browser HTTP caching;
 /// every other endpoint sets `RequestCache::NoStore` to prevent RFC 9111 heuristic caching.
 fn is_immutable_media_get(method: &str, url: &str) -> bool {
-    method.eq_ignore_ascii_case("GET") && url.split(['?', '#']).next().unwrap_or(url).contains("/api/experimental/media/")
+    if !method.eq_ignore_ascii_case("GET") {
+        return false;
+    }
+    let without_qf = url.split(['?', '#']).next().unwrap_or(url);
+    let path = match without_qf.split_once("://") {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") => {
+            rest.find('/').map_or("", |i| &rest[i..])
+        }
+        None if without_qf.starts_with('/') => without_qf,
+        _ => return false,
+    };
+    let Some(hash) = path.strip_prefix("/api/experimental/media/") else {
+        return false;
+    };
+    hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// A started GET's answer (`{ status, headers, body, type, redirected }`, [`Started`]).
@@ -741,7 +694,7 @@ fn fetch(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>,
         let done = field(&started.entry, "done");
         if done.is_object() { return Some(Ok(answer(&done, opts.manual_redirect))); }
         let promise: js_sys::Promise = field(&started.entry, "promise").unchecked_into();
-        let (in_flight, aborted_flag) = register_in_flight_abort(started.abort.as_ref());
+        let (in_flight, aborted_flag) = abort::register_in_flight_abort(started.abort.as_ref());
         let waited = match web_sys::window() {
             Some(window) => wait_started(&promise, started.abort.as_ref(), &window, opts.timeout, aborted_flag.as_deref())?,
             None => rune_core::task::wait(&promise)?.map_err(|_| {
@@ -760,7 +713,7 @@ fn fetch(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>,
         Ok(request) => window.fetch_with_request(&request),
         Err(_) => return Some(Err(Error::Io(CONN_FAILED.to_owned()))),
     };
-    let (in_flight, aborted_flag) = register_in_flight_abort(Some(&abort));
+    let (in_flight, aborted_flag) = abort::register_in_flight_abort(Some(&abort));
     let guard = opts.timeout.and_then(|limit| arm_timeout(&window, &abort, limit));
     let entry = read_ahead(&promise, url);
     let result: js_sys::Promise = field(&entry, "promise").unchecked_into();

@@ -272,32 +272,44 @@ pub(super) fn read(q: &Shared, fetch: &Fetch, out: &Sender<DeliveredPage>, wake:
             Err(error) => {
                 #[cfg(target_arch = "wasm32")]
                 if tag_aborted {
-                    // Superseded by tab switch or epoch bump: drop silently if still inactive
-                    // (without poisoning `failed` or flashing an error toast), retry immediately
-                    // if the reader switched back before this fiber resumed, or fall through to
-                    // `discard_obsolete_page` when the epoch advanced.
-                    let action = {
+                    // Superseded by tab switch or epoch bump: retry immediately if the reader
+                    // switched back before this fiber resumed, demote a promoted `had_resident`
+                    // refresh back to `Lane::Resident` (mirroring `cancel_inactive_fg`), drop an
+                    // ordinary inactive foreground fetch silently (without poisoning `failed` or
+                    // flashing an error toast), or fall through to `discard_obsolete_page` when
+                    // the epoch advanced.
+                    enum TagAbort { Retry(Job), Done, Obsolete(Job), Stopped }
+                    let outcome = {
                         let mut state = q.lock_mut();
                         match &mut *state {
-                            QueueState::Stopped => return false,
-                            QueueState::Running(inner) if inner.epoch != job.epoch => None,
+                            QueueState::Stopped => TagAbort::Stopped,
+                            QueueState::Running(inner) if inner.epoch != job.epoch => TagAbort::Obsolete(job),
                             QueueState::Running(inner)
                                 if job.cursor.is_none()
                                     && inner.active_session.as_deref() == Some(job.key.id.as_str()) =>
                             {
-                                Some(true)
+                                TagAbort::Retry(job)
                             }
                             QueueState::Running(inner) => {
                                 inner.active.remove(&job.active_key());
+                                if job.had_resident {
+                                    job.lane = Lane::Resident;
+                                    job.limit = effective_limit;
+                                    job.retry = RetryState::Ready;
+                                    if !inner.jobs.iter().any(|j| j.key.id == job.key.id && j.cursor == job.cursor && j.one == job.one) {
+                                        inner.jobs.push_back(job);
+                                    }
+                                }
                                 forgive_if_no_fg(inner);
-                                Some(false)
+                                TagAbort::Done
                             }
                         }
                     };
-                    match action {
-                        Some(true) => continue,
-                        Some(false) => return true,
-                        None => break Err(error),
+                    match outcome {
+                        TagAbort::Retry(returned) => { job = returned; continue; }
+                        TagAbort::Done => return true,
+                        TagAbort::Obsolete(returned) => { job = returned; break Err(error); }
+                        TagAbort::Stopped => return false,
                     }
                 }
                 if let opencode_kit::wire_error::WireKind::TooLarge { limit: cap, length } = error.kind {
