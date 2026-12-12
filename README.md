@@ -22,6 +22,11 @@
 </p>
 
 <p align="center">
+  <a href="README.md">English</a> |
+  <a href="README.zh.md">简体中文</a>
+</p>
+
+<p align="center">
   <picture>
     <source srcset="docs/assets/app-hero-dark.png" media="(prefers-color-scheme: dark)">
     <source srcset="docs/assets/app-hero-light.png" media="(prefers-color-scheme: light)">
