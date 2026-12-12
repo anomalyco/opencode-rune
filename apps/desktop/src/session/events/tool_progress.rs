@@ -1,13 +1,13 @@
-//! Zero-DOM `session.tool.progress` shared application, deferred cross-window `Value`
-//! materialization, fallback metadata stripping, and deduplicated `Heard` heap accounting for
-//! `memory.breakdown`.
+//! Zero-DOM `session.tool.progress` and worker-prepared `session.tool.{called,success,failed}`
+//! shared application, deferred cross-window `Value` materialization, fallback metadata
+//! stripping, and deduplicated `Heard` heap accounting for `memory.breakdown`.
 
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use opencode_kit::client::{EventLocation, Incoming};
+use opencode_kit::client::{EventLocation, Incoming, PreparedToolEvent};
 use serde_json::{Map, Value};
 
 use super::{Done, Heard, StreamEvent};
@@ -18,7 +18,7 @@ const LARGE_RAW_META_DROP_BYTES: usize = 64 * 1024;
 /// Deferred raw `session.tool.progress` payload carried on [`StreamEvent`] when at least one
 /// window sharing the server peer may need full plugin or fixture event data. Each window
 /// materializes a `serde_json::Value` lazily only if its own `plugin_host` (or fixture recorder)
-/// actually listens, avoiding `Value` DOM allocation or retention inside `Heard`.
+/// actually listens on that server, avoiding `Value` DOM allocation or retention inside `Heard`.
 pub struct RawToolProgress {
     assistant_message_id: String,
     id: String,
@@ -82,10 +82,14 @@ impl Drop for RawToolProgress {
 
 impl App {
     /// Whether this window needs full `session.tool.progress` metadata (either fixture recording
-    /// or a running/dormant plugin listening for it).
+    /// or a currently running plugin that registered a matching `"session.tool.progress"` listener
+    /// on the checked-out server).
     pub(crate) fn wants_tool_progress_meta(&self) -> bool {
         matches!(rune::Tracked::untracked(&self.source), Source::Fixture)
-            || crate::plugin_host::listens_to(self, "session.tool.progress")
+            || crate::plugin_host::has_running_listener_for_active_server(
+                self,
+                "session.tool.progress",
+            )
     }
 
     /// Applies a zero-DOM `Incoming::ToolProgress` frame directly against `Transcript` without
@@ -143,8 +147,53 @@ impl App {
         };
         Heard::Event(StreamEvent {
             ty: "session.tool.progress".to_owned(),
-            data: Value::Object(map),
+            data: Arc::new(Value::Object(map)),
             raw_progress,
+            prepared_tool: None,
+            done,
+            notice: Cell::default(),
+            sound: Cell::default(),
+        })
+    }
+
+    /// Applies a worker-prepared `Incoming::ToolEvent` (`session.tool.called`,
+    /// `session.tool.success`, `session.tool.failed`) directly against `Transcript` in O(1)
+    /// without building a full `serde_json::Value` tree or compressing `ColdStr` on the UI thread.
+    pub(super) fn apply_tool_event_shared(&mut self, ev: Arc<PreparedToolEvent>) -> Heard {
+        let ty = ev.event_type();
+        let now = *self.now_ms;
+        let is_running = rune::Tracked::untracked(&self.running).contains(&ev.session_id);
+        let (transcript, child_summary) = self
+            .transcript_edits
+            .edit_event(
+                &mut self.transcripts,
+                &ev.session_id,
+                ty,
+                &Value::Null,
+                is_running,
+                |t| {
+                    let dirty = t.apply_tool_event_prepared(
+                        &ev.session_id,
+                        &ev.assistant_message_id,
+                        &ev.id,
+                        &ev.payload,
+                        now,
+                    );
+                    (dirty, dirty.is_some())
+                },
+            )
+            .unwrap_or((false, false));
+        let done = Done {
+            transcript,
+            child_summary,
+            ..Done::default()
+        };
+        let data = Arc::new(ev.lightweight_event_data());
+        Heard::Event(StreamEvent {
+            ty: ty.to_owned(),
+            data,
+            raw_progress: None,
+            prepared_tool: Some(ev),
             done,
             notice: Cell::default(),
             sound: Cell::default(),
@@ -172,12 +221,23 @@ impl Heard {
     fn heap_bytes_dedup(&self, seen: &mut HashSet<usize>) -> usize {
         match self {
             Self::Event(e) => {
+                let data_bytes = if seen.insert(Arc::as_ptr(&e.data) as usize) {
+                    std::mem::size_of::<Value>()
+                        .saturating_add(opencode_kit::json::value_heap_bytes_capped(&e.data, 65_536))
+                } else {
+                    0
+                };
                 e.ty.capacity()
-                    .saturating_add(opencode_kit::json::value_heap_bytes_capped(&e.data, 65_536))
+                    .saturating_add(data_bytes)
                     .saturating_add(
                         e.raw_progress
                             .as_deref()
                             .map_or(0, |raw| raw.heap_bytes_dedup(seen)),
+                    )
+                    .saturating_add(
+                        e.prepared_tool
+                            .as_ref()
+                            .map_or(0, |ev| PreparedToolEvent::heap_bytes_dedup(ev, seen)),
                     )
                     .saturating_add(
                         e.done
