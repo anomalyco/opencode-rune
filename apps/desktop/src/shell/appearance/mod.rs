@@ -23,7 +23,7 @@ pub use renderer::{
 };
 
 use std::cell::Cell;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use rune::Tx;
 
@@ -115,11 +115,122 @@ fn intern_family(family: String, builtins: &[opencode_feature_settings::types::F
     interned
 }
 
+struct SettingsSnapshot {
+    rune: Option<Arc<str>>,
+    v3: Option<Arc<str>>,
+    language: Option<Arc<str>>,
+    theme_gen: u64,
+}
+
+impl SettingsSnapshot {
+    fn capture() -> Self {
+        const GLOBAL: &str = "opencode.global.dat";
+        Self {
+            rune: crate::storage::text(GLOBAL, "rune.settings"),
+            v3: crate::storage::text(GLOBAL, "settings.v3"),
+            language: crate::storage::text(GLOBAL, "language"),
+            theme_gen: crate::themes::generation(),
+        }
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        fn opt_eq(a: &Option<Arc<str>>, b: &Option<Arc<str>>) -> bool {
+            match (a, b) {
+                (None, None) => true,
+                (Some(x), Some(y)) => Arc::ptr_eq(x, y) || x.as_ref() == y.as_ref(),
+                _ => false,
+            }
+        }
+        self.theme_gen == other.theme_gen
+            && opt_eq(&self.rune, &other.rune)
+            && opt_eq(&self.v3, &other.v3)
+            && opt_eq(&self.language, &other.language)
+    }
+}
+
+struct CachedSettings {
+    snapshot: SettingsSnapshot,
+    settings: crate::settings::Settings,
+}
+
+static SETTINGS_CACHE: Mutex<Option<CachedSettings>> = Mutex::new(None);
+
+/// Loads persisted `Settings`, reusing the cached parse across launch callers
+/// (`launch_renderer`, `launch_families`, `launch_color_scheme`, `warm_launch_theme`, and
+/// `App::load_live`) whenever the three backing raw JSON entries in `opencode.global.dat`
+/// (`rune.settings`, `settings.v3`, `language`) and theme generation are unchanged.
+///
+/// Any subsequent settings write mutates at least one backing row in `crate::storage`, so live
+/// edits and later windows automatically bypass and refresh the cache.
+pub(crate) fn load_cached_settings() -> crate::settings::Settings {
+    crate::init_features();
+    let before = SettingsSnapshot::capture();
+    let mut guard = SETTINGS_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(entry) = guard.as_ref()
+        && entry.snapshot.same(&before)
+    {
+        return entry.settings.clone();
+    }
+    let settings = crate::settings::load();
+    // Re-capture after `settings::load()` so any one-time migration that called
+    // `settings::save()` matches the post-migration rows in storage.
+    let after = SettingsSnapshot::capture();
+    *guard = Some(CachedSettings { snapshot: after, settings: settings.clone() });
+    settings
+}
+
+/// Drops the cached launch `Settings` snapshot explicitly after an out-of-band save.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn invalidate_settings_cache() {
+    *SETTINGS_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
+/// Warms the process-wide `Pal` and `Kit` caches on the background `theme-warm` thread for this
+/// launch's actual saved theme, readability flag, and polarity first (also populating
+/// `SETTINGS_CACHE` off the main thread). Explicit light/dark schemes warm only the active
+/// polarity; `Scheme::System` warms the predicted polarity first and the opposite second.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn warm_launch_theme() {
+    let use_saved = crate::arg("--fixture").is_none()
+        && !crate::demo::requested()
+        && (!crate::headless()
+            || crate::flag("--live")
+            || (crate::harness_writes() && crate::realtime()));
+    let saved = use_saved.then(load_cached_settings);
+    let theme_id = crate::arg("--color-theme")
+        .or_else(|| saved.as_ref().map(|s| s.theme.clone()))
+        .unwrap_or_else(|| crate::themes::DEFAULT.to_owned());
+    let scheme = crate::arg("--scheme")
+        .map(|name| crate::settings::Scheme::parse(&name))
+        .or_else(|| saved.as_ref().map(|s| s.scheme))
+        .unwrap_or_default();
+    let readable = saved.as_ref().is_some_and(crate::settings::Settings::readability);
+    opencode_ui::readability::set_frame(readable, false);
+    crate::themes::set_active(&theme_id);
+    match scheme {
+        crate::settings::Scheme::Dark => {
+            session_view::palette::kit(&session_view::palette::pal(true));
+        }
+        crate::settings::Scheme::Light => {
+            session_view::palette::kit(&session_view::palette::pal(false));
+        }
+        crate::settings::Scheme::System => {
+            #[cfg(target_os = "linux")]
+            let primary_dark = crate::windows::store::load_appearance().and_then(|a| a.dark).unwrap_or(true);
+            #[cfg(not(target_os = "linux"))]
+            let primary_dark = true;
+            for dark in [primary_dark, !primary_dark] {
+                session_view::palette::kit(&session_view::palette::pal(dark));
+            }
+        }
+    }
+}
+
 /// The families a window opens with: the saved settings (a fixture run's are the defaults),
 /// with `--ui-font` and `--code-font` applied as `apply_args` applies them.
 pub fn launch_families() -> (&'static str, &'static str) {
     crate::init_features();
-    let mut settings = if crate::arg("--fixture").is_some() { Default::default() } else { crate::settings::load() };
+    let mut settings = if crate::arg("--fixture").is_some() { Default::default() } else { load_cached_settings() };
     apply_font_args(&mut settings);
     fonts::ensure_for_settings(&settings, None);
     let (sans, mono) = families(&settings);
@@ -139,7 +250,7 @@ pub fn launch_color_scheme() -> rune::ColorScheme {
     {
         crate::settings::Scheme::default()
     } else {
-        crate::settings::load().scheme
+        load_cached_settings().scheme
     };
     scheme.color_scheme()
 }
