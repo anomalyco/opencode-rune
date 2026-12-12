@@ -387,7 +387,7 @@ module.exports = plugin.defineWindow((ctx) => {
     // unchanged versions, first runs, disabled release notes, and dev builds (same transition as
     // `whatsnew.init`).
     const previous = asObject(seen.Get());
-    const previousVersion = typeof previous.version === "string" ? previous.version : null;
+    const previousVersion = typeof previous.version === "string" && previous.version.trim() !== "" ? previous.version.trim() : null;
     const previousTag = typeof previous.tag === "string" && previous.tag.trim() !== "" ? previous.tag.trim() : null;
     const notesEnabled = boolPref(releaseNotes.Get(), true);
     let whatsState;

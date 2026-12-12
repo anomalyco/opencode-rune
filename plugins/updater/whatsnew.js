@@ -28,17 +28,18 @@ whatsnew.isDevVersion = function (version) {
 };
 
 whatsnew.init = function (input) {
-    const version = input.version;
+    const version = text(input.version);
+    const previousVersion = text(input.previousVersion);
     const previousTag = text(input.previousTag);
-    if (!version || input.previousVersion === version) {
+    if (!version || previousVersion === version) {
         return [DONE, []];
     }
-    if (!input.previousVersion || !input.enabled || input.channel === "dev" || whatsnew.isDevVersion(version)) {
+    if (!previousVersion || !input.enabled || input.channel === "dev" || whatsnew.isDevVersion(version)) {
         return [DONE, [{ type: "mark-seen", version, tag: previousTag }]];
     }
     return [
         { status: "loading", version, previousTag },
-        [{ type: "load", previousVersion: input.previousVersion, previousTag, version, timeout: whatsnew.TIMEOUT }],
+        [{ type: "load", previousVersion, previousTag, version, timeout: whatsnew.TIMEOUT }],
     ];
 };
 

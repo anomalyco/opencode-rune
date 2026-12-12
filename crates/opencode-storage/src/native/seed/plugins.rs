@@ -4,7 +4,7 @@
 //! **last-known `plugin.servers` inventory**, **pairing** (`keepScreenActive`, `address`),
 //! **browser preferences** (`links`, `agentPages`, `advanced`, `remoteSignIns`) & **site permissions**
 //! (`rune.sitePermissions`), **Open in** editor (`plugin.file/openInApp`), **review** (`diff`, `panel`),
-//! and **updater** preferences (`releaseNotes`, `autoCheck`, `installOnQuit`).
+//! and **updater** preferences (`releaseNotes`, `autoCheck`, `installOnQuit`, `seen`).
 //!
 //! Renderer vs. main-process fallback rules differ in Electron:
 //! - Renderer stores: `opencode.global.dat` keys `plugin.<id>.<key>` -> `extension.<id>.<key>`
@@ -14,7 +14,7 @@
 //!
 //! Deliberately NOT migrated (genuinely incompatible across runtimes/builds):
 //! - `plugin` table (Electron third-party plugins != Rune Psychoscript plugins with SHA-256 trust)
-//! - `plugin.updater/{ready,seen}` (staged Electron build receipt / Electron release-notes version)
+//! - `plugin.updater/ready` (staged Electron build receipt)
 //! - `plugin.browser/{history,tabs,restore:*}` (incompatible URI schemes / `tab_<UUID>` vs `u64` IDs)
 //! - `plugin.browser/preferences.welcomed` (kept unset so browser cookie-import hint remains visible)
 
@@ -243,7 +243,7 @@ pub(super) fn collect_plugin_prefs(
         push("plugin.review", "panel", json!({ "expandMode": em }));
     }
 
-    // 8. `plugin.updater`: releaseNotes, autoCheck, installOnQuit (never `ready` or `seen`)
+    // 8. `plugin.updater`: releaseNotes, autoCheck, installOnQuit, seen (never `ready`)
     let rel_notes = read_renderer_plugin(state, "updater", "releaseNotes")?
         .and_then(|v| v.get("enabled")?.as_bool())
         .or_else(|| raw_v3.and_then(|v| v.get("general")?.get("releaseNotes")?.as_bool()));
@@ -254,6 +254,9 @@ pub(super) fn collect_plugin_prefs(
         if let Some(on) = read_main_plugin_strict(state, "updater", key)?.into_option().and_then(parse_bool_or_enabled) {
             push("plugin.updater", key, json!({ "enabled": on }));
         }
+    }
+    if let Some(seen) = read_updater_seen(state)? {
+        push("plugin.updater", "seen", seen);
     }
 
     // 9. `plugin.browser`: preferences (`links`, `agentPages`, `advanced`, `remoteSignIns`) + `rune.sitePermissions`
@@ -276,6 +279,56 @@ pub(super) fn collect_plugin_prefs(
     }
 
     Ok(rows)
+}
+
+fn clean_seen_field(v: &Value) -> Option<&str> {
+    let s = v.as_str()?.trim();
+    (!s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control)).then_some(s)
+}
+
+/// Allow-lists only `version` (required) and `tag` (optional), dropping legacy keys such as
+/// `commit` or unknown fields so Rune's `BOOT_NAMESPACES` boot record stays compact.
+fn sanitize_updater_seen(obj: &Map<String, Value>) -> Option<Value> {
+    let version = obj.get("version").and_then(clean_seen_field)?;
+    let mut out = Map::with_capacity(2);
+    out.insert("version".into(), Value::String(version.to_owned()));
+    if let Some(tag) = obj.get("tag").and_then(clean_seen_field) {
+        out.insert("tag".into(), Value::String(tag.to_owned()));
+    }
+    Some(Value::Object(out))
+}
+
+/// Reads Official Desktop's What's New `seen` record following Electron's exact renderer
+/// persistence fallback chain (`packages/gui-plugins/src/updater/index.ts`,
+/// `packages/app/src/runtime/plugin/stores.ts`, `packages/app/src/runtime/persistence/storage.ts`,
+/// and `packages/desktop/src/renderer/platform/storage.ts`):
+/// 1. `("opencode.global.dat", "plugin.updater.seen")` — stop-on-present: any existing row
+///    (including `{}`, `null`, non-object, malformed JSON, or oversized) blocks fallback.
+/// 2. Legacy `copyFrom` chain in exact order:
+///    - `("opencode.global.dat", "extension.updater.seen")`
+///    - `("default.dat", "extension.updater.seen")`
+///    - `("opencode.global.dat", "highlights.v1")`
+///    - `("default.dat", "highlights.v1")`
+///
+///    Stops at the first valid JSON object (including `{}` so an empty object on a newer key
+///    never resurrects an older version).
+fn read_updater_seen(state: &OfficialState<'_>) -> Result<Option<Value>, String> {
+    match lookup_row(state, "opencode.global.dat", "plugin.updater.seen")? {
+        RowLookup::Present(Value::Object(obj)) => return Ok(sanitize_updater_seen(&obj)),
+        RowLookup::Present(_) | RowLookup::PresentInvalid => return Ok(None),
+        RowLookup::Absent => {}
+    }
+    for (ns, key) in [
+        ("opencode.global.dat", "extension.updater.seen"),
+        ("default.dat", "extension.updater.seen"),
+        ("opencode.global.dat", "highlights.v1"),
+        ("default.dat", "highlights.v1"),
+    ] {
+        if let RowLookup::Present(Value::Object(obj)) = lookup_row(state, ns, key)? {
+            return Ok(sanitize_updater_seen(&obj));
+        }
+    }
+    Ok(None)
 }
 
 fn sanitize_ssh_servers(raw: Value, notes: &mut Vec<String>) -> Option<Value> {

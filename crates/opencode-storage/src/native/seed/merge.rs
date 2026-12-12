@@ -82,7 +82,12 @@ fn server(rune: &mut Value, mut desktop: Value) {
 }
 
 pub(super) fn supported(ns: &str, key: &str) -> bool {
-    matches!((ns, key), ("opencode.global.dat", "server" | "plugin.servers" | "settings.v3") | ("plugin.ssh" | "plugin.wsl", "servers"))
+    matches!(
+        (ns, key),
+        ("opencode.global.dat", "server" | "plugin.servers" | "settings.v3")
+            | ("plugin.ssh" | "plugin.wsl", "servers")
+            | ("plugin.updater", "seen")
+    )
 }
 
 pub(super) fn global(ns: &str, key: &str, existing: &str, incoming: &str) -> Option<String> {
@@ -103,6 +108,19 @@ pub(super) fn global(ns: &str, key: &str, existing: &str, incoming: &str) -> Opt
             }
         }
         ("opencode.global.dat", "settings.v3") => fill_objects(&mut rune, desktop),
+        ("plugin.updater", "seen") => {
+            // If Launch 1 hit a transient seed failure (`FLAG_SEED_SETTLED == 0`), the updater
+            // plugin saw an empty `seen` row and stamped `{"version": App.Version}` with no
+            // `"tag"`. Adopt Desktop's `seen` on retry unless Rune already resolved a changelog tag.
+            let resolved_in_rune = rune
+                .as_object()
+                .and_then(|obj| obj.get("tag"))
+                .and_then(Value::as_str)
+                .is_some_and(|t| !t.trim().is_empty());
+            if !resolved_in_rune && desktop.is_object() {
+                rune = desktop;
+            }
+        }
         _ => return None,
     }
     Some(rune.to_string())
