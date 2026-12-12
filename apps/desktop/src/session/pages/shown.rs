@@ -48,6 +48,13 @@ impl State {
         self.histories.has_cursor(self.server(), id, cursor)
     }
 
+    /// Seeds `History::Exhausted` for a newly client-started session whose first message is already
+    /// in memory, so neither its initial read nor later `reload_session`s re-enter `Expanding`.
+    pub(crate) fn mark_exhausted(&mut self, id: &str) {
+        let server = self.server().to_owned();
+        let _ = self.histories.step(&server, id, HistoryEvent::Replaced { cursor: None });
+    }
+
     /// Discards stored pagination cursors, gaps, held bridges, and cached pages for `id` so
     /// subsequent reads start from a clean cursor-less page.
     pub(crate) fn invalidate_cursors(&mut self, id: &str) {
@@ -415,14 +422,24 @@ impl crate::App {
 
     pub(super) fn schedule_history(&mut self, page: &Page, tx: &mut rune::Tx) {
         let id = &page.key.id;
-        if self.route == crate::Route::here(id.clone())
-            && !page.history
-            && let Some(cursor) = &page.cursor
-        {
-            // Give the latest page its first frame before expanding history.
+        if self.route == crate::Route::here(id.clone()) && !page.history {
+            // An empty pre-prompt server read racing ahead of an optimistic local echo has no
+            // server messages yet; wait for the real newest page before settling history.
+            if page.cursor.is_none()
+                && page.stubs.is_empty()
+                && self.transcripts.get(id).is_some_and(|t| !t.messages.is_empty())
+            {
+                return;
+            }
+            // Give the latest page its first frame before expanding history, or mark short
+            // complete sessions `Exhausted` immediately.
             let id = id.clone();
             let oldest = crate::context_window::oldest_position(&page.stubs);
-            self.step_history(&id, HistoryEvent::Latest { key: page.key.clone(), cursor, oldest, now: Instant::now() }, tx);
+            self.step_history(
+                &id,
+                HistoryEvent::Latest { key: page.key.clone(), cursor: page.cursor.as_deref(), oldest, now: Instant::now() },
+                tx,
+            );
         }
     }
 
