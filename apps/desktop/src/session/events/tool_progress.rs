@@ -8,6 +8,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use opencode_kit::client::{EventLocation, Incoming, PreparedToolEvent};
+use opencode_kit::model::PreparedToolProgress;
 use serde_json::{Map, Value};
 
 use super::{Done, Heard, StreamEvent};
@@ -133,6 +134,7 @@ struct ToolWantsKey {
     settings_pages_ver: u64,
     home_state_ver: u64,
     servers_ver: u64,
+    project_navigation: bool,
 }
 
 /// Per-window O(1) cache for `(wants_tool_progress_meta, wants_tool_event_data)` so `peer::heard`
@@ -168,6 +170,7 @@ impl ToolWantsKey {
                 settings_pages_ver: 0,
                 home_state_ver: 0,
                 servers_ver: 0,
+                project_navigation: false,
             };
         }
         let running_events_len = rune::Tracked::untracked(&app.plugins)
@@ -188,6 +191,7 @@ impl ToolWantsKey {
             settings_pages_ver: app.kernel.slots.version(&crate::settings::SETTINGS_PAGES),
             home_state_ver: app.kernel.slots.version(&crate::projects::HOME_STATE),
             servers_ver: crate::servers::runtime::version(),
+            project_navigation: app.project_navigation(),
         }
     }
 }
@@ -266,6 +270,7 @@ impl App {
     /// constructing a `serde_json::Value` tree. When `keep_meta` is true (at least one window on
     /// this peer may listen), retains only the compact `Arc<str>` in `raw_progress` for lazy
     /// per-window materialization; otherwise drops `raw_metadata` immediately (off-UI if large).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_tool_progress_shared(
         &mut self,
         session_id: String,
@@ -273,6 +278,7 @@ impl App {
         id: String,
         location: Option<EventLocation>,
         raw_metadata: Arc<str>,
+        mut prepared: Option<Arc<PreparedToolProgress>>,
         keep_meta: bool,
     ) -> Heard {
         let is_running = rune::Tracked::untracked(&self.running).contains(&session_id);
@@ -290,11 +296,17 @@ impl App {
                         &assistant_message_id,
                         &id,
                         &raw_metadata,
+                        &mut prepared,
                     );
                     (dirty, dirty.is_some())
                 },
             )
             .unwrap_or((false, false));
+        if let Some(leftover) = prepared
+            && raw_metadata.len() >= LARGE_RAW_META_DROP_BYTES
+        {
+            opencode_ui::drop_off_ui(leftover);
+        }
         let done = Done {
             transcript,
             child_summary,

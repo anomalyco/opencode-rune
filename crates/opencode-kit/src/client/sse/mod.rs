@@ -12,7 +12,7 @@ use std::sync::Arc;
 use serde_json::{Map, Value};
 
 use super::{EventLocation, Incoming, PreparedToolEvent};
-use crate::model::{PreparedToolCalled, PreparedToolFinish, PreparedToolPayload, ToolPayload};
+use crate::model::{PreparedToolCalled, PreparedToolFinish, PreparedToolPayload, PreparedToolProgress};
 use crate::wire_error::{WireError, WireKind};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -313,13 +313,17 @@ fn prepare_tool_progress(tp: BorrowedToolProgress<'_>, tool_names: &ToolNameCach
     let clean = crate::json::sanitize_str(tp.raw_metadata);
     let raw_metadata: Arc<str> = Arc::from(clean.as_ref());
     let known = tool_names.get(&tp.session_id, &tp.assistant_message_id, &tp.id);
-    ToolPayload::prepare_progress_for_raw(known, &raw_metadata);
+    let prepared = raw_metadata
+        .trim_start()
+        .starts_with('{')
+        .then(|| Arc::new(PreparedToolProgress::build(known, &raw_metadata)));
     Incoming::ToolProgress {
         session_id: tp.session_id.into_owned(),
         assistant_message_id: tp.assistant_message_id.into_owned(),
         id: tp.id.into_owned(),
         location: tp.location.map(owned_location),
         raw_metadata,
+        prepared,
     }
 }
 

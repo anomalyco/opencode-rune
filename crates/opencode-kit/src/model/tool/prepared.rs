@@ -5,9 +5,8 @@
 //! in O(1) without `json_or_null` re-serialization, UI-thread `wire_scan`, or UI-thread
 //! compression.
 
-use std::collections::VecDeque;
 use std::fmt;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::Arc;
 
 use serde::de::{self, Deserializer as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, value::RawValue};
@@ -53,8 +52,9 @@ pub struct PreparedToolFinish {
 }
 
 /// Worker-prepared `session.tool.progress` payload: `metadata` already scanned and spliced
-/// (with `compress: false` so streaming progress updates pay zero compression overhead) off the UI
-/// poll loop so [`ToolPayload::apply_prepared_progress`] rebinds `input` and `ran` in O(1).
+/// (with `compress: false` so streaming progress updates pay zero compression overhead) before UI
+/// delivery (off the UI thread on native SSE workers) so [`ToolPayload::apply_prepared_progress`]
+/// rebinds `input` and `ran` without re-scanning output.
 pub struct PreparedToolProgress {
     /// Tool name used when scanning `metadata` on the SSE worker (`None` if unknown).
     pub(crate) scanned_name: Option<Box<str>>,
@@ -63,8 +63,8 @@ pub struct PreparedToolProgress {
 }
 
 impl PreparedToolProgress {
-    /// Scans and splices `clean_meta` (`keep_meta_out: true`, `compress: false`) off the UI poll
-    /// loop so [`ToolPayload::apply_prepared_progress`] installs it in O(1).
+    /// Scans and splices `clean_meta` (`keep_meta_out: true`, `compress: false`) so
+    /// [`ToolPayload::apply_prepared_progress`] can rebind `input` and `ran` directly.
     pub fn build(known_name: Option<&str>, clean_meta: &str) -> Self {
         let scan_name = known_name.unwrap_or("");
         // Set `has_code = true` so `scan_output_facts` computes `clean_output_lines` while
@@ -92,19 +92,13 @@ impl PreparedToolProgress {
             prepared: ToolPayload(Arc::new(inner)),
         }
     }
-}
 
-const MAX_PREPARED_PROGRESS_CACHE: usize = 64;
-
-struct PreparedProgressEntry {
-    key: usize,
-    raw: Weak<str>,
-    prepared: Arc<PreparedToolProgress>,
-}
-
-fn prepared_progress_cache() -> &'static Mutex<VecDeque<PreparedProgressEntry>> {
-    static CACHE: OnceLock<Mutex<VecDeque<PreparedProgressEntry>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(VecDeque::new()))
+    pub fn heap_bytes(&self) -> usize {
+        self.scanned_name
+            .as_deref()
+            .map_or(0, str::len)
+            .saturating_add(self.prepared.heap_bytes())
+    }
 }
 
 /// Worker-prepared tool lifecycle SSE payload (`session.tool.called`, `session.tool.success`,
@@ -295,73 +289,15 @@ impl PreparedToolFinish {
 }
 
 impl ToolPayload {
-    /// Worker-side `session.tool.progress` preparation: runs `wire_scan::scan_metadata_with_input`
-    /// (`keep_meta_out: true`, `compress: false`) + `scan_output_facts` off the UI thread and
-    /// caches the pre-scanned payload against `raw_metadata`'s live `Arc<str>` allocation for O(1)
-    /// UI-thread installation in [`crate::model::Transcript::apply_tool_progress_prepared`].
-    pub(crate) fn prepare_progress_for_raw(known_name: Option<&str>, raw_metadata: &Arc<str>) {
-        if !raw_metadata.trim_start().starts_with('{') {
-            return;
-        }
-        let prepared = Arc::new(PreparedToolProgress::build(known_name, raw_metadata));
-        let key = Arc::as_ptr(raw_metadata).cast::<()>() as usize;
-        let raw = Arc::downgrade(raw_metadata);
-        let mut evicted = Vec::new();
-        {
-            let mut cache = prepared_progress_cache()
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let mut i = 0;
-            while i < cache.len() {
-                if cache[i].raw.strong_count() == 0 {
-                    if let Some(old) = cache.remove(i) {
-                        evicted.push(old.prepared);
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            while cache.len() >= MAX_PREPARED_PROGRESS_CACHE {
-                if let Some(old) = cache.pop_front() {
-                    evicted.push(old.prepared);
-                }
-            }
-            cache.push_back(PreparedProgressEntry { key, raw, prepared });
-        }
-        drop(evicted);
-    }
-
-    /// Looks up a worker-prepared `session.tool.progress` payload matching `raw_metadata`'s live
-    /// `Arc<str>` allocation. Removes the entry immediately when `raw_metadata` is uniquely held
-    /// (`Arc::strong_count == 1`), or clones the `Arc` when shared across subscribers.
-    pub(crate) fn lookup_prepared_progress(
-        raw_metadata: &Arc<str>,
-    ) -> Option<Arc<PreparedToolProgress>> {
-        let key = Arc::as_ptr(raw_metadata).cast::<()>() as usize;
-        let unique = Arc::strong_count(raw_metadata) == 1;
-        let mut cache = prepared_progress_cache()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let pos = cache.iter().rposition(|entry| {
-            entry.key == key
-                && entry.raw.strong_count() > 0
-                && entry.raw.as_ptr().cast::<()>() as usize == key
-        })?;
-        if unique {
-            cache.remove(pos).map(|entry| entry.prepared)
-        } else {
-            Some(Arc::clone(&cache[pos].prepared))
-        }
-    }
-
-    /// Installs a worker-prepared `session.tool.progress` payload in O(1) by rebinding `input`,
-    /// `summary.input`, `ran`, and `metadata_hash` onto the worker-scanned `ToolPayload`, falling
-    /// back losslessly to [`Self::replace_metadata_raw`] on edge cases (e.g. reconnect mid-call
-    /// for a spliced built-in tool or pre-existing `content_output` / `error`).
+    /// Installs an event-owned `session.tool.progress` payload by rebinding `input`,
+    /// `summary.input`, `ran`, and `metadata_hash` onto the pre-scanned `ToolPayload`, moving
+    /// `summary` / `metadata` / `tail` by value without cloning when `progress` is uniquely held,
+    /// and falling back losslessly to [`Self::replace_metadata_raw`] on edge cases (e.g. reconnect
+    /// mid-call for a spliced built-in tool or pre-existing `content_output` / `error`).
     pub(crate) fn apply_prepared_progress(
         &mut self,
         name: &str,
-        progress: &PreparedToolProgress,
+        progress: Arc<PreparedToolProgress>,
         meta_raw: &str,
     ) {
         let error_ok = self.0.summary.error().is_none();
@@ -373,15 +309,26 @@ impl ToolPayload {
         if name_ok && error_ok && content_ok {
             let input = self.0.input.clone();
             let ran = self.0.summary.ran();
-            let mut summary = progress.prepared.0.summary.clone();
+            let (mut summary, metadata, tail) = match Arc::try_unwrap(progress) {
+                Ok(owned) => match Arc::try_unwrap(owned.prepared.0) {
+                    Ok(inner) => (inner.summary, inner.metadata, inner.tail),
+                    Err(shared) => (
+                        shared.summary.clone(),
+                        shared.metadata.clone(),
+                        shared.tail.clone(),
+                    ),
+                },
+                Err(shared) => (
+                    shared.prepared.0.summary.clone(),
+                    shared.prepared.0.metadata.clone(),
+                    shared.prepared.0.tail.clone(),
+                ),
+            };
             let metadata_hash = wire_scan::mix_ran_hash(summary.metadata_hash, ran);
             let keep_lines = self.0.summary.input.has_code
                 || summary.execute().is_some()
                 || !summary.job_id_is_absent()
-                || matches!(
-                    progress.prepared.0.metadata.as_plain_str(),
-                    Some("{}" | "null")
-                );
+                || matches!(metadata.as_plain_str(), Some("{}" | "null"));
             summary.rebind_from_running(
                 self.0.summary.input.clone(),
                 ran,
@@ -391,8 +338,8 @@ impl ToolPayload {
             *self = Self(Arc::new(ToolPayloadInner {
                 summary,
                 input,
-                metadata: progress.prepared.0.metadata.clone(),
-                tail: progress.prepared.0.tail.clone(),
+                metadata,
+                tail,
             }));
             return;
         }

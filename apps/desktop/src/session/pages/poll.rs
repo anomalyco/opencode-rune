@@ -25,7 +25,7 @@ const COLD_PACK_CLOCK_SLACK_SECS: f64 = 0.002;
 /// Untracked snapshot matching `cold_pack::Fingerprint` plus `pages` cell version so idle
 /// `poll_pages` frames skip `poll_cold_pack` and `Instant::now()` while settled or cooling down.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct ColdPackStamp {
+pub(super) struct ColdPackStamp {
     route_ver: u64,
     ends_ver: u64,
     running_ver: u64,
@@ -52,10 +52,18 @@ impl ColdPackStamp {
             running_ver: Tracked::version(&s.running),
             starts_ver: Tracked::version(&s.queue.starts),
             sessions_ver: crate::session_cost::sessions_structural_version(s),
-            find_ver: slots.try_tracked(&crate::find::FIND).map_or(0, Tracked::version),
-            fork_ver: slots.try_tracked(&crate::fork::FORK).map_or(0, Tracked::version),
-            jump_ver: slots.try_tracked(&crate::message_nav::JUMP).map_or(0, Tracked::version),
-            rewind_ver: slots.try_tracked(&crate::rewind::REWIND).map_or(0, Tracked::version),
+            find_ver: slots
+                .try_tracked(&crate::find::FIND)
+                .map_or(0, Tracked::version),
+            fork_ver: slots
+                .try_tracked(&crate::fork::FORK)
+                .map_or(0, Tracked::version),
+            jump_ver: slots
+                .try_tracked(&crate::message_nav::JUMP)
+                .map_or(0, Tracked::version),
+            rewind_ver: slots
+                .try_tracked(&crate::rewind::REWIND)
+                .map_or(0, Tracked::version),
             transcripts_len: Tracked::untracked(&s.transcripts).len(),
             unpack_seq: s.transcript_edits.unpack_seq(),
             turn_or_tool_settled_seq: s.transcript_edits.turn_or_tool_settled_seq(),
@@ -83,8 +91,14 @@ impl ColdPackStamp {
 pub(super) enum ColdPackProbe {
     #[default]
     Unknown,
-    Settled { stamp: ColdPackStamp, anchor: Instant },
-    Armed { stamp: ColdPackStamp, due_clock: f64 },
+    Settled {
+        stamp: ColdPackStamp,
+        anchor: Instant,
+    },
+    Armed {
+        stamp: ColdPackStamp,
+        due_clock: f64,
+    },
 }
 
 enum ColdPackProbeEvent {
@@ -97,9 +111,17 @@ enum ColdPackProbeEvent {
 }
 
 fn step_cold_pack_probe(state: &mut ColdPackProbe, event: ColdPackProbeEvent) {
-    let ColdPackProbeEvent::Observed { stamp, now_inst, now_clock, readiness } = event;
+    let ColdPackProbeEvent::Observed {
+        stamp,
+        now_inst,
+        now_clock,
+        readiness,
+    } = event;
     *state = match readiness {
-        ParkedReadiness::Idle => ColdPackProbe::Settled { stamp, anchor: now_inst },
+        ParkedReadiness::Idle => ColdPackProbe::Settled {
+            stamp,
+            anchor: now_inst,
+        },
         ParkedReadiness::DueAt(due) => ColdPackProbe::Armed {
             stamp,
             due_clock: now_clock + due.saturating_duration_since(now_inst).as_secs_f64(),
@@ -114,7 +136,10 @@ impl crate::App {
     /// `load_older` on idle frames.
     #[inline]
     fn near_top_idle_far(&self) -> bool {
-        if !matches!(*Tracked::untracked(&self.pages).near_top.borrow(), NearTopState::Far) {
+        if !matches!(
+            *Tracked::untracked(&self.pages).near_top.borrow(),
+            NearTopState::Far
+        ) {
             return false;
         }
         let crate::Route::Session { id, .. } = Tracked::untracked(&self.route) else {
@@ -149,7 +174,10 @@ impl crate::App {
                 let cur = ColdPackStamp::capture(self, pages_ver);
                 stamp == cur
                     && matches!(
-                        pages.cold_pack.borrow().parked_readiness(cur.parked(), anchor),
+                        pages
+                            .cold_pack
+                            .borrow()
+                            .parked_readiness(cur.parked(), anchor),
                         ParkedReadiness::Idle
                     )
             }
@@ -178,15 +206,17 @@ impl crate::App {
         let pool_pending = pages.pool.as_ref().is_some_and(Pages::has_pending_results);
         let opening_active = Tracked::untracked(&self.opening).is_some();
         let has_timed = pages.has_timed();
-        let stalled = pages.stall != Stall::Quiet
-            || pages.pool.as_ref().is_some_and(Pages::is_stalled);
+        let stalled =
+            pages.stall != Stall::Quiet || pages.pool.as_ref().is_some_and(Pages::is_stalled);
 
         // O(1) idle fast exit: no delivered pages, no opening/stalled/timed state, shown session
         // already settled, `near_top` is `Far`, and `cold_pack` has no due poll.
         if !pool_pending && !opening_active && !has_timed && !stalled {
             let launch = Tracked::untracked(&self.launch);
-            let shown_idle = matches!(launch.page_tab, crate::launch::saved::page_tab::PageTab::Unsaid)
-                && launch.shown_read.is_none()
+            let shown_idle = matches!(
+                launch.page_tab,
+                crate::launch::saved::page_tab::PageTab::Unsaid
+            ) && launch.shown_read.is_none()
                 && match Tracked::untracked(&self.route) {
                     crate::Route::Session { id, server } if server == active_srv => {
                         Tracked::untracked(&self.transcripts).contains_key(id)
@@ -204,62 +234,144 @@ impl crate::App {
         if pool_pending {
             loop {
                 // Cap adoption to 1 page per frame and wake immediately so multi-page landings slice cleanly.
-                if bounded && (shown >= 1 || seen >= 32 || (seen > 0 && started.is_some_and(|s: Instant| s.elapsed() >= Duration::from_millis(3)))) {
+                if bounded
+                    && (shown >= 1
+                        || seen >= 32
+                        || (seen > 0
+                            && started
+                                .is_some_and(|s: Instant| s.elapsed() >= Duration::from_millis(3))))
+                {
                     tx.wake_after(Duration::ZERO);
                     break;
                 }
-                let Some(((epoch, result), _flight)) = self.pages.pool.as_ref().and_then(Pages::try_recv_delivered) else { break };
-                let current_epoch = *cached_epoch.get_or_insert_with(|| self.pages.pool.as_ref().map_or(0, Pages::epoch));
-                if bounded && started.is_none() { started = Some(Instant::now()); }
+                let Some(((epoch, result), _flight)) =
+                    self.pages.pool.as_ref().and_then(Pages::try_recv_delivered)
+                else {
+                    break;
+                };
+                let current_epoch = *cached_epoch
+                    .get_or_insert_with(|| self.pages.pool.as_ref().map_or(0, Pages::epoch));
+                if bounded && started.is_none() {
+                    started = Some(Instant::now());
+                }
                 seen += 1;
-                let taken = result.as_ref().ok().is_some_and(|p| self.pages.pool.as_ref().is_some_and(|pool| pool.consume_taken(p)));
-                if epoch != current_epoch { changed |= self.discard_obsolete_page(result, tx); continue; }
+                let taken = result.as_ref().ok().is_some_and(|p| {
+                    self.pages
+                        .pool
+                        .as_ref()
+                        .is_some_and(|pool| pool.consume_taken(p))
+                });
+                if epoch != current_epoch {
+                    changed |= self.discard_obsolete_page(result, tx);
+                    continue;
+                }
                 // A late speculative response cannot rewind a transcript reconciled by an
                 // explicit read while the speculative lane was still in flight.
-                if let Ok(page) = &result && !page.explicit_open && self.pages.sync.live(&page.key.id) { continue; }
+                if let Ok(page) = &result
+                    && !page.explicit_open
+                    && self.pages.sync.live(&page.key.id)
+                {
+                    continue;
+                }
                 if let Ok(page) = &result {
                     // A prefetched page warms the cache. Resident transcripts also receive it
                     // below, so a later tab visit can reuse it without reading again.
                     changed |= self.judge_sends_by_page(&page.key.id, &page.messages);
                     self.check_sends();
-                    if taken { continue; }
+                    if taken {
+                        continue;
+                    }
                 }
                 match result {
-                    Ok(page) if self.route == crate::Route::here(page.key.id.clone()) || self.opening.as_ref().is_some_and(|o| o.id == page.key.id) || self.transcripts.contains_key(&page.key.id) => {
-                        self.land_polled_page(page, tx); shown += 1; changed = true;
+                    Ok(page)
+                        if self.route == crate::Route::here(page.key.id.clone())
+                            || self.opening.as_ref().is_some_and(|o| o.id == page.key.id)
+                            || self.transcripts.contains_key(&page.key.id) =>
+                    {
+                        self.land_polled_page(page, tx);
+                        shown += 1;
+                        changed = true;
                     }
-                    Ok(page) if !page.history && self.page_key(&page.key.id).updated <= page.key.updated => {
-                        changed |= crate::subagents::marks::note_messages(self, &page.key.id, &page.messages);
+                    Ok(page)
+                        if !page.history
+                            && self.page_key(&page.key.id).updated <= page.key.updated =>
+                    {
+                        changed |= crate::subagents::marks::note_messages(
+                            self,
+                            &page.key.id,
+                            &page.messages,
+                        );
                     }
                     Err((key, bridge::ReadOf::Newest, _, error)) => {
                         let is_opening = self.opening.as_ref().is_some_and(|o| o.id == key.id);
                         let is_routed = self.route == crate::Route::here(key.id.clone());
                         let is_404 = error.status() == Some(404);
-                        if is_404 && (is_opening || is_routed || self.services.session_states.get(crate::servers::runtime::active(self).as_str(), &key.id).is_some()) {
-                            if is_opening { *self.opening = None; }
-                            if Tracked::untracked(&self.queue.starts).has_rollback(&key.id) { changed |= is_opening; } else { changed |= crate::session_state::missing(self, &key.id, tx); }
+                        if is_404
+                            && (is_opening
+                                || is_routed
+                                || self
+                                    .services
+                                    .session_states
+                                    .get(crate::servers::runtime::active(self).as_str(), &key.id)
+                                    .is_some())
+                        {
+                            if is_opening {
+                                *self.opening = None;
+                            }
+                            if Tracked::untracked(&self.queue.starts).has_rollback(&key.id) {
+                                changed |= is_opening;
+                            } else {
+                                changed |= crate::session_state::missing(self, &key.id, tx);
+                            }
                         } else if is_opening {
                             *self.diag.status = error.to_string();
                             // What the timeline's loading row says: why, from the typed error (`crate::errors`).
-                            let server = crate::servers::runtime::label(crate::servers::runtime::active(self));
-                            let why = crate::errors::UserError::from_wire("Couldn't load this session", &server, &error).description().replace('\n', " ");
+                            let server = crate::servers::runtime::label(
+                                crate::servers::runtime::active(self),
+                            );
+                            let why = crate::errors::UserError::from_wire(
+                                "Couldn't load this session",
+                                &server,
+                                &error,
+                            )
+                            .description()
+                            .replace('\n', " ");
                             if let Some(o) = &mut *self.opening {
-                                o.step(match error.kind { opencode_kit::wire_error::WireKind::PartialOutput { head, .. } => OpenEvent::Partial(why, head), _ => OpenEvent::Failed(why) });
+                                o.step(match error.kind {
+                                    opencode_kit::wire_error::WireKind::PartialOutput {
+                                        head,
+                                        ..
+                                    } => OpenEvent::Partial(why, head),
+                                    _ => OpenEvent::Failed(why),
+                                });
                             }
                             changed = true;
                         } else if is_routed {
                             self.pages.remove_bridge(&key.id);
                             // A busy server is waited out; only silence that lasts is told (below).
-                            if error.transient() { eprintln!("opencode-rune: session read failed: {error}"); } else { crate::status_toast::failed_wire(self, "Couldn't load this session", &error); changed = true; }
+                            if error.transient() {
+                                eprintln!("opencode-rune: session read failed: {error}");
+                            } else {
+                                crate::status_toast::failed_wire(
+                                    self,
+                                    "Couldn't load this session",
+                                    &error,
+                                );
+                                changed = true;
+                            }
                         }
                     }
-                    Err((key, bridge::ReadOf::Before(cursor), _, error)) => changed |= self.before_page_failed(key, cursor, error, tx),
+                    Err((key, bridge::ReadOf::Before(cursor), _, error)) => {
+                        changed |= self.before_page_failed(key, cursor, error, tx)
+                    }
                     _ => {}
                 }
             }
         }
         // Run after draining `pool.results` so a ready page in the channel unwraps uniquely instead of cloning.
-        if !bounded || shown == 0 { changed |= self.read_shown_session(tx); }
+        if !bounded || shown == 0 {
+            changed |= self.read_shown_session(tx);
+        }
         changed |= self.poll_open(tx);
         changed |= self.tell_stall();
         // Each timed history (the first page's wait, a slow or stuck older page).
@@ -275,8 +387,16 @@ impl crate::App {
                     Some(History::Expanding { .. })
                 );
                 if routed || !expanding {
-                    changed |= self.step_history(&id, HistoryEvent::Tick { now: Instant::now() }, tx);
-                    any_timed |= is_timed_history(Tracked::untracked(&self.pages).histories.get(&server, &id));
+                    changed |= self.step_history(
+                        &id,
+                        HistoryEvent::Tick {
+                            now: Instant::now(),
+                        },
+                        tx,
+                    );
+                    any_timed |= is_timed_history(
+                        Tracked::untracked(&self.pages).histories.get(&server, &id),
+                    );
                 } else {
                     any_timed = true;
                 }
@@ -312,7 +432,9 @@ impl crate::App {
         } else {
             ColdPackProbe::Unknown
         };
-        Tracked::untracked(&self.pages).cold_pack_probe.set(next_probe);
+        Tracked::untracked(&self.pages)
+            .cold_pack_probe
+            .set(next_probe);
         changed | older_changed | pack_changed
     }
 }
