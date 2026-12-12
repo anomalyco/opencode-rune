@@ -11,7 +11,7 @@
 
 use opencode_kit::model;
 
-use super::view::{Row, row_label};
+use super::view::Row;
 
 /// The timeline keys one prompt mounts when delivered.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,23 +24,42 @@ pub struct TimelineEnds {
     pub face: String,
 }
 
+/// Resolves the timeline row and face for prompt `id` from its words (`has_words`) and inline
+/// files (`has_files`) plus stored comments, user files, path attachments and secrets, matching
+/// `session_view::timeline::delivery::rows` and `session_view::timeline::attachments::any`.
+pub fn ends_for(id: &str, has_words: bool, has_files: bool) -> Option<TimelineEnds> {
+    if has_words || !model::user_comments(id).is_empty() {
+        return Some(TimelineEnds {
+            id: id.to_owned(),
+            row: format!("u-{id}"),
+            face: format!("u-{id}/bubble"),
+        });
+    }
+    if has_files
+        || !model::user_files(id).is_empty()
+        || !opencode_kit::mention::user_path_attachments(id).is_empty()
+        || !model::user_secrets(id).is_empty()
+    {
+        return Some(TimelineEnds {
+            id: id.to_owned(),
+            row: format!("ui-{id}"),
+            face: format!("ui-{id}/attachments"),
+        });
+    }
+    None
+}
+
 impl Row {
     /// The keys the timeline mounts for this prompt once it is delivered: its bubble, or the
     /// files it carries alone. None when it draws neither (`delivery::rows`,
     /// `prompt_images_in`).
     pub fn timeline_ends(&self) -> Option<TimelineEnds> {
-        if !self.text.is_empty() || !model::user_comments(&self.id).is_empty() {
-            return Some(TimelineEnds { id: self.id.clone(), row: format!("u-{}", self.id), face: format!("u-{}/bubble", self.id) });
-        }
-        if self.files > 0 || !model::user_secrets(&self.id).is_empty() {
-            return Some(TimelineEnds { id: self.id.clone(), row: format!("ui-{}", self.id), face: format!("ui-{}/attachments", self.id) });
-        }
-        None
+        ends_for(&self.id, !self.text.trim().is_empty() || self.comments > 0, self.files > 0)
     }
 }
 
 /// The timeline keys `item` mounts once delivered, decided from its own words, comments, files
 /// and secrets while the inbox still holds it.
 pub fn delivered_ends(item: &model::InboxItem) -> Option<TimelineEnds> {
-    row_label(item).into_row(item.id.clone(), false).timeline_ends()
+    ends_for(&item.id, !item.text.trim().is_empty(), !item.files.is_empty())
 }

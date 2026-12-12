@@ -66,20 +66,20 @@ impl App {
             // ends are the rows this window and the projection drew: the strip row keeps its
             // prompt's first key through an edit (`queued-{origin}`), and a files-only delivery
             // mounts `ui-{id}`, never a bubble.
-            let from = if smooth
-                && e.done.queued_delivery
+            let from = if e.done.queued_delivery
+                && crate::queue::QueueHost::queue_flights(self, id)
                 && self.timeline_fx.ends.can_launch_prompt(id)
                 && let Some(face) = &e.done.queued_face
             {
-                let sid = e.data["sessionID"].as_str().unwrap_or_default();
-                let origin = crate::queue::QueueHost::queue_ops(self)
-                    .get(sid)
-                    .map_or_else(|| face.id.clone(), |q| q.origin(&face.id));
+                let key = crate::queue::row_key_id(
+                    crate::queue::QueueHost::queue_ops(self).get(id),
+                    &face.id,
+                );
                 tx.motion(opencode_ui::roll::SLIDE);
                 let gate = session_view::TimelineHost::working_state(self)
                     .fades
                     .launch(&face.id);
-                tx.launch_gated(format!("queued-{origin}"), face.face.clone(), gate);
+                tx.launch_gated(key, face.face.clone(), gate);
                 Some(face.row.clone())
             } else {
                 None

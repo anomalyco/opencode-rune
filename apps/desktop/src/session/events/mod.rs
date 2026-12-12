@@ -300,12 +300,25 @@ impl App {
         if Transcript::may_apply(ty) {
             (done.transcript, done.child_summary) = self.apply_transcript_event(ty, data, sid, now);
         }
-        // An echo can land before its inbox delivery: drop its inbox entry so it never mounts twice.
-        if done.transcript && matches!(ty, "session.user.message" | "session.prompted")
-            && data["messageID"].as_str().is_some_and(|id| crate::queue::prompt_delivered(self, sid, id))
+        // An echo can land before its inbox delivery: drop its inbox entry so it never mounts twice,
+        // and fly a queued delivery once from its strip row instead of replaying on the late delivery.
+        if done.transcript
+            && matches!(ty, "session.user.message" | "session.prompted")
+            && let Some(id) = data["messageID"].as_str()
+            && let Some(item) = crate::queue::prompt_delivered(self, sid, id)
         {
             self.prune_empty_inbox(sid);
-            (done.inbox, done.steer_delivery) = (true, true);
+            done.inbox = true;
+            match item.delivery {
+                opencode_kit::model::Delivery::Queue => {
+                    // `apply_transcript_event` mounted `Message::User` from wire `data["text"]`
+                    // (non-blank on path-attachment prompts even when `item.text` is empty).
+                    let has_words = data["text"].as_str().is_some_and(|t| !t.trim().is_empty());
+                    done.queued_delivery = true;
+                    done.queued_face = crate::queue::ends_for(&item.id, has_words, !item.files.is_empty());
+                }
+                opencode_kit::model::Delivery::Steer => done.steer_delivery = true,
+            }
         }
         if !sid.is_empty()
             && (done.transcript || !rune::Tracked::untracked(&self.transcripts).contains_key(sid))
