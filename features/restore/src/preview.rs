@@ -71,8 +71,18 @@ fn turn_of(messages: &[Message], at: usize) -> usize {
     messages[..=at.min(messages.len() - 1)].iter().rposition(|m| matches!(m, Message::User { .. })).unwrap_or(0)
 }
 
-/// Minimal slice start index and relative `turn` needed for [`encode`] to produce identical bytes.
-fn preview_slice_start(messages: &[Message], turn: Option<usize>) -> (usize, Option<usize>) {
+/// Upper bound on messages cloned per anchor (`place` prefix or transcript tail) onto the
+/// background preview worker so scrolling near message 0 of a multi-thousand-message transcript
+/// never clones thousands of messages on the UI thread.
+const MAX_ASYNC_PREVIEW_CLONE_MESSAGES: usize = 128;
+
+/// Clones bounded `Arc`-backed message slice(s) for [`write_preview_async`]: the `place` prefix
+/// (when `turn` precedes the last two turns and its own turn fits within
+/// [`MAX_ASYNC_PREVIEW_CLONE_MESSAGES`]) plus the bounded trailing tail fallback.
+fn bounded_async_preview_slices(
+    messages: &[Message],
+    turn: Option<usize>,
+) -> (Option<(Vec<Message>, usize)>, Vec<Message>) {
     let start = messages
         .iter()
         .enumerate()
@@ -80,11 +90,30 @@ fn preview_slice_start(messages: &[Message], turn: Option<usize>) -> (usize, Opt
         .filter_map(|(i, m)| matches!(m, Message::User { .. }).then_some(i))
         .nth(1)
         .unwrap_or(0);
-    if let Some(place) = turn.filter(|&t| t < start) {
-        let base = messages[..place].iter().rposition(|m| matches!(m, Message::User { .. })).unwrap_or(place);
-        return (base, Some(place - base));
-    }
-    (start, None)
+    let tail_start = messages
+        .len()
+        .saturating_sub(MAX_ASYNC_PREVIEW_CLONE_MESSAGES)
+        .max(start);
+    let tail = messages[tail_start..].to_vec();
+    let prefix = turn.filter(|&t| t < start).and_then(|place| {
+        let base = messages[..place]
+            .iter()
+            .rposition(|m| matches!(m, Message::User { .. }))
+            .unwrap_or(place);
+        let own = messages[place + 1..]
+            .iter()
+            .position(|m| matches!(m, Message::User { .. }))
+            .map_or(messages.len(), |off| place + 1 + off);
+        let min_count = own - base;
+        if min_count > MAX_ASYNC_PREVIEW_CLONE_MESSAGES {
+            return None;
+        }
+        let end = base
+            .saturating_add(MAX_ASYNC_PREVIEW_CLONE_MESSAGES)
+            .min(messages.len());
+        Some((messages[base..end].to_vec(), min_count))
+    });
+    (prefix, tail)
 }
 
 /// Serializes the preview's uncompressed wire payload directly from borrowed `messages` (zero
@@ -339,19 +368,20 @@ fn write_preview_async(host: &mut dyn RestoreHost, server: &str, id: &str, msg_s
     if host.restore().previews.is_encoding(id, server, msg_stamp, turn) {
         return;
     }
-    let (messages, rel_turn, total_messages, more_above, updated) = {
+    let (prefix, tail, total_messages, more_above, updated) = {
         let Some(t) = host.transcript(id) else { return };
-        let (start, rel_turn) = preview_slice_start(&t.messages, turn);
+        let (prefix, tail) = bounded_async_preview_slices(&t.messages, turn);
         let more_above = host.more_above(id);
-        let slice = &t.messages[start..];
-        (slice.to_vec(), rel_turn, t.messages.len(), more_above, host.session_updated(id).unwrap_or(0))
+        (prefix, tail, t.messages.len(), more_above, host.session_updated(id).unwrap_or(0))
     };
     let wake = host.waker();
     let (server_owned, id_owned) = (server.to_owned(), id.to_owned());
     let (seq, outcomes, has_outcomes) = host.restore().previews.start_encode(&id_owned, server_owned.clone(), msg_stamp, turn);
     let guard = EncodeGuard { id: id_owned.clone(), seq, completed: false, outcomes, has_outcomes, wake };
     host.run_background(Box::new(move || {
-        let raw = encode_raw(&messages, rel_turn);
+        let raw = prefix
+            .and_then(|(msgs, min_count)| preview::encode_prefix_raw_within(&msgs, min_count, PLACE_BYTES, BYTES))
+            .unwrap_or_else(|| preview::encode_suffix_raw_within(&tail, BYTES));
         let older = raw.count() < total_messages || more_above;
         let bytes = finish_preview(raw);
         let sig = payload_sig(&server_owned, &bytes);

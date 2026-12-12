@@ -406,11 +406,13 @@ fn poll_restore_versioned(host: &mut dyn RestoreHost, v: RestoreVersions, now: b
 
 fn poll_restore_versioned_side(host: &mut dyn RestoreSideHost, v: RestoreVersions, now: bool) {
     let prev = host.restore().versions.get();
-    let deferred = host.restore().side_deferred.get();
-    if !poll_restore_versioned_before_side(host.as_restore_host_mut(), prev, v, deferred, now) {
+    let force_side = host.restore().side_deferred.get()
+        || host.has_aborted_side_writes()
+        || (now && host.has_pending_side_writes());
+    if !poll_restore_versioned_before_side(host.as_restore_host_mut(), prev, v, force_side, now) {
         return;
     }
-    sync_side_restore_native(host, prev, v, deferred, now);
+    sync_side_restore_native(host, prev, v, force_side, now);
     poll_restore_versioned_after_side(host.as_restore_host_mut(), prev, v);
 }
 
@@ -594,8 +596,13 @@ pub fn poll_persist_tick_side(
     is_settings: bool,
 ) -> bool {
     let mut versions = host.restore_versions();
-    if !is_settings && !persist_tick_is_clean(host.as_restore_host(), versions) {
+    let aborted_side = !is_settings && host.has_aborted_side_writes();
+    if !is_settings && (!persist_tick_is_clean(host.as_restore_host(), versions) || aborted_side) {
         versions = match prepare_debounced_restore(host.as_restore_host_mut(), now, tx, versions) {
+            DebouncedOutcome::Done(Some(v)) if aborted_side && !host.side_resizing() => {
+                poll_restore_versioned_side(host, v, false);
+                host.restore_versions()
+            }
             DebouncedOutcome::Done(v) => v,
             DebouncedOutcome::Flush(v) => {
                 poll_restore_versioned_side(host, v, false);

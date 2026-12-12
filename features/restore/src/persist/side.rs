@@ -61,6 +61,13 @@ pub trait RestoreSideHost: RestoreHost {
     /// Clears cached native `"side.rest"` stamp when the window is not yet hydrated.
     fn clear_side_persist_rest_cache(&self) {}
 
+    /// Whether an async off-UI `"side"` or `"side.rest"` write is still in flight or uncommitted.
+    fn has_pending_side_writes(&self) -> bool { false }
+
+    /// Whether the latest async off-UI `"side"` or `"side.rest"` write was dropped/aborted before
+    /// committing (e.g. worker spawn failure or panic) and must be retried.
+    fn has_aborted_side_writes(&self) -> bool { false }
+
     /// Monotonic liveness version tuple covering `is_session_busy`, `is_cold_transcript`, and
     /// `has_pages_gap` inputs so `compute_preview_poll_stamp` skips `is_session_busy(id)`
     /// whenever route, checkout, transcript, and liveness versions are unchanged.
@@ -182,14 +189,19 @@ pub(super) fn sync_side_restore(host: &mut dyn RestoreHost, prev: Option<Restore
             let newly_hydrated = prev.is_none_or(|p| !p.hydrated);
             let snap = host.take_side_resize_only(&is_hot);
             let r = host.restore();
-            // Mutating an already-hot session's side panel cannot change `side.rest`; only
-            // forced flushes, hydration, hot-set membership changes (including between debounces),
-            // or an invalidated baseline can alter it.
+            // Skip cold-row hashing only when `SIDE` did not mutate at all or every mutation
+            // since the last verified `side.rest` baseline was a proven hot-only resize write
+            // (a `shared_open` or non-resize mutation advances `cv` without advancing `cb`).
+            let hot_only_resize = snap.zip(r.side_rest_ver.get()).is_some_and(
+                |((cv, cb, all_hot), (bv, bb))| all_hot && cv.wrapping_sub(bv) == cb.wrapping_sub(bb),
+            );
+            let side_unchanged = prev.is_some_and(|p| p.side == v.side);
             let skip_rest = !now
                 && !newly_hydrated
                 && !hot_changed
                 && !r.side_rest_dirty.get()
-                && r.side_rest_stamp.get().is_some();
+                && r.side_rest_stamp.get().is_some()
+                && (side_unchanged || hot_only_resize);
             let ver = snap.map(|(cv, cb, _)| (cv, cb));
             if skip_rest {
                 if ver.is_some() { r.side_rest_ver.set(ver); }
@@ -228,7 +240,9 @@ pub(super) fn sync_side_restore_native(
     let side_or_hydration = prev.is_none_or(|p| p.side != v.side || p.hydrated != v.hydrated);
     let hot_inputs_changed = prev.is_none_or(|p| p.tabs != v.tabs || p.route != v.route);
     let rest_dirty = host.restore().side_rest_dirty.get();
-    if !deferred && !side_or_hydration && !hot_inputs_changed && !rest_dirty { return; }
+    let aborted = host.has_aborted_side_writes();
+    let force_side = deferred || aborted || (now && host.has_pending_side_writes());
+    if !force_side && !side_or_hydration && !hot_inputs_changed && !rest_dirty { return; }
     if !now && host.side_resizing() {
         let r = host.restore();
         r.side_deferred.set(true);
@@ -242,7 +256,7 @@ pub(super) fn sync_side_restore_native(
     let ids = hot_side_ids(&tabs, &route);
     let hash = hash_hot_ids(&ids);
     let hot_changed = host.restore().hot_side_hash.get() != Some(hash);
-    if deferred || side_or_hydration || hot_changed || rest_dirty {
+    if force_side || side_or_hydration || hot_changed || rest_dirty {
         let is_hot = |k: &str| ids.binary_search(&k).is_ok();
         if host.persist_hot_side(&is_hot, now) {
             host.restore().written.borrow_mut().keys.remove("side");
@@ -252,11 +266,20 @@ pub(super) fn sync_side_restore_native(
             let newly_hydrated = prev.is_none_or(|p| !p.hydrated);
             let snap = host.take_side_resize_only(&is_hot);
             let r = host.restore();
+            // Skip cold-row hashing only when `SIDE` did not mutate at all or every mutation
+            // since the last verified `side.rest` baseline was a proven hot-only resize write
+            // (a `shared_open` or non-resize mutation advances `cv` without advancing `cb`).
+            let hot_only_resize = snap.zip(r.side_rest_ver.get()).is_some_and(
+                |((cv, cb, all_hot), (bv, bb))| all_hot && cv.wrapping_sub(bv) == cb.wrapping_sub(bb),
+            );
+            let side_unchanged = prev.is_some_and(|p| p.side == v.side);
             let skip_rest = !now
+                && !aborted
                 && !newly_hydrated
                 && !hot_changed
                 && !r.side_rest_dirty.get()
-                && r.side_rest_stamp.get().is_some();
+                && r.side_rest_stamp.get().is_some()
+                && (side_unchanged || hot_only_resize);
             let ver = snap.map(|(cv, cb, _)| (cv, cb));
             if skip_rest {
                 if ver.is_some() { r.side_rest_ver.set(ver); }

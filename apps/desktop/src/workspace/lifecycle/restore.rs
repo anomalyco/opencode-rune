@@ -27,16 +27,123 @@ pub(crate) static RESTORE: Slot<Restore> = Slot::new();
 static KEPT_PLACES: Slot<places::Kept> = Slot::new();
 static SIDE_PERSIST: Slot<SidePersistCache> = Slot::new();
 
+/// RAII guard for an off-UI `side` / `side.rest` job so dropped or panicking background
+/// spawns mark `aborted = seq` instead of silently leaving a stale committed stamp.
+struct SideWriteGuard {
+    seq: u64,
+    seq_arc: Arc<AtomicU64>,
+    committed: Arc<AtomicU64>,
+    aborted: Arc<AtomicU64>,
+    done: bool,
+}
+
+impl SideWriteGuard {
+    fn commit(mut self) {
+        self.done = true;
+        self.committed.store(self.seq, Ordering::Release);
+    }
+
+    fn superseded(mut self) {
+        self.done = true;
+    }
+}
+
+impl Drop for SideWriteGuard {
+    fn drop(&mut self) {
+        if !self.done && self.seq_arc.load(Ordering::Acquire) == self.seq {
+            self.aborted.store(self.seq, Ordering::Release);
+        }
+    }
+}
+
+/// Per-key stamp, sequence, completion, and abort tracking for `"side"` or `"side.rest"`.
+#[derive(Default)]
+struct SideWriteTrack {
+    stamp: Cell<Option<(u64, u64)>>,
+    seq: Arc<AtomicU64>,
+    committed: Arc<AtomicU64>,
+    aborted: Arc<AtomicU64>,
+    commit_lock: Arc<Mutex<()>>,
+}
+
+impl SideWriteTrack {
+    fn is_pending(&self) -> bool {
+        let seq = self.seq.load(Ordering::Acquire);
+        seq > 0 && self.committed.load(Ordering::Acquire) != seq
+    }
+
+    fn is_aborted(&self) -> bool {
+        let seq = self.seq.load(Ordering::Acquire);
+        seq > 0 && self.aborted.load(Ordering::Acquire) == seq
+    }
+
+    fn next_seq(&self) -> u64 {
+        loop {
+            let cur = self.seq.load(Ordering::Acquire);
+            let next = cur.wrapping_add(1).max(1);
+            if self.seq.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                return next;
+            }
+        }
+    }
+
+    fn write_sync(&self, ns: &str, key: &'static str, value: &Value) {
+        let seq = self.next_seq();
+        let _guard = self.commit_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::storage::set_json(ns, key, value);
+        self.committed.store(seq, Ordering::Release);
+    }
+
+    /// Dispatches off-UI JSON serialization; returns `false` if the background spawn failed and
+    /// dropped the job immediately so the caller can fall back synchronously.
+    fn dispatch_async(&self, host: &App, ns: String, key: &'static str, snap: SideSnapshot) -> bool {
+        let seq = self.next_seq();
+        let seq_arc = Arc::clone(&self.seq);
+        let committed = Arc::clone(&self.committed);
+        let aborted = Arc::clone(&self.aborted);
+        let commit_lock = Arc::clone(&self.commit_lock);
+        let guard = SideWriteGuard {
+            seq,
+            seq_arc: Arc::clone(&seq_arc),
+            committed,
+            aborted: Arc::clone(&aborted),
+            done: false,
+        };
+        host.run_background(Box::new(move || {
+            if seq_arc.load(Ordering::Acquire) != seq {
+                guard.superseded();
+                return;
+            }
+            let text = snap.to_json_string();
+            let _lock = commit_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if seq_arc.load(Ordering::Acquire) != seq {
+                guard.superseded();
+                return;
+            }
+            crate::storage::set(&ns, key, text);
+            guard.commit();
+        }));
+        aborted.load(Ordering::Acquire) != seq
+    }
+
+    fn cancel(&self) -> bool {
+        let had = self.seq.load(Ordering::Acquire) > 0;
+        if had {
+            let seq = self.next_seq();
+            let _guard = self.commit_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.committed.store(seq, Ordering::Release);
+        }
+        self.stamp.set(None);
+        had
+    }
+}
+
 /// Per-window untracked caches (`Cell`/`Arc` — zero slot bumps) for native `SideState` stamping,
 /// off-UI `SideSnapshot` serialization barriers, and `compute_preview_poll_stamp` liveness.
 #[derive(Default)]
 struct SidePersistCache {
-    hot_stamp: Cell<Option<(u64, u64)>>,
-    rest_stamp: Cell<Option<(u64, u64)>>,
-    side_seq: Arc<AtomicU64>,
-    rest_seq: Arc<AtomicU64>,
-    side_commit: Arc<Mutex<()>>,
-    rest_commit: Arc<Mutex<()>>,
+    hot: SideWriteTrack,
+    rest: SideWriteTrack,
     preview_liveness: Cell<Option<[u64; 9]>>,
 }
 
@@ -45,57 +152,11 @@ impl SidePersistCache {
     /// worker currently inside `storage::set` so synchronous shutdown flushes (`save_on_close`,
     /// `save_on_quit`) can never be clobbered by an older background snapshot.
     fn cancel_async_writes(&self) -> (bool, bool) {
-        let had_side = self.side_seq.load(Ordering::Acquire) > 0;
-        let had_rest = self.rest_seq.load(Ordering::Acquire) > 0;
-        if had_side {
-            self.side_seq.fetch_add(1, Ordering::AcqRel);
-            drop(self.side_commit.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-        }
-        if had_rest {
-            self.rest_seq.fetch_add(1, Ordering::AcqRel);
-            drop(self.rest_commit.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-        }
-        self.hot_stamp.set(None);
-        self.rest_stamp.set(None);
+        let had_side = self.hot.cancel();
+        let had_rest = self.rest.cancel();
         self.preview_liveness.set(None);
         (had_side, had_rest)
     }
-}
-
-fn dispatch_side_snapshot_async(
-    host: &App,
-    ns: String,
-    key: &'static str,
-    snap: SideSnapshot,
-    seq_arc: Arc<AtomicU64>,
-    commit_lock: Arc<Mutex<()>>,
-) {
-    let seq = seq_arc.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-    host.run_background(Box::new(move || {
-        if seq_arc.load(Ordering::Acquire) != seq {
-            return;
-        }
-        let text = snap.to_json_string();
-        let _guard = commit_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if seq_arc.load(Ordering::Acquire) != seq {
-            return;
-        }
-        crate::storage::set(&ns, key, text);
-    }));
-}
-
-fn write_side_sync(
-    ns: &str,
-    key: &'static str,
-    value: &Value,
-    seq_arc: &AtomicU64,
-    commit_lock: &Mutex<()>,
-) {
-    if seq_arc.load(Ordering::Acquire) > 0 {
-        seq_arc.fetch_add(1, Ordering::AcqRel);
-    }
-    let _guard = commit_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    crate::storage::set_json(ns, key, value);
 }
 
 /// The draft key for a desktop [`Route`]: a session's id, or a draft tab's.
@@ -332,11 +393,11 @@ impl RestoreHost for App {
     }
 
     fn restore_side_json(&mut self, value: &Value) {
-        self.kernel.slots.untracked(&SIDE_PERSIST).hot_stamp.set(None);
+        self.kernel.slots.untracked(&SIDE_PERSIST).hot.stamp.set(None);
         self.kernel.slots.get_mut(&crate::panels::SIDE).restore_json(value);
     }
     fn restore_side_rest(&mut self, value: &Value) {
-        self.kernel.slots.untracked(&SIDE_PERSIST).rest_stamp.set(None);
+        self.kernel.slots.untracked(&SIDE_PERSIST).rest.stamp.set(None);
         self.kernel.slots.get_mut(&crate::panels::SIDE).restore_rest(value);
     }
     fn side_json_where(&self, pred: &dyn Fn(&str) -> bool) -> Value { self.kernel.slots.get(&crate::panels::SIDE).to_json_where(pred) }
@@ -408,21 +469,24 @@ impl persist::RestoreSideHost for App {
         }
         let side = self.kernel.slots.untracked(&crate::panels::SIDE);
         let stamp = side.stamp_hash_where(is_hot);
-        let cache = self.kernel.slots.untracked(&SIDE_PERSIST);
-        if !sync && cache.hot_stamp.get() == Some(stamp) {
+        let track = &self.kernel.slots.untracked(&SIDE_PERSIST).hot;
+        if !sync && !track.is_aborted() && track.stamp.get() == Some(stamp) {
             return false;
         }
         let ns = opencode_storage::window_namespace(&self.window.id);
-        if sync {
+        // Browser builds have no OS worker threads and `pagehide` cannot drain JSPI fibers, so
+        // keep dirty writes synchronous on `wasm32` while unchanged ticks still short-circuit above.
+        if sync || cfg!(target_arch = "wasm32") {
             let value = side.to_json_where(is_hot);
-            write_side_sync(&ns, "side", &value, &cache.side_seq, &cache.side_commit);
+            track.write_sync(&ns, "side", &value);
         } else {
             let snap = side.snapshot_where(is_hot);
-            let seq_arc = Arc::clone(&cache.side_seq);
-            let commit_lock = Arc::clone(&cache.side_commit);
-            dispatch_side_snapshot_async(self, ns, "side", snap, seq_arc, commit_lock);
+            if !track.dispatch_async(self, ns.clone(), "side", snap) {
+                let value = side.to_json_where(is_hot);
+                track.write_sync(&ns, "side", &value);
+            }
         }
-        cache.hot_stamp.set(Some(stamp));
+        track.stamp.set(Some(stamp));
         true
     }
 
@@ -437,26 +501,37 @@ impl persist::RestoreSideHost for App {
         let side = self.kernel.slots.untracked(&crate::panels::SIDE);
         let selected = self.select_side_rest_keys(side, is_rest);
         let stamp = side.stamp_hash_keys(&selected);
-        let cache = self.kernel.slots.untracked(&SIDE_PERSIST);
-        if !sync && cache.rest_stamp.get() == Some(stamp) {
+        let track = &self.kernel.slots.untracked(&SIDE_PERSIST).rest;
+        if !sync && !track.is_aborted() && track.stamp.get() == Some(stamp) {
             return (Some(stamp), false);
         }
         let ns = opencode_storage::window_namespace(&self.window.id);
-        if sync {
+        if sync || cfg!(target_arch = "wasm32") {
             let value = side.to_json_sorted_keys(&selected);
-            write_side_sync(&ns, "side.rest", &value, &cache.rest_seq, &cache.rest_commit);
+            track.write_sync(&ns, "side.rest", &value);
         } else {
             let snap = side.snapshot_sorted_keys(&selected);
-            let seq_arc = Arc::clone(&cache.rest_seq);
-            let commit_lock = Arc::clone(&cache.rest_commit);
-            dispatch_side_snapshot_async(self, ns, "side.rest", snap, seq_arc, commit_lock);
+            if !track.dispatch_async(self, ns.clone(), "side.rest", snap) {
+                let value = side.to_json_sorted_keys(&selected);
+                track.write_sync(&ns, "side.rest", &value);
+            }
         }
-        cache.rest_stamp.set(Some(stamp));
+        track.stamp.set(Some(stamp));
         (Some(stamp), true)
     }
 
     fn clear_side_persist_rest_cache(&self) {
-        self.kernel.slots.untracked(&SIDE_PERSIST).rest_stamp.set(None);
+        self.kernel.slots.untracked(&SIDE_PERSIST).rest.stamp.set(None);
+    }
+
+    fn has_pending_side_writes(&self) -> bool {
+        let cache = self.kernel.slots.untracked(&SIDE_PERSIST);
+        cache.hot.is_pending() || cache.rest.is_pending()
+    }
+
+    fn has_aborted_side_writes(&self) -> bool {
+        let cache = self.kernel.slots.untracked(&SIDE_PERSIST);
+        cache.hot.is_aborted() || cache.rest.is_aborted()
     }
 
     fn preview_liveness_ver(&self) -> Option<[u64; 9]> {
