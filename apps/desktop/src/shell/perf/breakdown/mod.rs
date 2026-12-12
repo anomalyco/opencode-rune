@@ -37,7 +37,9 @@
 //!   UI-thread-wide `GRID_ROWS`; the remaining `app.*` keys reflect the exporting window (including
 //!   its active and parked server halves in `App::checkout`).
 //! - **Calling VM:** because `start_export` runs synchronously inside `Diagnostics.PerfExportAsync`,
-//!   the calling `perf` plugin window VM is currently borrowed and reports `0` safely via `try_borrow`.
+//!   the calling plugin window VM is currently borrowed and its `try_borrow` returns `0`; each VM's
+//!   last observed post-turn `allocated_bytes` is cached per `vm_id` so exports report its real
+//!   bytes instead of `0 B`.
 //! - Walks active and parked server halves without swapping or bumping `Tracked` cells,
 //!   deduplicating shared `Rc<ServerPeer>`, `Arc`, `Arc<Project>`, `Arc<[u8]>`, `Rc<[Shown]>`,
 //!   `rune::ImageId`, and `Rc<Half>` handles (including `app.projects` across active + parked
@@ -46,6 +48,7 @@
 mod stores;
 mod tool_outputs;
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -279,6 +282,12 @@ fn pages_bytes(
         .fold(base, |acc, msg| acc.saturating_add(transcript_acc.bridge_message_bytes(msg, seen_bytes)))
 }
 
+thread_local! {
+    /// Last non-zero `Script::allocated_bytes_dedup().total()` observed per live `vm_id`, so
+    /// re-entrant `start_export` calls from a borrowed plugin VM report real bytes instead of `0 B`.
+    static LAST_VM_ALLOCATED: RefCell<HashMap<u64, usize>> = RefCell::new(HashMap::new());
+}
+
 /// Returns the `app.plugins.*` rows in their stable export order.
 fn collect_plugins(app: &App, seen_bytes: &mut HashSet<usize>) -> [(&'static str, usize); 10] {
     use crate::plugin_host::ui::panel_cache::{AnswerEntry, AnswerKey, Listed, ListedKey, ListedKeyRef};
@@ -325,10 +334,27 @@ fn collect_plugins(app: &App, seen_bytes: &mut HashSet<usize>) -> [(&'static str
     // One shared dedup set across all window and app VMs so shared `BootImage`, `Arc<ProtoMeta>`,
     // compiled modules, runtime host globals, and script host tables are counted once.
     let mut seen_vm_shared: HashSet<usize> = HashSet::new();
+    let mut live_vm_ids: Vec<u64> = Vec::with_capacity(plugins.list.len().saturating_add(8));
     let mut host_tables = 0usize;
 
     let mut script_bytes = |script: &Script| {
-        let vm = script.allocated_bytes_dedup(&mut seen_vm_shared).total();
+        let vm_id = script.vm_id();
+        if let Some(id) = vm_id {
+            live_vm_ids.push(id);
+        }
+        let live = script.allocated_bytes_dedup(&mut seen_vm_shared).total();
+        let vm = if live > 0 {
+            if let Some(id) = vm_id {
+                LAST_VM_ALLOCATED.with(|c| {
+                    c.borrow_mut().insert(id, live);
+                });
+            }
+            live
+        } else if let Some(id) = vm_id {
+            LAST_VM_ALLOCATED.with(|c| c.borrow().get(&id).copied().unwrap_or(0))
+        } else {
+            0
+        };
         let comp = script.completion_usage().bytes;
         host_tables = host_tables
             .saturating_add(script.host_retained_bytes_dedup(&mut seen_vm_shared).saturating_sub(comp));
@@ -347,6 +373,13 @@ fn collect_plugins(app: &App, seen_bytes: &mut HashSet<usize>) -> [(&'static str
         vm_app = vm_app.saturating_add(script_bytes(&half.script));
         add_half(&half.half);
         None::<()>
+    });
+    LAST_VM_ALLOCATED.with(|c| {
+        let mut map = c.borrow_mut();
+        map.retain(|id, _| live_vm_ids.contains(id));
+        if map.capacity() > map.len().saturating_mul(2).saturating_add(16) {
+            map.shrink_to(map.len().saturating_add(8));
+        }
     });
 
     let boot_image = rune_psychoscript::boot_image_retained_bytes_dedup(&mut seen_vm_shared);
@@ -522,9 +555,7 @@ fn session_heap_bytes(s: &SessionInfo, seen_bytes: &mut HashSet<usize>) -> usize
                 .saturating_add(r.revert.as_deref().map_or(0, str::len))
                 .saturating_add(r.custom_outcome.as_deref().map_or(0, str::len))
         });
-        size_of::<SessionCold>()
-            .saturating_add(c.metadata.heap_bytes(seen_bytes))
-            .saturating_add(rare_bytes)
+        size_of::<SessionCold>().saturating_add(rare_bytes)
     });
     s.id.heap_bytes(seen_bytes)
         .saturating_add(s.parent.heap_bytes(seen_bytes))

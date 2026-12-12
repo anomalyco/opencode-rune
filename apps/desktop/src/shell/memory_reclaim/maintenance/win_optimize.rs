@@ -16,12 +16,15 @@
 //!   `"win-heap-compact"` worker strictly when no compaction is in-flight, the shared process-wide
 //!   90 s cooldown has elapsed (enforced across active sweeps, maintenance sweeps, and
 //!   `App::on_rest`), user input has been quiet for `>= 2.0 s`, and either:
-//!   - `Maintenance`: `(anon - live) - anon_overhead >= 16 MiB`,
-//!     `(private_commit - live) - commit_overhead >= 48 MiB`, or `peak_live - live >= 8 MiB`,
+//!   - `Maintenance`: `(anon - live) - anon_overhead >= 8 MiB`,
+//!     `(private_commit - live) - commit_overhead >= 48 MiB`, or `peak_live - live >= 4 MiB`,
 //!   - `Active`: `peak_live - live >= 16 MiB`, `(anon - live) - anon_overhead > 24 MiB`, or
 //!     `(private_commit - live) - commit_overhead >= 48 MiB`.
-//! - Uses only `HeapOptimizeResources` and `HeapCompact(GetProcessHeap(), 0)` (never calls
-//!   `EmptyWorkingSet` or `SetProcessWorkingSetSizeEx`, avoiding forced working-set trim faults).
+//! - Runs one post-boot `HeapOptimizeResources` + multi-heap `HeapCompact` (`GetProcessHeaps`)
+//!   pass 15 s after launch ready (when input is quiet and no full rest/compaction has run yet)
+//!   so startup allocation spikes settle and `HeapBaseline` anchors low.
+//! - Uses only `HeapOptimizeResources` and `HeapCompact` (never calls `EmptyWorkingSet` or
+//!   `SetProcessWorkingSetSizeEx`, avoiding forced working-set trim faults).
 
 use std::cell::Cell;
 use std::sync::Mutex;
@@ -43,10 +46,16 @@ const COMPACT_COOLDOWN: Duration = Duration::from_secs(90);
 /// do not immediately collide with the front-end optimize worker.
 const OPTIMIZE_TO_COMPACT_GAP: Duration = Duration::from_secs(2);
 
+/// Delay after launch ready before the one-shot post-boot `SegmentHeap` optimize + multi-heap
+/// compact baseline pass runs.
+const POST_BOOT_DELAY: Duration = Duration::from_secs(15);
+/// Maximum process heap handles enumerated for secondary `HeapCompact` passes.
+const MAX_PROCESS_HEAPS: usize = 256;
+
 /// Excess `SegmentHeap` working-set overhead (`anon - live`) above baseline triggering `Maintenance` compaction.
-const MAINTENANCE_OVERHEAD_BYTES: u64 = 16 * 1024 * 1024;
+const MAINTENANCE_OVERHEAD_BYTES: u64 = 8 * 1024 * 1024;
 /// Live-heap drop from `peak_live` triggering `Maintenance` compaction.
-const MAINTENANCE_DROP_BYTES: u64 = 8 * 1024 * 1024;
+const MAINTENANCE_DROP_BYTES: u64 = 4 * 1024 * 1024;
 /// Excess `SegmentHeap` working-set overhead (`anon - live`) above baseline triggering `Active` (30 s) compaction.
 const ACTIVE_OVERHEAD_BYTES: u64 = 24 * 1024 * 1024;
 /// Sharp live-heap drop from `peak_live` triggering immediate `Active` (30 s) compaction.
@@ -68,13 +77,7 @@ struct OsSample {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum InputQuiet {
-    #[default]
-    Quiet,
-    Recent {
-        at: Instant,
-    },
-}
+enum InputQuiet { #[default] Quiet, Recent { at: Instant } }
 
 impl InputQuiet {
     fn is_quiet_at(self, now: Instant) -> bool {
@@ -88,22 +91,10 @@ impl InputQuiet {
 enum HeapBaseline {
     #[default]
     Unprimed,
-    LiveOnly {
-        peak_live: u64,
-    },
-    AnonOnly {
-        peak_live: u64,
-        anon_overhead: u64,
-    },
-    CommitOnly {
-        peak_live: u64,
-        commit_overhead: u64,
-    },
-    Primed {
-        peak_live: u64,
-        anon_overhead: u64,
-        commit_overhead: u64,
-    },
+    LiveOnly { peak_live: u64 },
+    AnonOnly { peak_live: u64, anon_overhead: u64 },
+    CommitOnly { peak_live: u64, commit_overhead: u64 },
+    Primed { peak_live: u64, anon_overhead: u64, commit_overhead: u64 },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -255,6 +246,11 @@ enum Event {
         os: OsSample,
     },
     SpawnBusy,
+    PostBoot {
+        now: Instant,
+        live: Option<u64>,
+        os: OsSample,
+    },
     FullRest {
         now: Instant,
         live: Option<u64>,
@@ -266,8 +262,41 @@ enum Effect {
     None,
     /// Lightweight front-end `HeapOptimizeResources` pass (`crate::optimize_windows_heaps_bg`).
     Optimize,
-    /// Full off-UI `HeapOptimizeResources` + `HeapCompact(GetProcessHeap(), 0)` compaction.
+    /// Full off-UI `HeapOptimizeResources` + `HeapCompact` compaction.
     Compact,
+    /// One-shot post-boot `HeapOptimizeResources` + multi-heap `HeapCompact` (`GetProcessHeaps`).
+    PostBootCompact,
+}
+
+/// Explicit state machine scheduling the one-shot post-boot Windows `SegmentHeap` baseline pass
+/// 15 s after launch ready (superseded if a full rest or compaction runs earlier).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PostBootState { #[default] WaitingReady, Scheduled { due: Instant }, Done }
+
+#[derive(Clone, Copy, Debug)]
+enum PostBootEvent {
+    Poll { ready: bool, now: Instant, input_quiet: bool, gate_busy: bool },
+    Compacted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PostBootEffect { None, Run }
+
+fn step_post_boot(state: &mut PostBootState, event: PostBootEvent) -> PostBootEffect {
+    match (*state, event) {
+        (_, PostBootEvent::Compacted) => { *state = PostBootState::Done; PostBootEffect::None }
+        (PostBootState::WaitingReady, PostBootEvent::Poll { ready: true, now, .. }) => {
+            *state = PostBootState::Scheduled { due: now + POST_BOOT_DELAY };
+            PostBootEffect::None
+        }
+        (PostBootState::Scheduled { due }, PostBootEvent::Poll { now, input_quiet: true, gate_busy: false, .. })
+            if now >= due =>
+        {
+            *state = PostBootState::Done;
+            PostBootEffect::Run
+        }
+        _ => PostBootEffect::None,
+    }
 }
 
 fn triggers_compact(kind: SweepKind, eval: SampleEval) -> bool {
@@ -350,6 +379,14 @@ fn step(state: &mut State, event: Event) -> Effect {
         }
         (State::InFlight { .. }, _) => Effect::None,
         (_, Event::CompactFinished { .. } | Event::SpawnBusy) => Effect::None,
+        (_, Event::PostBoot { now, live, os }) => {
+            *state = State::InFlight {
+                baseline: HeapBaseline::from_sample(live, os),
+                kind: SweepKind::Maintenance,
+                optimize_ready_at: now + COMPACT_COOLDOWN,
+            };
+            Effect::PostBootCompact
+        }
         (_, Event::FullRest { now, live }) => {
             *state = State::Armed {
                 baseline: HeapBaseline::from_sample(live, OsSample::default()),
@@ -496,6 +533,7 @@ static COMPACT_DONE: Mutex<Option<CompactDone>> = Mutex::new(None);
 
 thread_local! {
     static GATE: Cell<State> = const { Cell::new(State::Idle) };
+    static POST_BOOT: Cell<PostBootState> = const { Cell::new(PostBootState::WaitingReady) };
     static INPUT_QUIET_STATE: Cell<InputQuiet> = const { Cell::new(InputQuiet::Quiet) };
 }
 
@@ -569,11 +607,59 @@ impl Drop for FinishGuard {
     }
 }
 
+/// Compacts eligible secondary process heaps via `GetProcessHeaps` + `HeapCompact(h, 0)` after
+/// `compact_now()` has already optimized and compacted the default process heap under
+/// `WIN_HEAP_OPT_RUNNING`.
+#[allow(unsafe_code)]
+fn compact_secondary_process_heaps() {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Memory::{GetProcessHeap, GetProcessHeaps, HeapCompact};
+
+    // SAFETY: `GetProcessHeap` / `GetProcessHeaps` are read-only process heap queries; bounds are
+    // checked against the returned count, null and default handles are skipped, and `dwFlags = 0`
+    // acquires each heap's serialization lock inside `HeapCompact`.
+    unsafe {
+        let default_heap = GetProcessHeap();
+        let mut stack_buf: [HANDLE; 64] = [std::ptr::null_mut(); 64];
+        let n = GetProcessHeaps(stack_buf.len() as u32, stack_buf.as_mut_ptr()) as usize;
+        if n == 0 {
+            return;
+        }
+        if n <= stack_buf.len() {
+            for &h in &stack_buf[..n] {
+                if !h.is_null() && h != default_heap {
+                    let _ = HeapCompact(h, 0);
+                }
+            }
+            return;
+        }
+        let cap = n.min(MAX_PROCESS_HEAPS);
+        let mut heap_buf: Vec<HANDLE> = vec![std::ptr::null_mut(); cap];
+        let got = GetProcessHeaps(heap_buf.len() as u32, heap_buf.as_mut_ptr()) as usize;
+        if got > 0 && got <= heap_buf.len() {
+            for &h in &heap_buf[..got] {
+                if !h.is_null() && h != default_heap {
+                    let _ = HeapCompact(h, 0);
+                }
+            }
+        }
+    }
+}
+
+fn mark_post_boot_done() {
+    POST_BOOT.with(|c| {
+        let mut s = c.get();
+        let _ = step_post_boot(&mut s, PostBootEvent::Compacted);
+        c.set(s);
+    });
+}
+
 fn spawn_compact_bg(now: Instant) {
     crate::shell::perf::process::note_compact_started(now);
     if !crate::compact_windows_heap_bg(move |compact_now| {
         let mut guard = FinishGuard(CompactOutcome::Aborted);
         compact_now();
+        compact_secondary_process_heaps();
         let live = sample_live_bytes();
         let os = live.map(|_| sample_os_memory()).unwrap_or_default();
         guard.0 = CompactOutcome::Sampled { live, os };
@@ -589,6 +675,31 @@ pub(super) fn note_input_activity() {
             at: rune::time::now(),
         })
     });
+}
+
+/// Passive poll hook driving the one-shot post-boot `SegmentHeap` optimize + multi-heap compact
+/// baseline 15 s after launch ready (1 ns TLS fast-path no-op once completed).
+pub(super) fn poll_post_boot(launch_ready: bool, window_input_quiet: bool) {
+    if POST_BOOT.with(Cell::get) == PostBootState::Done {
+        return;
+    }
+    drain_completed();
+    let now = rune::time::now();
+    let input_quiet = window_input_quiet && INPUT_QUIET_STATE.with(|c| c.get().is_quiet_at(now));
+    let gate_busy = matches!(GATE.with(Cell::get), State::InFlight { .. });
+    let eff = POST_BOOT.with(|c| {
+        let mut s = c.get();
+        let e = step_post_boot(&mut s, PostBootEvent::Poll { ready: launch_ready, now, input_quiet, gate_busy });
+        c.set(s);
+        e
+    });
+    if eff == PostBootEffect::Run {
+        let live = sample_live_bytes();
+        let os = live.map(|_| sample_os_memory()).unwrap_or_default();
+        if step_gate(Event::PostBoot { now, live, os }) == Effect::PostBootCompact {
+            spawn_compact_bg(now);
+        }
+    }
 }
 
 pub(super) fn on_sweep(kind: SweepKind, window_input_quiet: bool) {
@@ -609,7 +720,10 @@ pub(super) fn on_sweep(kind: SweepKind, window_input_quiet: bool) {
     }) {
         Effect::None => {}
         Effect::Optimize => crate::optimize_windows_heaps_bg(),
-        Effect::Compact => spawn_compact_bg(now),
+        Effect::Compact | Effect::PostBootCompact => {
+            mark_post_boot_done();
+            spawn_compact_bg(now);
+        }
     }
 }
 
@@ -629,6 +743,7 @@ pub(super) fn can_rest_compact() -> bool {
 
 pub(super) fn on_full_rest() {
     drain_completed();
+    mark_post_boot_done();
     INPUT_QUIET_STATE.with(|c| c.set(InputQuiet::Quiet));
     let _ = step_gate(Event::FullRest {
         now: rune::time::now(),

@@ -58,7 +58,7 @@ impl Cache {
                         Some(StateGuard::JustLoaded) => { self.state_guards.remove(name); continue; }
                         None => {}
                     }
-                } else if name != "rune.dev" {
+                } else if !matches!(name.as_str(), "rune.dev" | "opencode.global.dat") {
                     continue;
                 }
                 let dirty = self.dirty_state.get(name);
