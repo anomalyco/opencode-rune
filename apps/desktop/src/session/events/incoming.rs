@@ -14,6 +14,57 @@ mod batch;
 
 pub(crate) use batch::{backlog_bytes, begin_frame_slice, has_backlog, poll, poll_background, stream_slice_exhausted};
 
+fn has_session_tab(s: &App, server: &opencode_kit::servers::ServerKey, id: &str) -> bool {
+    Tracked::untracked(&s.tabs).iter().any(|t| !t.is_draft() && t.server == *server && t.id == id)
+}
+
+fn deleted_ids(s: &App, server: &opencode_kit::servers::ServerKey, id: &str, deleted: &[String]) -> (Vec<String>, bool) {
+    let mut ids = Vec::with_capacity(deleted.len().max(1));
+    ids.push(id.to_owned());
+    for del in deleted {
+        if !ids.iter().any(|x| x == del) {
+            ids.push(del.clone());
+        }
+    }
+    Tracked::untracked(&s.services.session_states).extend_descendants(server.as_str(), &mut ids);
+    let mut open_deleted = false;
+    if let Route::Session { id: open, server: on } = &*s.route && on == server {
+        let chain: Vec<&str> = s.ancestors(open).collect();
+        let open_root = crate::launch::saved::page_tab::root_of(s, open);
+        let below = if ids.iter().any(|d| d == open_root) {
+            open_deleted = true;
+            &chain[..]
+        } else if let Some(hit) = chain.iter().rposition(|a| ids.iter().any(|d| d == a)) {
+            open_deleted = true;
+            &chain[..hit]
+        } else {
+            &[][..]
+        };
+        let before = ids.len();
+        for anc in below.iter().rev() {
+            if !ids.iter().any(|d| d == anc) {
+                ids.push((*anc).to_owned());
+            }
+        }
+        if ids.len() != before {
+            Tracked::untracked(&s.services.session_states).extend_descendants(server.as_str(), &mut ids);
+        }
+    }
+    (ids, open_deleted)
+}
+
+fn surviving_parent_for(s: &App, id: &str, ids: &[String], snap: Option<&str>, open_deleted: Option<&str>) -> Option<String> {
+    let alive = |cand: &str| !ids.iter().any(|d| d == cand) && !crate::session_state::is_missing(s, cand);
+    snap.filter(|p| alive(p))
+        .or_else(|| s.ancestors(id).skip(1).find(|a| alive(a)))
+        .or_else(|| {
+            let open = open_deleted?;
+            let root = crate::launch::saved::page_tab::root_of(s, open);
+            s.ancestors(open).skip(1).chain((root != open).then_some(root)).find(|a| alive(a))
+        })
+        .map(str::to_owned)
+}
+
 fn react_heard(s: &mut App, h: &crate::events::Heard, motion_wanted: bool, need_heard_check: &mut bool, tx: &mut Tx) -> bool {
     let mut changed = false;
     let is_status = matches!(
@@ -36,26 +87,19 @@ fn react_heard(s: &mut App, h: &crate::events::Heard, motion_wanted: bool, need_
             if matches!(e.ty.as_str(), "session.deleted" | "session.archived") {
                 s.record_inbox_shown();
             }
-            let gone = e.ty == "session.deleted"
-                && e.data["sessionID"].as_str().filter(|sid| !sid.is_empty()).is_some_and(|sid| {
-                    matches!(&*s.route, Route::Session { id: open, server }
-                        if *server == crate::servers::runtime::current()
-                            && (open == sid
-                                || e.done.deleted.iter().any(|d| d == open)
-                                || s.ancestors(open).any(|a| a == sid)))
+            let deleted = (e.ty == "session.deleted")
+                .then(|| e.data["sessionID"].as_str().filter(|sid| !sid.is_empty()))
+                .flatten()
+                .map(|id| {
+                    let server = crate::servers::runtime::active(s).clone();
+                    let (ids, gone) = deleted_ids(s, &server, id, &e.done.deleted);
+                    (id, server, ids, gone)
                 });
+            let gone = deleted.as_ref().is_some_and(|(_, _, _, gone)| *gone);
             let reacted = s.react_live(e, tx);
             let mut moved = false;
             let mut marked_missing = false;
-            if e.ty == "session.deleted" && let Some(id) = e.data["sessionID"].as_str() && !id.is_empty() {
-                let server = crate::servers::runtime::active(s).clone();
-                let mut ids = Vec::with_capacity(e.done.deleted.len().max(1));
-                ids.push(id.to_owned());
-                for del in &e.done.deleted {
-                    if !ids.iter().any(|x| x == del) {
-                        ids.push(del.clone());
-                    }
-                }
+            if let Some((id, server, ids, _)) = deleted {
                 if let Some(archive) = s.sidebar_inbox.archives.get_mut(&server) {
                     archive.list.retain(|a| !ids.iter().any(|d| d == a.id));
                 }
@@ -75,19 +119,27 @@ fn react_heard(s: &mut App, h: &crate::events::Heard, motion_wanted: bool, need_
                         Route::Session { id: open, server: on } if *on == server => Some(open.clone()),
                         _ => None,
                     };
-                    let open_deleted = open_here
-                        .as_deref()
-                        .is_some_and(|open| ids.iter().any(|d| d == open) || s.ancestors(open).any(|a| a == id));
+                    let open_deleted = open_here.as_deref().is_some_and(|open| ids.iter().any(|d| d == open));
+                    let open_chain: Vec<String> = match open_here.as_deref() {
+                        Some(open) if open_deleted => s.ancestors(open).filter(|a| ids.iter().any(|d| d == a)).map(str::to_owned).collect(),
+                        _ => Vec::new(),
+                    };
+                    let surviving_parent = surviving_parent_for(s, id, &ids, e.done.deleted_parent.as_deref(), open_here.as_deref().filter(|_| open_deleted));
+                    let mark_root = open_deleted
+                        || ids.iter().any(|d| {
+                            has_session_tab(s, &server, d)
+                                || Tracked::untracked(&s.services.session_states).has_or_is_parent(server.as_str(), d)
+                        });
                     for del in &ids {
-                        let should_mark = open_here.as_deref() == Some(del.as_str())
-                            || (open_deleted && del == id)
-                            || Tracked::untracked(&s.tabs).iter().any(|t| !t.is_draft() && t.server == server && t.id == *del)
+                        let should_mark = (del == id && mark_root)
+                            || open_chain.iter().any(|a| a == del)
+                            || has_session_tab(s, &server, del)
                             || Tracked::untracked(&s.services.session_states).has_or_is_parent(server.as_str(), del);
                         if should_mark {
                             let parent_hint = if del == id {
-                                e.done.deleted_parent.as_deref()
+                                surviving_parent.as_deref()
                             } else {
-                                e.done.deleted_parent.as_deref().or(Some(id))
+                                surviving_parent.as_deref().or(Some(id))
                             };
                             marked_missing |= crate::session_state::missing_on_server(
                                 s,

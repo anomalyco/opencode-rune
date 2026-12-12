@@ -118,6 +118,24 @@ impl States {
         })
     }
 
+    pub(crate) fn extend_descendants(&self, server: &str, ids: &mut Vec<String>) {
+        let Some(entries) = self.0.get(server) else { return };
+        loop {
+            let before = ids.len();
+            for (id, entry) in entries {
+                if let Some(parent) = entry.parent.as_deref()
+                    && ids.iter().any(|d| d == parent)
+                    && !ids.iter().any(|d| d == id)
+                {
+                    ids.push(id.clone());
+                }
+            }
+            if ids.len() == before {
+                break;
+            }
+        }
+    }
+
     fn apply(&mut self, server: &str, id: &str, parent: Option<&str>, event: ResolutionEvent) -> Effects<ResolutionEffect> {
         let (next, effects) = Resolution::step(self.get(server, id), event);
         match next {
