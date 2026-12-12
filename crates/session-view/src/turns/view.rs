@@ -200,11 +200,13 @@ pub fn group<S: TimelineHost>(
         );
         let keys: std::rc::Rc<Vec<String>> = std::rc::Rc::new(items.iter().map(|&(i, _)| item_key(steps, at, i)).collect());
         if open && rising_tail {
-            // Save the rise's planned pair until this frame's `on_visible_rows_detail` replaces it
-            // with steps the reader can actually see below the sticky header.
-            s.ends().recall.marks(session).set_tail_group(session, key, skip, &keys);
+            // Save the rise's first planned key until `on_visible_rows_detail` replaces it with
+            // the step actually visible below the sticky header.
+            let rise = s.expanded().opening_tail_until(key).map_or(0, f64::to_bits);
+            s.ends().recall.marks(session).set_tail_group(session, key, skip, rise, &keys);
         }
         let sight = (rising_tail && open).then(|| (session.to_owned(), key.to_owned(), keys.clone()));
+        let settling_tail = open && !rising_tail && s.expanded().is_settling_tail(key);
         let at: std::rc::Rc<[Loc]> = at.into();
         let flatten = s.flatten_code_mode();
         let has_md_media = steps.iter().any(|st| matches!(st, Step::Text { body } if body.may_have_image()));
@@ -219,14 +221,9 @@ pub fn group<S: TimelineHost>(
         let version = (key, &*keys, flat, flatten, media_ver, diagram_ver, script_file_ver);
         let (count, session, p, group_key) = (items.len(), session.to_owned(), *p, key.to_owned());
         let (row_keys, span, step_keys) = (keys.clone(), turn, keys.clone());
-        // The settle commit prepends the earlier rows without a height spring, scoped to this
-        // list (never a transaction-wide instant, which would snap a drip on the same poll).
-        let grow = if open && !rising_tail && s.ends().recall.marks(&session).tail_growth_instant(key, s.clock()) {
-            rune::Spring::NONE
-        } else {
-            fold
-        };
-        let list = col().key("rows").w_full().transition(rune::Transition::none()).growth(rune::GrowthSpec { spring: grow, edge })
+        let list = col().key("rows").w_full().transition(rune::Transition::none()).growth(rune::GrowthSpec { spring: fold, edge });
+        let list = if settling_tail { list.instant_changes() } else { list };
+        let list = list
             .virtual_rows(count, 36.0, move |_: &S, j| row_keys[j].clone().into(), move |s: &S, j| {
                 // Rows build after the group's row returns, maybe beside another timeline's.
                 crate::style::set_sticky_top(top);
@@ -299,6 +296,11 @@ pub fn group<S: TimelineHost>(
         c = c.child(held.child(clip.child(list)));
     }
     c
+}
+
+/// Keyed selector path to virtual step `step` inside tool group `group` (`steps-box -> tail-clip -> steps -> rows`).
+pub(crate) fn group_step_path(group: &str, step: &str) -> String {
+    format!("{group}/steps-box/tail-clip/steps/rows/{step}")
 }
 
 /// A step that is work running on, in an opened group: a background shell reporting back

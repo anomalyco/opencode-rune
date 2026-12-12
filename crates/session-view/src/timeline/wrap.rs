@@ -308,15 +308,24 @@ impl RowSpec {
         } else { row };
         let k = s.knobs();
         let claiming = landing.as_ref().is_some_and(|owner| s.working_state().settling_owner(owner));
-        // While settling the row is unshaped, so write its laid-out target from its own frame:
-        // a track that never moves then reads at rest on the next sync and releases Copy at once.
+        // While settling the row is unshaped: write its laid-out target and release Copy immediately
+        // when drawn already rests at target, or wake once on first paint if never drawn yet.
         if claiming
             && let Some(owner) = &landing
-            && let Some(target) = s.ends().recall.marks(&owner.session).target(&owner.row_key)
+            && let Some([drawn, target]) = s.ends().recall.marks(&owner.session).drawn_and_target(&owner.row_key)
         {
-            row = row.on_layout_any(move |rect, tx| {
+            let owner = owner.clone();
+            row = row.on_layout_tx(move |s: &mut S, rect, tx| {
                 target.set(rect);
-                tx.live_only();
+                let [_, _, dw, dh] = drawn.get();
+                if dh > 0.0 && dw > 0.0 && (dh - rect[3]).abs() < 0.001 && (dw - rect[2]).abs() < 0.001 {
+                    crate::working::on_growth_settled_row::<S>(s, tx, owner.clone());
+                } else {
+                    tx.live_only();
+                    if dh <= 0.0 || dw <= 0.0 {
+                        tx.wake_after(std::time::Duration::ZERO);
+                    }
+                }
             });
         }
         // Register the owning row's handler while settling, even after it stops streaming: the
@@ -395,10 +404,7 @@ impl RowSpec {
                 FoldEdge::Open => (row, 0.0),
                 FoldEdge::Closed => (row, COMPACT_FEATHER.min(fold_edge)),
             };
-            let settling = s.active_session_id().is_some_and(|id| s.ends().recall.marks(id).tail_growth_instant(&self.key, s.clock()));
-            let spring = if settling {
-                rune::Spring::NONE
-            } else if rising_tall || (smooth && edge == FoldEdge::Closed) {
+            let spring = if rising_tall || (smooth && edge == FoldEdge::Closed) {
                 crate::knobs::growth(k)
             } else {
                 crate::disclosure::fold(k)

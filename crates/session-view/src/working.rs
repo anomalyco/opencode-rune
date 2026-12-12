@@ -11,10 +11,13 @@
 use rustc_hash::FxHashMap;
 
 mod fade;
+mod handoff;
 mod heading;
 mod steady;
 mod sweep;
 pub use fade::{Fade, Fades};
+pub use handoff::{Handoff, LandingOwner, row_owner};
+use handoff::{SETTLE_CAP, TurnInfoCache, read_turn_info};
 pub(crate) use steady::{Steady, Timing};
 pub(crate) use heading::{IndexedLiveThoughts, live_thoughts_indexed, walk_trailing_thoughts};
 pub use heading::{
@@ -32,34 +35,6 @@ use crate::knobs::WORKING_INTENSITY;
 use crate::palette::Pal;
 use crate::style::{UI, UI_MED};
 
-/// The reply row that owns a `Working -> Copy` handoff: the one that must land before Copy
-/// shows. A streaming row's completion releases nothing unless it is this row.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LandingOwner {
-    pub session: String,
-    pub run_key: String,
-    pub reply_id: String,
-    pub part: usize,
-    pub row_key: String,
-}
-
-/// Explicit turn-end handoff state machine synchronizing `Working -> Copy` with the streaming
-/// reply row's `GrowTrack` visual landing (`El::on_growth_settled`), capped at 280 ms.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub enum Handoff {
-    #[default]
-    Idle,
-    /// Turn is actively running or Adaptive Drip is still draining buffered bytes.
-    Active { session: String, run_key: String, saw_reply: bool },
-    /// Server & Drip finished; waiting for the owning reply row's `El::on_growth_settled` (max
-    /// 280 ms safety cap) so `Working -> Copy` runs on a completely still frame.
-    Settling { session: String, run_key: String, owner: Option<LandingOwner>, deadline: f64 },
-    /// Visual ink landed (or unpinned / Esc / Reduced Motion / tool-only bypassed settling).
-    Settled { session: String, run_key: String },
-}
-
-/// Hard upper bound (seconds) waiting for `El::on_growth_settled` before releasing `Copy`.
-const SETTLE_CAP: f64 = 0.28;
 
 /// Domain-prefixed even `WakeKey` allocator (LSB `0`, disjoint from `cold_pack`'s odd keys and
 /// static ASCII keys) so multiple `Working` instances in one runtime never collide.
@@ -152,14 +127,6 @@ pub struct Working {
     turn_cache: std::cell::RefCell<Option<TurnInfoCache>>,
 }
 
-type TurnInfo = (String, Option<LandingOwner>);
-struct TurnInfoCache {
-    source_id: u64,
-    session: String,
-    version: u64,
-    revert: Option<String>,
-    info: Option<TurnInfo>,
-}
 
 /// The sweep across a change of the label's words (Kit's design: Desktop's `TextShimmer` starts
 /// a new text's sweep afresh, `text-shimmer/machine.ts` has no such phase).
@@ -244,11 +211,45 @@ impl Working {
     }
     /// True while `(session, run_key)` is waiting on `El::on_growth_settled` after stream end.
     pub fn is_settling(&self, session: &str, run_key: &str) -> bool {
-        matches!(&self.handoff, Handoff::Settling { session: s, run_key: r, .. } if s == session && r == run_key)
+        matches!(&self.handoff, Handoff::Settling { owner, .. } if owner.session == session && owner.run_key == run_key)
     }
     /// Whether `owner` is the reply row the current settle waits on.
     pub fn settling_owner(&self, owner: &LandingOwner) -> bool {
-        matches!(&self.handoff, Handoff::Settling { owner: Some(current), .. } if current == owner)
+        matches!(&self.handoff, Handoff::Settling { owner: current, .. } if current == owner)
+    }
+    /// Whether `(session, row_key)` is the active settling `TurnText` row.
+    #[inline]
+    pub fn is_settling_row_key(&self, session: &str, row_key: &str) -> bool {
+        matches!(&self.handoff, Handoff::Settling { owner, .. } if owner.session == session && owner.row_key == row_key)
+    }
+    /// Active settling `TurnText` row key on `session`, if any.
+    #[inline]
+    pub fn settling_row_key(&self, session: &str) -> Option<&str> {
+        match &self.handoff {
+            Handoff::Settling { owner, .. } if owner.session == session => Some(owner.row_key.as_str()),
+            _ => None,
+        }
+    }
+    /// Whether `TurnText` row `row_key` (`reply_id`'s `part`) on `session` is currently settling.
+    #[inline]
+    pub fn settling_row(&self, session: &str, row_key: &str, reply_id: &str, part: usize) -> bool {
+        matches!(
+            &self.handoff,
+            Handoff::Settling { owner, .. }
+                if owner.session == session && owner.row_key == row_key && owner.reply_id == reply_id && owner.part == part
+        )
+    }
+    /// Clone of `owner` when `(session, row_key, reply_id, part)` is currently in `Handoff::Settling`.
+    #[inline]
+    pub fn settling_owner_for(&self, session: &str, row_key: &str, reply_id: &str, part: usize) -> Option<LandingOwner> {
+        match &self.handoff {
+            Handoff::Settling { owner, .. }
+                if owner.session == session && owner.row_key == row_key && owner.reply_id == reply_id && owner.part == part =>
+            {
+                Some(owner.clone())
+            }
+            _ => None,
+        }
     }
     /// Last live activity seen for `session`, preserved across `Handoff::Settling`.
     pub fn settling_activity(&self, session: &str) -> Option<LiveActivity> {
@@ -272,14 +273,17 @@ pub fn on_growth_settled_row<S: TimelineHost>(s: &mut S, tx: &mut rune::Tx, owne
     settle_now(s, tx);
 }
 
+fn resting_landing_due<S: TimelineHost>(s: &S) -> bool {
+    match &s.working_state().handoff {
+        Handoff::Settling { owner, .. } => s.ends().recall.marks(&owner.session).at_rest(&owner.row_key),
+        _ => false,
+    }
+}
+
 /// A settling reply already at rest acknowledges the handoff at once, since its growth callback
 /// will never fire. The row writes its laid-out target while settling, even unshaped.
 fn release_resting_landing<S: TimelineHost>(s: &mut S, tx: &mut rune::Tx) -> bool {
-    let resting = match &s.working_state().handoff {
-        Handoff::Settling { owner: Some(owner), .. } => s.ends().recall.marks(&owner.session).at_rest(&owner.row_key),
-        _ => false,
-    };
-    resting && settle_now(s, tx)
+    resting_landing_due(s) && settle_now(s, tx)
 }
 
 /// Releases `Handoff::Settling -> Settled` and starts Copy's fade.
@@ -288,8 +292,8 @@ fn settle_now<S: TimelineHost>(s: &mut S, tx: &mut rune::Tx) -> bool {
     let released = {
         let w = s.working_state_mut();
         w.poll_clock.set(clock);
-        if let Handoff::Settling { session, run_key, .. } = std::mem::take(&mut w.handoff) {
-            w.handoff = Handoff::Settled { session, run_key };
+        if let Handoff::Settling { owner, .. } = std::mem::take(&mut w.handoff) {
+            w.handoff = Handoff::Settled { session: owner.session, run_key: owner.run_key };
             w.transitions = w.transitions.wrapping_add(1);
             true
         } else {
@@ -302,74 +306,12 @@ fn settle_now<S: TimelineHost>(s: &mut S, tx: &mut rune::Tx) -> bool {
     released
 }
 
-/// Active turn's `(run_key, reply)` for synchronizing `Handoff` in `working::sync`. The reply
-/// is the last non-blank text part of the turn's last assistant message, which owns the handoff.
-fn active_turn_info<S: TimelineHost>(s: &S, session: &str) -> Option<TurnInfo> {
-    use opencode_kit::model::{Message, NoticeKind, Part};
-    let revert = s.session_revert(session);
-    s.with_transcript(session, |t| {
-        let vis = &t.messages[..t.visible_len(revert)];
-        let last_user = vis.iter().rposition(|m| matches!(m, Message::User { .. }))?;
-        let idle = vis[..last_user]
-            .iter()
-            .rposition(|m| matches!(m, Message::Notice(n) if n.kind == NoticeKind::Idle))
-            .map_or(0, |i| i + 1);
-        let run_start = (idle..=last_user).find(|&i| matches!(vis[i], Message::User { .. })).unwrap_or(last_user);
-        let run_key = vis[run_start].id();
-        let reply = vis[last_user + 1..].iter().rev().find_map(|m| match m {
-            Message::Assistant(a) => a.parts.iter().enumerate().rposition(|(_, p)| matches!(p, Part::Text { text } if !text.is_blank())).map(|part| {
-                // Row keys count text parts apart, as their server ordinals do.
-                let ordinal = a.parts[..=part].iter().filter(|p| matches!(p, Part::Text { .. })).count() - 1;
-                LandingOwner {
-                    session: session.to_owned(),
-                    run_key: run_key.to_owned(),
-                    reply_id: a.id.clone(),
-                    part,
-                    row_key: format!("t-{}-{ordinal}", a.id),
-                }
-            }),
-            _ => None,
-        });
-        Some((run_key.to_owned(), reply))
-    })
-    .flatten()
-}
-
-/// The owner of reply text row `row_key` (`message_id`'s `part`) when it is the turn's last
-/// text part. `None` for every other row, so only the intended reply can release a handoff.
-pub fn row_owner<S: TimelineHost>(s: &S, session: &str, row_key: &str, message_id: &str, part: usize) -> Option<LandingOwner> {
-    read_turn_info(s, session, |info| {
-        let (_, owner) = info?;
-        let owner = owner?;
-        (owner.reply_id == message_id && owner.part == part && owner.row_key == row_key).then(|| owner.clone())
-    })
-}
-
-/// Reads `active_turn_info` from `Working::turn_cache` when `(source_id, session, version, revert)`
-/// matches, avoiding per-frame O(turn) scans and `String` clones. Unversioned hosts scan directly.
-fn read_turn_info<S: TimelineHost, R>(s: &S, session: &str, f: impl FnOnce(Option<(&str, Option<&LandingOwner>)>) -> R) -> R {
-    let (source_id, revert) = (s.transcript_source_id(), s.session_revert(session));
-    if let Some(version) = s.transcript_version(session) {
-        let cache = &s.working_state().turn_cache;
-        let hit = cache.borrow().as_ref().is_some_and(|c| {
-            c.source_id == source_id && c.version == version && c.session == session && c.revert.as_deref() == revert
-        });
-        if !hit {
-            let info = active_turn_info(s, session);
-            *cache.borrow_mut() = Some(TurnInfoCache { source_id, session: session.to_owned(), version, revert: revert.map(str::to_owned), info });
-        }
-        let guard = cache.borrow();
-        return f(guard.as_ref().and_then(|c| c.info.as_ref()).map(|(rk, r)| (rk.as_str(), r.as_ref())));
-    }
-    let info = active_turn_info(s, session);
-    f(info.as_ref().map(|(rk, r)| (rk.as_str(), r.as_ref())))
-}
 
 enum HandoffNext<'a> {
     Keep,
     Idle,
-    Active(&'a str, &'a str, bool),
-    Settling(&'a str, &'a str, Option<&'a LandingOwner>, f64),
+    Active(&'a str, &'a str),
+    Settling(&'a LandingOwner, f64),
     Settled(&'a str, &'a str),
 }
 
@@ -397,17 +339,17 @@ fn eval_sync<S: TimelineHost>(
     });
     let quiet = s.reduced_motion() || s.software_decorative_reduced();
     let handoff_next = match (&w.handoff, active_sid, turn_info) {
-        (cur, Some(sid), Some((rk, r))) if active_live || active_draining => {
-            if matches!(cur, Handoff::Active { session, run_key, saw_reply } if session == sid && run_key == rk && *saw_reply == r.is_some()) {
+        (cur, Some(sid), Some((rk, _))) if active_live || active_draining => {
+            if matches!(cur, Handoff::Active { session, run_key } if session == sid && run_key == rk) {
                 HandoffNext::Keep
-            } else { HandoffNext::Active(sid, rk, r.is_some()) }
+            } else { HandoffNext::Active(sid, rk) }
         }
-        (Handoff::Active { session, run_key, saw_reply }, Some(sid), Some((rk, r))) if session == sid && run_key == rk => {
-            if (*saw_reply || r.is_some()) && s.ends().at_end(sid) && !s.is_session_stopped(sid) && !quiet {
-                HandoffNext::Settling(sid, rk, r, clock + SETTLE_CAP)
+        (Handoff::Active { session, run_key }, Some(sid), Some((rk, r))) if session == sid && run_key == rk => {
+            if let Some(owner) = r && s.ends().at_end(sid) && !s.is_session_stopped(sid) && !quiet {
+                HandoffNext::Settling(owner, clock + SETTLE_CAP)
             } else { HandoffNext::Settled(sid, rk) }
         }
-        (Handoff::Settling { session, run_key, deadline, .. }, Some(sid), Some((rk, _))) if session == sid && run_key == rk => {
+        (Handoff::Settling { owner, deadline }, Some(sid), Some((rk, _))) if owner.session == sid && owner.run_key == rk => {
             if clock >= *deadline || !s.ends().at_end(sid) || s.is_session_stopped(sid) || quiet {
                 HandoffNext::Settled(sid, rk)
             } else { HandoffNext::Keep }
@@ -457,13 +399,8 @@ fn eval_sync<S: TimelineHost>(
     let handoff = match handoff_next {
         HandoffNext::Keep => None,
         HandoffNext::Idle => Some(Handoff::Idle),
-        HandoffNext::Active(session, run_key, saw_reply) => Some(Handoff::Active { session: session.to_owned(), run_key: run_key.to_owned(), saw_reply }),
-        HandoffNext::Settling(session, run_key, owner, deadline) => Some(Handoff::Settling {
-            session: session.to_owned(),
-            run_key: run_key.to_owned(),
-            owner: owner.cloned(),
-            deadline,
-        }),
+        HandoffNext::Active(session, run_key) => Some(Handoff::Active { session: session.to_owned(), run_key: run_key.to_owned() }),
+        HandoffNext::Settling(owner, deadline) => Some(Handoff::Settling { owner: owner.clone(), deadline }),
         HandoffNext::Settled(session, run_key) => Some(Handoff::Settled { session: session.to_owned(), run_key: run_key.to_owned() }),
     };
     Some(SyncUpdate {
@@ -487,7 +424,7 @@ pub fn idle_tick<S: TimelineHost>(s: &S, tx: &mut rune::Tx) -> bool {
         || w.settle_deadline().is_some_and(|deadline| clock >= deadline)
         || (!active_live && (!s.line_hold().is_empty() || matches!(w.handoff, Handoff::Active { .. })))
         || w.fades.due(clock) || pass_end(s, w).is_some_and(|end| clock >= end)
-        || matches!(w.handoff, Handoff::Settling { .. })
+        || resting_landing_due(s)
         || crate::turns::has_due_settle(clock);
     if due { return false; }
     arm(s, clock, tx);
