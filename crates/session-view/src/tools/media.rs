@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 
-use opencode_kit::model::{Message, Part, ToolPart, ToolPayload, ToolStatus};
+use opencode_kit::model::{JobInfo, JobProgress, Message, Part, ToolPart, ToolPayload, ToolStatus};
 use rune::{El, Tx, col, el, row, text};
 use serde_json::Value;
 
@@ -169,13 +169,31 @@ pub fn own_media(name: &str, status: &ToolStatus, payload: &ToolPayload) -> bool
     !saved_paths(kind, &meta, out.as_deref().unwrap_or("")).is_empty()
 }
 
+fn job_id_of(metadata_raw: &str) -> Option<String> {
+    let value = serde_json::from_str::<Value>(metadata_raw).ok()?;
+    let obj = value.as_object()?;
+    ["jobID", "job_id"]
+        .iter()
+        .find_map(|k| obj.get(*k).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn live_job<S: TimelineHost>(s: &S, c: &Call) -> Option<JobInfo> {
+    let meta = c.payload.raw_metadata();
+    let id = job_id_of(&meta)?;
+    s.running_job(&id).filter(JobInfo::is_running)
+}
+
 /// Whether media call `c` currently displays a body below its trigger row (live monochrome
-/// progress card while running, or unified gallery handoff once completed).
+/// progress card while running or tracking an active background job, or unified gallery handoff
+/// once completed).
 pub fn shows_body<S: TimelineHost>(s: &S, cx: Ctx, c: &Call) -> bool {
     let Some(kind) = media_tool(c.name) else {
         return false;
     };
-    if busy(c.status, cx.live) {
+    if busy(c.status, cx.live) || live_job(s, c).is_some() {
         return true;
     }
     if *c.status != ToolStatus::Completed {
@@ -186,6 +204,8 @@ pub fn shows_body<S: TimelineHost>(s: &S, cx: Ctx, c: &Call) -> bool {
 
 struct Render {
     progress: Option<f32>,
+    message: Option<String>,
+    message_value: Option<f64>,
     window: Option<u64>,
     total_windows: Option<u64>,
     rendered_s: Option<f64>,
@@ -195,6 +215,37 @@ struct Render {
     refine_step: Option<u64>,
     refine_total: Option<u64>,
     previews: Vec<String>,
+}
+
+fn render_from_job(job: &JobProgress, input: &Value) -> Render {
+    let progress = match (job.progress, job.total) {
+        (Some(p), Some(t)) if p.is_finite() && t.is_finite() && t > 0.0 => Some((p / t).clamp(0.0, 1.0) as f32),
+        (Some(p), None) if p.is_finite() && p >= 0.0 => {
+            let norm = if p > 1.0 { p / 100.0 } else { p };
+            Some(norm.clamp(0.0, 1.0) as f32)
+        }
+        _ => None,
+    };
+    let previews = job
+        .previews
+        .iter()
+        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+        .cloned()
+        .collect::<Vec<_>>();
+    Render {
+        progress,
+        message: job.message.clone(),
+        message_value: job.progress.filter(|v| v.is_finite()),
+        window: None,
+        total_windows: None,
+        rendered_s: None,
+        duration_s: input["duration"].as_f64().filter(|v| v.is_finite() && *v > 0.0),
+        eta_s: job.eta_seconds.filter(|v| v.is_finite() && *v >= 0.0),
+        phase: job.phase.clone(),
+        refine_step: None,
+        refine_total: None,
+        previews,
+    }
 }
 
 fn render_progress(raw: &str, input: &Value) -> Render {
@@ -219,18 +270,27 @@ fn render_progress(raw: &str, input: &Value) -> Render {
             .map(str::to_owned)
     };
     let previews = obj
-        .and_then(|o| ["previewUrls", "preview_urls"].iter().find_map(|k| o.get(*k).and_then(Value::as_array)))
+        .and_then(|o| ["previews", "previewUrls", "preview_urls"].iter().find_map(|k| o.get(*k).and_then(Value::as_array)))
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
         .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    Render {
-        progress: num(&["progress"]).map(|v| {
+    let raw_progress = num(&["progress"]);
+    let total = num(&["total"]);
+    let progress = match (raw_progress, total) {
+        (Some(p), Some(t)) if t > 0.0 => Some((p / t).clamp(0.0, 1.0) as f32),
+        (Some(v), _) => {
             let norm = if v > 1.0 { v / 100.0 } else { v };
-            norm.clamp(0.0, 1.0) as f32
-        }),
+            Some(norm.clamp(0.0, 1.0) as f32)
+        }
+        _ => None,
+    };
+    Render {
+        progress,
+        message: text_field(&["message"]),
+        message_value: raw_progress,
         window: whole(&["window"]),
         total_windows: whole(&["totalWindows", "total_windows"]),
         rendered_s: num(&["renderedSeconds", "rendered_s"]),
@@ -320,8 +380,9 @@ pub fn tool<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
     let d = Display::of(s, cx, c, false);
     let t = Trigger { title: title.into(), subtitle: prompt_of(c), ..Default::default() };
     let card = still(trigger(s, p, cx, c, d, t, Press::None, None));
-    if busy(c.status, cx.live) {
-        return card.child(running_body(s, p, c, kind));
+    let job = live_job(s, c);
+    if busy(c.status, cx.live) || job.is_some() {
+        return card.child(running_body(s, p, c, kind, job.as_ref().and_then(|j| j.progress.as_ref())));
     }
     match finished_body(s, p, &cx, c, kind) {
         Some(done) => card.child(done),
@@ -330,11 +391,15 @@ pub fn tool<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
 }
 
 /// Monochrome live progress card. Visual renders (`Video`, `Image`) reserve a fixed 16:9 slot
-/// from frame 0 so progress updates and previews never cause vertical layout shift; `rendered_s`
-/// and `eta_s` roll through Rune's tabular odometer.
-fn running_body<S: TimelineHost>(s: &S, p: &Pal, c: &Call, kind: MediaTag) -> El {
+/// from frame 0 so progress updates and previews never cause vertical layout shift; generic
+/// [`JobProgress`] labels and `eta_s` roll through Rune's tabular odometer.
+fn running_body<S: TimelineHost>(s: &S, p: &Pal, c: &Call, kind: MediaTag, job_progress: Option<&JobProgress>) -> El {
     let meta = c.payload.raw_metadata();
-    let r = render_progress(&meta, &c.payload.input());
+    let input = c.payload.input();
+    let r = match job_progress {
+        Some(jp) => render_from_job(jp, &input),
+        None => render_progress(&meta, &input),
+    };
     let avail = crate::genui::width(s);
     let slot_w = if avail > 0.0 { avail.min(SLOT_MAX_W).max(SLOT_MIN_W.min(avail)) } else { SLOT_MAX_W }.round();
     let slot_h = (slot_w * 9.0 / 16.0).round();
@@ -342,38 +407,47 @@ fn running_body<S: TimelineHost>(s: &S, p: &Pal, c: &Call, kind: MediaTag) -> El
     let mut meta_left = row().key("meta-left").gap(10.0).center_y().shrink().min_w(0.0);
     let mut has_left = false;
 
-    let refining = r.phase.as_deref().is_some_and(|ph| ph.eq_ignore_ascii_case("refining"));
-    if refining && let (Some(step), Some(total)) = (r.refine_step, r.refine_total) {
+    if let Some(msg) = &r.message {
         has_left = true;
-        let label = opencode_i18n::t!("rune.mediaTool.render.refiningStep", step = step, total = total).to_string();
-        meta_left = meta_left.child(
-            odometer(format!("media-refine-{}", c.id), label, step as f64, UI_SMALL, p.muted),
-        );
-    } else if refining {
-        has_left = true;
-        meta_left = meta_left.child(
-            text(opencode_i18n::t!("rune.mediaTool.render.refining").to_string())
-                .font(UI_SMALL)
-                .color(p.muted),
-        );
-    } else if let (Some(w), Some(total)) = (r.window, r.total_windows) {
-        has_left = true;
-        let label = opencode_i18n::t!("rune.mediaTool.render.window", window = w, total = total).to_string();
-        meta_left = meta_left.child(
-            odometer(format!("media-win-{}", c.id), label, w as f64, UI_SMALL, p.muted),
-        );
-    }
-
-    if let Some(now) = r.rendered_s {
-        has_left = true;
-        let secs = whole_s(now);
-        let label = match r.duration_s {
-            Some(total) => format!("{secs}s / {}s", whole_s(total)),
-            None => format!("{secs}s"),
+        let child = match r.message_value {
+            Some(val) => odometer(format!("media-msg-{}", c.id), msg.clone(), val, UI_SMALL, p.muted),
+            None => text(msg.clone()).font(UI_SMALL).color(p.muted),
         };
-        meta_left = meta_left.child(
-            odometer(format!("media-rendered-{}", c.id), label, secs as f64, UI_SMALL, p.text),
-        );
+        meta_left = meta_left.child(child);
+    } else {
+        let refining = r.phase.as_deref().is_some_and(|ph| ph.eq_ignore_ascii_case("refining"));
+        if refining && let (Some(step), Some(total)) = (r.refine_step, r.refine_total) {
+            has_left = true;
+            let label = opencode_i18n::t!("rune.mediaTool.render.refiningStep", step = step, total = total).to_string();
+            meta_left = meta_left.child(
+                odometer(format!("media-refine-{}", c.id), label, step as f64, UI_SMALL, p.muted),
+            );
+        } else if refining {
+            has_left = true;
+            meta_left = meta_left.child(
+                text(opencode_i18n::t!("rune.mediaTool.render.refining").to_string())
+                    .font(UI_SMALL)
+                    .color(p.muted),
+            );
+        } else if let (Some(w), Some(total)) = (r.window, r.total_windows) {
+            has_left = true;
+            let label = opencode_i18n::t!("rune.mediaTool.render.window", window = w, total = total).to_string();
+            meta_left = meta_left.child(
+                odometer(format!("media-win-{}", c.id), label, w as f64, UI_SMALL, p.muted),
+            );
+        }
+
+        if let Some(now) = r.rendered_s {
+            has_left = true;
+            let secs = whole_s(now);
+            let label = match r.duration_s {
+                Some(total) => format!("{secs}s / {}s", whole_s(total)),
+                None => format!("{secs}s"),
+            };
+            meta_left = meta_left.child(
+                odometer(format!("media-rendered-{}", c.id), label, secs as f64, UI_SMALL, p.text),
+            );
+        }
     }
 
     if !has_left {
