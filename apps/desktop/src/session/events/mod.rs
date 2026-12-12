@@ -258,7 +258,9 @@ impl App {
                 *self.kernel.slots.get_mut(&TAIL_CHANGE) = TailChange::Live { route, from };
             }
         }
-        self.react_with(e, Some(tx)) | promoted
+        let reacted = self.react_with(e, Some(tx));
+        // An inbox event can admit the next waiting Requeue; this commit still owns the `Tx`.
+        reacted | promoted | crate::queue::flush_descents(self, tx)
     }
 
     fn showing_here(&self, sid: &str) -> bool {

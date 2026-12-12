@@ -21,6 +21,8 @@ use crate::{App, Route, Source};
 pub(crate) static QUEUE_OPS: Slot<HashMap<String, machine::Queue>> = Slot::new();
 static QUEUE_DRAG: Slot<drag::Drag> = Slot::new();
 static QUEUE_RUNS: Slot<run::Runs> = Slot::new();
+/// Stories hold a fixture's queue reply to show a change the server has not answered yet.
+static QUEUE_HOLD: Slot<bool> = Slot::new();
 
 impl QueueHost for App {
     fn inboxes(&self) -> &HashMap<String, Inbox> {
@@ -65,6 +67,10 @@ impl QueueHost for App {
 
     fn is_fixture(&self) -> bool {
         matches!(*self.source, Source::Fixture)
+    }
+
+    fn hold_queue_replies(&self) -> bool {
+        *self.kernel.slots.get(&QUEUE_HOLD)
     }
 
     fn queue_flights(&self, session: &str) -> bool {
@@ -269,16 +275,16 @@ impl QueueHost for App {
     fn spawn_queue_job(&mut self, job: QueueJob) {
         match job {
             QueueJob::DeferFailed { session, attempt, now } => {
-                self.later(Box::new(move |app: &mut App, _| {
-                    apply_reply(app, QueueReply::DeferredFailed { session, attempt, now });
+                self.later(Box::new(move |app: &mut App, tx| {
+                    apply_reply(app, QueueReply::DeferredFailed { session, attempt, now }, tx);
                 }));
             }
             QueueJob::Restore(task) => {
                 let key = crate::servers::runtime::active(self).clone();
                 self.job(move |srv| {
                     let reply = execute_restore(srv, task);
-                    Box::new(move |app: &mut App, _| {
-                        crate::servers::runtime::with_server(app, &key, |app| apply_reply(app, reply));
+                    Box::new(move |app: &mut App, tx: &mut Tx| {
+                        crate::servers::runtime::with_server(app, &key, |app| apply_reply(app, reply, tx));
                     })
                 });
             }
@@ -289,12 +295,12 @@ impl QueueHost for App {
                     let progress_key = key.clone();
                     let reply = execute_rewrite(srv, task, move |update| {
                         let k = progress_key.clone();
-                        deliver(Box::new(move |app: &mut App, _| {
-                            crate::servers::runtime::with_server(app, &k, |app| apply_reply(app, update));
+                        deliver(Box::new(move |app: &mut App, tx| {
+                            crate::servers::runtime::with_server(app, &k, |app| apply_reply(app, update, tx));
                         }));
                     });
-                    Box::new(move |app: &mut App, _| {
-                        crate::servers::runtime::with_server(app, &key, |app| apply_reply(app, reply));
+                    Box::new(move |app: &mut App, tx: &mut Tx| {
+                        crate::servers::runtime::with_server(app, &key, |app| apply_reply(app, reply, tx));
                     })
                 });
             }
@@ -315,6 +321,12 @@ impl QueueHost for App {
 }
 
 impl App {
+    /// Holds (or releases) fixture queue replies so a story can show a change before its answer.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_hold_queue_replies(&mut self, hold: bool) {
+        *self.kernel.slots.get_mut(&QUEUE_HOLD) = hold;
+    }
+
     pub fn inbox_for(&self, session: &str) -> Option<&Inbox> {
         inbox_for(self, session)
     }
@@ -339,12 +351,12 @@ impl App {
         steer_queued(self, session, id);
     }
 
-    pub fn queue_pending(&mut self, session: &str, id: &str) {
-        queue_pending(self, session, id);
+    pub fn queue_pending(&mut self, session: &str, id: &str, tx: &mut Tx) {
+        queue_pending(self, session, id, tx);
     }
 
-    pub fn withdraw(&mut self, session: &str, id: &str) {
-        withdraw(self, session, id);
+    pub fn withdraw(&mut self, session: &str, id: &str, tx: &mut Tx) {
+        withdraw(self, session, id, tx);
     }
 
     pub(crate) fn unwithdraw(&mut self, session: &str, removed: Removed) {
@@ -359,8 +371,8 @@ impl App {
         reorder_queued(self, session, ids);
     }
 
-    pub(crate) fn queue_settled(&mut self, session: &str, attempt: u32, result: Result<(), Option<WireError>>) {
-        queue_settled(self, session, attempt, result);
+    pub(crate) fn queue_settled(&mut self, session: &str, attempt: u32, result: Result<(), Option<WireError>>, tx: Option<&mut Tx>) {
+        queue_settled(self, session, attempt, result, tx);
     }
 
     pub(crate) fn queue_timers(&mut self, tx: &mut Tx) -> bool {
@@ -463,7 +475,8 @@ impl Feature<App> for InboxFeature {
         builder
             .register_slot(&QUEUE_OPS)
             .register_slot(&QUEUE_DRAG)
-            .register_slot(&QUEUE_RUNS);
+            .register_slot(&QUEUE_RUNS)
+            .register_slot(&QUEUE_HOLD);
         builder.register_escape_layer(
             EscapeLayer::new(
                 "escape.run",

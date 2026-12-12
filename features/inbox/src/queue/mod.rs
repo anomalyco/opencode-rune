@@ -18,11 +18,13 @@ pub mod edit;
 pub mod machine;
 pub mod restore;
 pub mod run;
+pub mod transfer;
 pub mod view;
 
 pub use edit::{ConfirmedEdit, base_rows, composer_draft, confirm_edit, edit_queued, editing, key, leave_edit, leave_edits, park_edit, resume_edit, rows};
 pub use restore::{Removed, RestoreTask, execute_restore, unwithdraw};
 pub use run::{QueueJob, QueueReply, RewriteTask, Run, Runs, apply_reply, execute_rewrite};
+pub use transfer::{Descent, flush as flush_descents};
 pub use view::{alternate_hint, alternate_hint_for_room, launch_row_steer, panel, pending_label, row_key};
 
 use crate::send_failed::{self, SendFailedHost, Sent, State as SendState};
@@ -84,6 +86,10 @@ pub trait QueueHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
 
     /// Whether the app is running against an offline fixture (mutates locally without a server).
     fn is_fixture(&self) -> bool {
+        false
+    }
+    /// A story holds a fixture's reply to show a change while the server has not answered it.
+    fn hold_queue_replies(&self) -> bool {
         false
     }
     /// Whether this window may mutate live server state (live + `allow_send` + no storybook stage).
@@ -352,16 +358,19 @@ pub fn steer_queued(host: &mut dyn QueueHost, session: &str, id: &str) {
     queue_op(host, session, Operation::Steer { id: id.to_owned() });
 }
 
-/// Moves a pending steer back to the queue (its menu's Move to queue).
-pub fn queue_pending(host: &mut dyn QueueHost, session: &str, id: &str) {
+/// Moves a pending steer back to the queue (its menu's Move to queue). The tray row and the
+/// departing bubble share this commit, so `tx` can fly the face down as the tray opens.
+pub fn queue_pending(host: &mut dyn QueueHost, session: &str, id: &str, tx: &mut Tx) {
     queue_op(host, session, Operation::Requeue { id: id.to_owned() });
+    transfer::flush(host, tx);
 }
 
 /// Removes a queued prompt.
-pub fn withdraw(host: &mut dyn QueueHost, session: &str, id: &str) {
+pub fn withdraw(host: &mut dyn QueueHost, session: &str, id: &str, tx: &mut Tx) {
     let queued = host.inboxes().get(session).is_some_and(|i| i.queued().any(|i| i.id == id));
     let id = id.to_owned();
     queue_op(host, session, if queued { Operation::Remove { id } } else { Operation::Delete { id } });
+    transfer::flush(host, tx);
 }
 
 /// Withdraws a queued prompt into the composer, after anything already typed there, once the
@@ -435,7 +444,7 @@ pub fn step_queue(host: &mut dyn QueueHost, session: &str, event: Event) {
 
 /// `Incoming::Settled` for a queue change of `session`. A change the server took shows at
 /// once, as its event will say; one it refused says why (none when it was never sent).
-pub fn queue_settled(host: &mut dyn QueueHost, session: &str, attempt: u32, result: Result<(), Option<WireError>>) {
+pub fn queue_settled(host: &mut dyn QueueHost, session: &str, attempt: u32, result: Result<(), Option<WireError>>, tx: Option<&mut Tx>) {
     let (attempt, now) = (Attempt(attempt), host.clock());
     let Some((a, active)) = host.queue_ops().get(session).and_then(|q| q.running()).map(|(a, o)| (a, o.clone())) else { return };
     if a != attempt {
@@ -482,14 +491,29 @@ pub fn queue_settled(host: &mut dyn QueueHost, session: &str, attempt: u32, resu
             host.on_steered(session, id);
         }
         host.on_peer_touch();
-        return step_queue(host, session, Event::Succeeded { attempt, now });
+        step_queue(host, session, Event::Succeeded { attempt, now });
+        after_settle(host, session, tx);
+        return;
     }
     run::rollback_optimistic_op(host, session, &active, false);
     step_queue(host, session, Event::Failed { attempt, hidden: Vec::new(), why: why.flatten(), now });
+    after_settle(host, session, tx);
+}
+
+/// A reply landed: a moved row that no longer stands as the move left it drops its face, and a
+/// Requeue this reply admitted may now fly.
+fn after_settle(host: &mut dyn QueueHost, session: &str, tx: Option<&mut Tx>) {
+    transfer::reconcile(host, session);
+    if let Some(tx) = tx {
+        transfer::flush(host, tx);
+    }
 }
 
 /// Each frame: confirmed rows' hiding expires and a change past its bound ends as it got.
 pub fn poll_timers(host: &mut dyn QueueHost, tx: &mut Tx) -> bool {
+    // Faces that landed since last frame drop their transfer face; one whose admission commit
+    // passed without a `Tx` (too late to launch now) settles in place.
+    let mut changed = transfer::settle(host) | transfer::expire(host);
     let now = host.clock();
     let due: Vec<String> = host
         .queue_ops()
@@ -497,7 +521,7 @@ pub fn poll_timers(host: &mut dyn QueueHost, tx: &mut Tx) -> bool {
         .filter(|(_, q)| q.due().is_some_and(|d| now + 1e-9 >= d))
         .map(|(s, _)| s.clone())
         .collect();
-    let changed = !due.is_empty();
+    changed |= !due.is_empty();
     for session in due {
         let running = host.queue_ops().get(&session).and_then(|q| q.running()).map(|(a, o)| (a, o.clone()));
         let (stage, hidden) = match &running {
@@ -512,12 +536,13 @@ pub fn poll_timers(host: &mut dyn QueueHost, tx: &mut Tx) -> bool {
             && host.queue_ops().get(&session).and_then(|q| q.running()).is_none_or(|(a, _)| a != attempt)
         {
             run::rollback_optimistic_op(host, &session, &op, false);
+            transfer::reconcile(host, &session);
         }
     }
     if let Some(next) = host.queue_ops().values().filter_map(machine::Queue::due).reduce(f64::min) {
         tx.wake_after(std::time::Duration::from_secs_f64((next - now).max(0.0)));
     }
-    changed
+    changed | transfer::flush(host, tx)
 }
 
 /// `session.inbox.*` in the server's copy (`App::apply_shared`): a delivered prompt joins
@@ -587,7 +612,7 @@ fn finish_inbox(host: &mut dyn QueueHost, sid: &str, change: InboxChange) -> boo
             t.messages.push(Message::Notice(n));
         }
     }
-    match change {
+    let changed = match change {
         InboxChange::None => notices,
         InboxChange::Changed => true,
         InboxChange::Delivered(item) => {
@@ -601,7 +626,10 @@ fn finish_inbox(host: &mut dyn QueueHost, sid: &str, change: InboxChange) -> boo
             }
             true
         }
-    }
+    };
+    // A face in the air whose row the server delivered or withdrew lands locally instead.
+    transfer::reconcile(host, sid);
+    changed
 }
 
 /// After `apply_inbox`, in each window: its own sends the event admits or delivers.
@@ -617,6 +645,16 @@ pub fn inbox_landed(host: &mut dyn QueueHost, ty: &str, data: &serde_json::Value
             || (ty == "session.inbox.enqueued"
                 && data["item"]["type"] == "user"
                 && Delivery::parse(&data["item"]["delivery"]) == Some(Delivery::Queue)));
+    // The server's own word that the prompt is queued is authoritative for an optimistic
+    // Requeue: it confirms the pose and ends the waiting change, so a late or lost ticket
+    // reply can't roll it back afterwards.
+    if queued_now
+        && let Some((attempt, Operation::Requeue { id: qid })) = host.queue_ops().get(sid).and_then(|q| q.running()).map(|(a, o)| (a, o.clone()))
+        && qid == id
+    {
+        let now = host.clock();
+        step_queue(host, sid, Event::Succeeded { attempt, now });
+    }
     sync_queue(host, sid, queued_now.then(|| id.to_owned()));
     admitted || queued_now
 }
@@ -648,6 +686,10 @@ pub fn inbox_listed(host: &mut dyn QueueHost, sid: &str, rows: &[serde_json::Val
         if let Some((_, Operation::Steer { id })) = &inflight {
             inbox.set_delivery(id, Delivery::Steer);
         }
+        // A Requeue the server has not echoed yet keeps its optimistic tray pose across a list.
+        if let Some((_, Operation::Requeue { id })) = &inflight {
+            inbox.set_delivery(id, Delivery::Queue);
+        }
         if let Some(item) = keep_steer_edit {
             inbox.upsert(item);
         }
@@ -669,6 +711,7 @@ pub fn inbox_listed(host: &mut dyn QueueHost, sid: &str, rows: &[serde_json::Val
         send_failed::judge_sends_by_inbox(sf, sid, &ids);
         send_failed::check_sends(sf);
     }
+    transfer::reconcile(host, sid);
     sync_queue(host, sid, None);
 }
 

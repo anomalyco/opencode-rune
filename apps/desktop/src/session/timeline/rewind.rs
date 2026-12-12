@@ -173,12 +173,12 @@ impl RewindHost for App {
         }
     }
 
-    fn queue_pending(&mut self, session: &str, message_id: &str) {
-        App::queue_pending(self, session, message_id);
+    fn queue_pending(&mut self, session: &str, message_id: &str, tx: &mut Tx) {
+        App::queue_pending(self, session, message_id, tx);
     }
 
-    fn withdraw_pending(&mut self, session: &str, message_id: &str) {
-        App::withdraw(self, session, message_id);
+    fn withdraw_pending(&mut self, session: &str, message_id: &str, tx: &mut Tx) {
+        App::withdraw(self, session, message_id, tx);
     }
 
     fn fork_from_message(&mut self, session: &str, message_id: &str, tx: &mut Tx) {
