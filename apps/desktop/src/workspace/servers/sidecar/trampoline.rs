@@ -11,26 +11,40 @@
 //!
 //! Passing `CREATE_NEW_PROCESS_GROUP`, `CREATE_BREAKAWAY_FROM_JOB`, or `DETACHED_PROCESS` alone
 //! does not break Task Manager's parent-PID ancestry walk while the parent process is still alive.
-//! Instead, `opencode-desktop.exe` spawns a short-lived copy of itself with [`FLAG`]; the helper
-//! spawns the server with [`spawn_command_detached`], reports `OK <pid>` over stdout, waits for
-//! the parent to open a process handle to `<pid>` (eliminating any PID-reuse or early-exit race)
-//! by blocking until stdin closes, and immediately exits. Once the trampoline process exits, the
-//! server's `InheritedFromUniqueProcessId` points to a dead PID, so Task Manager cleanly leaves
-//! `opencode-cli.exe` and its MCP children under Background processes instead of grouping them
-//! under `OpenCode (Rune)` — with no PPID spoofing or EDR-triggering APIs.
+//! Instead, `opencode-desktop.exe` spawns a short-lived copy of itself with [`FLAG`] using a
+//! bounded two-phase single-owner protocol:
 //!
-//! This module is pure `std` so `apps/desktop-thin` mounts it directly and handles [`FLAG`] in
-//! ~2–4 ms before ever calling `LoadLibraryW("opencode-desktop.dll")`.
-
-#![forbid(unsafe_code)]
+//! 1. **Pre-launch gate:** the helper waits (bounded) on its `stdin` pipe for [`START_TOKEN`]
+//!    (`b'G'`) before spawning anything, preventing external or accidental `--spawn-detached`
+//!    invocations from launching arbitrary commands.
+//! 2. **Handle hygiene:** before spawning the server, the helper clears `HANDLE_FLAG_INHERIT` on
+//!    its `stdin` and `stdout` control pipes so the server only inherits `stderr` and can never
+//!    hold the handshake pipes open.
+//! 3. **Ownership transfer:** the helper spawns the server with [`spawn_command_detached`],
+//!    writes `OK <pid>\n` over `stdout`, and holds the child handle open (preventing PID reuse or
+//!    early-exit races) while waiting (bounded) on `stdin` for [`ACK_TOKEN`] (`b'K'`). Once
+//!    acknowledged, the helper drops the handle and exits `0`, leaving the server's
+//!    `InheritedFromUniqueProcessId` pointing to a dead PID. On [`ABORT_TOKEN`] (`b'A'`), broken
+//!    pipe, or timeout, the helper terminates the child before exiting so no untracked duplicate
+//!    server is ever left behind.
+//!
+//! This module uses only `std` + three `kernel32` calls so `apps/desktop-thin` mounts it directly
+//! with zero crate dependencies and exits before calling `LoadLibraryW("opencode-desktop.dll")`.
 
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command, Stdio};
+use std::time::Duration;
 
 /// Internal argv[1] sentinel triggering the short-lived Windows detached-spawn trampoline.
 pub(crate) const FLAG: &str = "--spawn-detached";
+/// Pre-launch gate byte written by the parent on stdin before the trampoline may spawn.
+pub(crate) const START_TOKEN: u8 = b'G';
+/// Post-spawn ownership acknowledgement written by the parent after `OpenProcess(pid)` succeeds.
+pub(crate) const ACK_TOKEN: u8 = b'K';
+/// Post-spawn abort signal written by the parent if ownership transfer fails; trampoline kills child.
+pub(crate) const ABORT_TOKEN: u8 = b'A';
 
 /// Hidden console so no window flashes while preserving `AttachConsole(pid)` +
 /// `GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid)` graceful shutdown in `process.rs`.
@@ -42,26 +56,28 @@ const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 /// Detaches the server from any Windows Job Object wrapping the desktop app when the job allows
 /// breakaway (`JOB_OBJECT_LIMIT_BREAKAWAY_OK`).
 const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-/// Returned by `CreateProcess` when a wrapping Job Object disallows `CREATE_BREAKAWAY_FROM_JOB`.
-const ERROR_ACCESS_DENIED: i32 = 5;
 /// Byte cap for the single-line error message returned to the parent over stdout.
 const MAX_ERR_MSG_BYTES: usize = 512;
+/// Bounded wait for each control-byte phase on `stdin`.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Poll interval while waiting on `PeekNamedPipe` for a parent control byte.
+const POLL_INTERVAL: Duration = Duration::from_millis(2);
+/// Bounded wait after terminating an unacknowledged child on abort.
+const ABORT_KILL_WAIT_MS: u32 = 500;
 
 /// Spawns `cmd` detached with a hidden console and its own process group, attempting
-/// `CREATE_BREAKAWAY_FROM_JOB` first and falling back cleanly on `ERROR_ACCESS_DENIED` (matching
-/// `features/updater/src/windows.rs`).
+/// `CREATE_BREAKAWAY_FROM_JOB` first and retrying without it on any spawn error (matching
+/// `features/updater/src/windows.rs`, since Job Object / sandbox configurations can reject
+/// breakaway).
 pub(crate) fn spawn_command_detached(cmd: &mut Command) -> io::Result<Child> {
     let base = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
-    match cmd.creation_flags(base | CREATE_BREAKAWAY_FROM_JOB).spawn() {
-        Ok(child) => Ok(child),
-        Err(err) if err.raw_os_error() == Some(ERROR_ACCESS_DENIED) => cmd.creation_flags(base).spawn(),
-        Err(err) => Err(err),
-    }
+    cmd.creation_flags(base | CREATE_BREAKAWAY_FROM_JOB)
+        .spawn()
+        .or_else(|_| cmd.creation_flags(base).spawn())
 }
 
-/// If `argv[1]` equals [`FLAG`], spawns `argv[2]` with the remaining arguments detached, performs
-/// the `OK <pid>` / stdin-close handshake (or writes `ERR <code> <msg>`), and exits the process.
-/// Returns immediately when not invoked in trampoline mode.
+/// If `argv[1]` equals [`FLAG`], runs the bounded two-phase detached-spawn handshake and exits
+/// the process. Returns immediately when not invoked in trampoline mode.
 pub(crate) fn run_if_asked() {
     let mut args = std::env::args_os();
     let _exe = args.next();
@@ -72,6 +88,11 @@ pub(crate) fn run_if_asked() {
 }
 
 fn run_trampoline(mut args: impl Iterator<Item = OsString>) -> i32 {
+    if win_pipe::read_control_byte(HANDSHAKE_TIMEOUT) != Some(START_TOKEN) {
+        return 2;
+    }
+    win_pipe::prevent_control_pipe_inheritance();
+
     let Some(program) = args.next() else {
         write_err(0, "missing target program");
         return 1;
@@ -83,21 +104,31 @@ fn run_trampoline(mut args: impl Iterator<Item = OsString>) -> i32 {
         .stderr(Stdio::inherit());
 
     match spawn_command_detached(&mut cmd) {
-        Ok(child) => {
+        Ok(mut child) => {
             let pid = child.id();
             let wrote = {
                 let mut out = io::stdout().lock();
                 writeln!(out, "OK {pid}").and_then(|()| out.flush())
             };
             if wrote.is_ok() {
-                // Keep `child` (its OS process handle) open until the parent finishes
-                // `OpenProcess(pid)` and closes our stdin pipe, preventing any PID-reuse or
-                // early-exit race between spawn and parent handle acquisition.
-                let mut byte = [0u8; 1];
-                let _ = io::stdin().read(&mut byte).ok();
+                match win_pipe::read_control_byte(HANDSHAKE_TIMEOUT) {
+                    Some(ACK_TOKEN) => {
+                        drop(child);
+                        return 0;
+                    }
+                    Some(ABORT_TOKEN) => {
+                        let _ = child.kill().ok();
+                        win_pipe::wait_bounded(&child, ABORT_KILL_WAIT_MS);
+                        drop(child);
+                        return 3;
+                    }
+                    Some(_) | None => {}
+                }
             }
+            let _ = child.kill().ok();
+            win_pipe::wait_bounded(&child, ABORT_KILL_WAIT_MS);
             drop(child);
-            0
+            1
         }
         Err(err) => {
             let code = err.raw_os_error().unwrap_or(0);
@@ -125,4 +156,94 @@ fn sanitize_single_line(text: &str, max_bytes: usize) -> String {
         out.push(mapped);
     }
     out
+}
+
+#[allow(unsafe_code)]
+mod win_pipe {
+    use std::ffi::c_void;
+    use std::io::{self, Read};
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+    use std::time::{Duration, Instant};
+
+    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(which: u32) -> *mut c_void;
+        fn SetHandleInformation(handle: *mut c_void, mask: u32, flags: u32) -> i32;
+        fn PeekNamedPipe(
+            pipe: *mut c_void,
+            buf: *mut c_void,
+            size: u32,
+            bytes_read: *mut u32,
+            total_avail: *mut u32,
+            bytes_left: *mut u32,
+        ) -> i32;
+        fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
+    }
+
+    fn std_handle(which: u32) -> Option<*mut c_void> {
+        // SAFETY: `GetStdHandle` reads this process's own standard handle table.
+        let handle = unsafe { GetStdHandle(which) };
+        if handle.is_null() || handle == std::ptr::without_provenance_mut(usize::MAX) {
+            None
+        } else {
+            Some(handle)
+        }
+    }
+
+    /// Clears `HANDLE_FLAG_INHERIT` on `stdin` and `stdout` before spawning the server so
+    /// Rust's `bInheritHandles = TRUE` spawn passes only `stderr` to `opencode-cli.exe`.
+    pub(super) fn prevent_control_pipe_inheritance() {
+        for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE] {
+            if let Some(handle) = std_handle(which) {
+                // SAFETY: `handle` is a valid standard handle owned by this process.
+                let _ = unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+            }
+        }
+    }
+
+    /// Polls `STD_INPUT_HANDLE` as a pipe up to `timeout` and reads a single control byte.
+    /// Returns `None` immediately on broken pipe or non-pipe handles, or when `timeout` expires.
+    pub(super) fn read_control_byte(timeout: Duration) -> Option<u8> {
+        let handle = std_handle(STD_INPUT_HANDLE)?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            let mut avail: u32 = 0;
+            // SAFETY: `handle` is this process's stdin handle; `PeekNamedPipe` writes only to `avail`.
+            let ok = unsafe {
+                PeekNamedPipe(
+                    handle,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    &raw mut avail,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return None;
+            }
+            if avail > 0 {
+                let mut byte = [0u8; 1];
+                return match io::stdin().read(&mut byte) {
+                    Ok(1) => Some(byte[0]),
+                    _ => None,
+                };
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            std::thread::sleep(remaining.min(super::POLL_INTERVAL));
+        }
+    }
+
+    pub(super) fn wait_bounded(child: &Child, millis: u32) {
+        // SAFETY: `child.as_raw_handle()` is a valid process handle owned by `child`.
+        let _ = unsafe { WaitForSingleObject(child.as_raw_handle(), millis) };
+    }
 }

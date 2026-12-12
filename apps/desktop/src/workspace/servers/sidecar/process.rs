@@ -79,9 +79,9 @@ pub(super) fn spawn_detached(
     {
         match win::spawn_via_trampoline(program, args, env) {
             Ok(child) => return Ok(child),
-            Err(win::TrampolineError::Target(err)) => return Err(err),
-            Err(win::TrampolineError::Helper(reason)) => {
-                eprintln!("opencode-rune: detached trampoline failed ({reason}); falling back to direct spawn");
+            Err(win::TrampolineError::Fail(err)) => return Err(err),
+            Err(win::TrampolineError::Fallback(reason)) => {
+                eprintln!("opencode-rune: detached trampoline unavailable ({reason}); falling back to direct spawn");
             }
         }
     }
@@ -147,18 +147,7 @@ pub(super) fn is_alive(pid: u32) -> bool {
     }
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
-        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
-        // SAFETY: opens a synchronize handle for `pid`, polls with zero timeout, and closes it.
-        unsafe {
-            let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
-            if handle.is_null() {
-                return false;
-            }
-            let done = WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
-            CloseHandle(handle);
-            !done
-        }
+        win::is_alive(pid)
     }
 }
 
@@ -207,19 +196,20 @@ pub(super) fn terminate_force(pid: u32) {
 #[allow(unsafe_code)]
 mod win {
     use std::collections::BTreeMap;
-    use std::io::{self, BufRead, BufReader, Read};
+    use std::io::{self, Read, Write};
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::os::windows::process::{CommandExt, ExitStatusExt};
     use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
-    use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Console::{
         AttachConsole, CTRL_BREAK_EVENT, FreeConsole, GenerateConsoleCtrlEvent,
         GetConsoleProcessList, GetConsoleWindow, SetConsoleCtrlHandler,
     };
+    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcessId, GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
         PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
@@ -229,17 +219,29 @@ mod win {
     };
     use windows_sys::core::BOOL;
 
+    use super::super::trampoline::{ABORT_TOKEN, ACK_TOKEN, FLAG, START_TOKEN};
     use super::{DetachedChild, DetachedInner};
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const TRAMPOLINE_MAX_LINE_BYTES: u64 = 4096;
+    const TRAMPOLINE_MAX_LINE_BYTES: usize = 4096;
+    const TRAMPOLINE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+    const TRAMPOLINE_POLL_MS: u32 = 2;
     const TRAMPOLINE_EXIT_TIMEOUT_MS: u32 = 500;
+    const TRAMPOLINE_KILL_WAIT_MS: u32 = 500;
 
     pub(super) enum TrampolineError {
-        /// The trampoline ran cleanly, but launching the target server command itself failed.
-        Target(io::Error),
-        /// Launching or handshaking with the trampoline helper failed; caller falls back to direct spawn.
-        Helper(String),
+        /// Safe to fall back to `spawn_direct`: the target server demonstrably never started.
+        Fallback(String),
+        /// Do NOT fall back to `spawn_direct`: either the target command itself failed to launch
+        /// or ownership handoff failed after the target may already have started.
+        Fail(io::Error),
+    }
+
+    enum LineOutcome {
+        Line(String),
+        EmptyEof,
+        Malformed(String),
+        TimedOut,
     }
 
     pub(super) fn spawn_via_trampoline(
@@ -247,9 +249,9 @@ mod win {
         args: &[String],
         env: &BTreeMap<String, String>,
     ) -> Result<DetachedChild, TrampolineError> {
-        let exe = std::env::current_exe().map_err(|e| TrampolineError::Helper(format!("current_exe: {e}")))?;
+        let exe = std::env::current_exe().map_err(|e| TrampolineError::Fallback(format!("current_exe: {e}")))?;
         let mut cmd = Command::new(exe);
-        cmd.arg(super::super::trampoline::FLAG)
+        cmd.arg(FLAG)
             .arg(program)
             .args(args)
             .stdin(Stdio::piped())
@@ -264,40 +266,71 @@ mod win {
         {
             cmd.current_dir(home);
         }
-        let mut trampoline = cmd.spawn().map_err(|e| TrampolineError::Helper(format!("spawn helper: {e}")))?;
-        let stdin = trampoline.stdin.take();
+        let mut trampoline = cmd.spawn().map_err(|e| TrampolineError::Fallback(format!("spawn helper: {e}")))?;
+        let mut stdin = trampoline.stdin.take();
         let stderr = trampoline.stderr.take();
-        let Some(raw_stdout) = trampoline.stdout.take() else {
-            finish_trampoline(stdin, None, &mut trampoline);
-            return Err(TrampolineError::Helper("missing helper stdout pipe".into()));
+        let Some(mut stdout) = trampoline.stdout.take() else {
+            finish_trampoline(stdin, None, &mut trampoline, None);
+            return Err(TrampolineError::Fallback("missing helper stdout pipe".into()));
         };
-        let mut stdout = BufReader::new(raw_stdout.take(TRAMPOLINE_MAX_LINE_BYTES));
-        let mut line = String::new();
-        if let Err(err) = stdout.read_line(&mut line) {
-            finish_trampoline(stdin, Some(stdout), &mut trampoline);
-            return Err(TrampolineError::Helper(format!("read helper response: {err}")));
+
+        // Release the helper's pre-launch gate before reading its single-line response.
+        let gate_ok = stdin
+            .as_mut()
+            .is_some_and(|pipe| pipe.write_all(&[START_TOKEN]).and_then(|()| pipe.flush()).is_ok());
+        if !gate_ok {
+            finish_trampoline(stdin, Some(stdout), &mut trampoline, None);
+            return Err(TrampolineError::Fallback("failed to send helper start token".into()));
         }
 
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if let Some(rest) = trimmed.strip_prefix("OK ") {
+        let deadline = Instant::now() + TRAMPOLINE_HANDSHAKE_TIMEOUT;
+        let line = match read_line_bounded(&mut stdout, &trampoline, deadline) {
+            LineOutcome::Line(line) => line,
+            LineOutcome::EmptyEof => {
+                finish_trampoline(stdin, Some(stdout), &mut trampoline, None);
+                return Err(TrampolineError::Fallback("helper exited without response".into()));
+            }
+            LineOutcome::Malformed(reason) => {
+                finish_trampoline(stdin, Some(stdout), &mut trampoline, Some(ABORT_TOKEN));
+                return Err(TrampolineError::Fail(io::Error::other(reason)));
+            }
+            LineOutcome::TimedOut => {
+                finish_trampoline(stdin, Some(stdout), &mut trampoline, Some(ABORT_TOKEN));
+                return Err(TrampolineError::Fail(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out waiting for detached spawn helper",
+                )));
+            }
+        };
+
+        if let Some(rest) = line.strip_prefix("OK ") {
             let Ok(pid) = rest.trim().parse::<u32>() else {
-                finish_trampoline(stdin, Some(stdout), &mut trampoline);
-                return Err(TrampolineError::Helper(format!("invalid pid in response: {trimmed:?}")));
+                finish_trampoline(stdin, Some(stdout), &mut trampoline, Some(ABORT_TOKEN));
+                return Err(TrampolineError::Fail(io::Error::other(format!(
+                    "invalid pid in helper response: {line:?}"
+                ))));
             };
             if pid == 0 {
-                finish_trampoline(stdin, Some(stdout), &mut trampoline);
-                return Err(TrampolineError::Helper("helper reported pid 0".into()));
+                finish_trampoline(stdin, Some(stdout), &mut trampoline, Some(ABORT_TOKEN));
+                return Err(TrampolineError::Fail(io::Error::other("helper reported pid 0")));
             }
             // Acquire a handle to the grandchild while the trampoline still holds its own handle
-            // open, eliminating any PID-reuse or early-exit race before releasing the trampoline.
-            let opened = open_grandchild(pid);
-            finish_trampoline(stdin, Some(stdout), &mut trampoline);
-            let handle = opened.map_err(|e| TrampolineError::Helper(format!("OpenProcess({pid}): {e}")))?;
-            return Ok(DetachedChild { pid, stderr, inner: DetachedInner::Grandchild(handle) });
+            // open; send `ACK_TOKEN` on success or `ABORT_TOKEN` on failure so the trampoline
+            // kills an unowned child instead of leaving an untracked duplicate server behind.
+            return match open_process_handle(pid, PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION) {
+                Ok(handle) => {
+                    finish_trampoline(stdin, Some(stdout), &mut trampoline, Some(ACK_TOKEN));
+                    Ok(DetachedChild { pid, stderr, inner: DetachedInner::Grandchild(handle) })
+                }
+                Err(err) => {
+                    finish_trampoline(stdin, Some(stdout), &mut trampoline, Some(ABORT_TOKEN));
+                    Err(TrampolineError::Fail(err))
+                }
+            };
         }
 
-        if let Some(rest) = trimmed.strip_prefix("ERR ") {
-            finish_trampoline(stdin, Some(stdout), &mut trampoline);
+        if let Some(rest) = line.strip_prefix("ERR ") {
+            finish_trampoline(stdin, Some(stdout), &mut trampoline, None);
             let (code_str, msg) = rest.split_once(' ').unwrap_or((rest, ""));
             let code = code_str.parse::<i32>().unwrap_or(0);
             let err = if code != 0 {
@@ -306,17 +339,93 @@ mod win {
                 let text = if msg.is_empty() { "failed to spawn background service" } else { msg };
                 io::Error::other(text)
             };
-            return Err(TrampolineError::Target(err));
+            return Err(TrampolineError::Fail(err));
         }
 
-        finish_trampoline(stdin, Some(stdout), &mut trampoline);
-        Err(TrampolineError::Helper(format!("unexpected helper response: {trimmed:?}")))
+        finish_trampoline(stdin, Some(stdout), &mut trampoline, Some(ABORT_TOKEN));
+        Err(TrampolineError::Fail(io::Error::other(format!("unexpected helper response: {line:?}"))))
     }
 
-    fn open_grandchild(pid: u32) -> io::Result<OwnedHandle> {
-        // SAFETY: opens a non-inheritable handle to `pid` with synchronize and limited query
-        // rights; non-null handles are wrapped immediately in `OwnedHandle`.
-        let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    fn read_line_bounded(stdout: &mut ChildStdout, trampoline: &Child, deadline: Instant) -> LineOutcome {
+        let pipe = stdout.as_raw_handle();
+        let proc_handle = trampoline.as_raw_handle();
+        let mut buf = Vec::with_capacity(64);
+        loop {
+            let mut avail: u32 = 0;
+            // SAFETY: `pipe` is the live read end of `stdout`; `PeekNamedPipe` writes only to `avail`.
+            let ok = unsafe {
+                PeekNamedPipe(
+                    pipe,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    &raw mut avail,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return if buf.is_empty() {
+                    LineOutcome::EmptyEof
+                } else {
+                    LineOutcome::Malformed(format!(
+                        "incomplete helper response without newline: {:?}",
+                        String::from_utf8_lossy(&buf)
+                    ))
+                };
+            }
+            if avail > 0 {
+                let room = TRAMPOLINE_MAX_LINE_BYTES.saturating_sub(buf.len());
+                if room == 0 {
+                    return LineOutcome::Malformed("helper response exceeded 4096 bytes without newline".into());
+                }
+                let want = (avail as usize).min(room).min(256);
+                let mut chunk = [0u8; 256];
+                match stdout.read(&mut chunk[..want]) {
+                    Ok(0) => {
+                        return if buf.is_empty() {
+                            LineOutcome::EmptyEof
+                        } else {
+                            LineOutcome::Malformed(format!(
+                                "incomplete helper response without newline: {:?}",
+                                String::from_utf8_lossy(&buf)
+                            ))
+                        };
+                    }
+                    Ok(n) => {
+                        let slice = &chunk[..n];
+                        if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+                            buf.extend_from_slice(&slice[..nl]);
+                            if buf.last() == Some(&b'\r') {
+                                buf.pop();
+                            }
+                            return LineOutcome::Line(String::from_utf8_lossy(&buf).into_owned());
+                        }
+                        buf.extend_from_slice(slice);
+                        if buf.len() >= TRAMPOLINE_MAX_LINE_BYTES {
+                            return LineOutcome::Malformed(
+                                "helper response exceeded 4096 bytes without newline".into(),
+                            );
+                        }
+                        continue;
+                    }
+                    Err(err) => return LineOutcome::Malformed(format!("read helper stdout: {err}")),
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return LineOutcome::TimedOut;
+            }
+            let wait_ms = (remaining.as_millis().min(u128::from(TRAMPOLINE_POLL_MS)) as u32).max(1);
+            // SAFETY: `proc_handle` is a valid process handle owned by `trampoline`; waiting on it
+            // wakes immediately if the helper exits while capping each poll slice to `TRAMPOLINE_POLL_MS`.
+            let _ = unsafe { WaitForSingleObject(proc_handle, wait_ms) };
+        }
+    }
+
+    fn open_process_handle(pid: u32, access: u32) -> io::Result<OwnedHandle> {
+        // SAFETY: opens a non-inheritable handle to `pid` with `access`; non-null handles are
+        // wrapped immediately in `OwnedHandle`.
+        let raw = unsafe { OpenProcess(access, 0, pid) };
         if raw.is_null() {
             return Err(io::Error::last_os_error());
         }
@@ -325,18 +434,34 @@ mod win {
     }
 
     fn finish_trampoline(
-        stdin: Option<ChildStdin>,
-        stdout: Option<BufReader<io::Take<ChildStdout>>>,
+        mut stdin: Option<ChildStdin>,
+        stdout: Option<ChildStdout>,
         trampoline: &mut Child,
+        signal: Option<u8>,
     ) {
+        if let (Some(byte), Some(pipe)) = (signal, stdin.as_mut())
+            && pipe.write_all(&[byte]).is_ok()
+        {
+            let _ = pipe.flush().ok();
+        }
         drop(stdin);
         drop(stdout);
-        // SAFETY: `trampoline.as_raw_handle()` is a valid process handle owned by `trampoline`.
-        let waited = unsafe { WaitForSingleObject(trampoline.as_raw_handle(), TRAMPOLINE_EXIT_TIMEOUT_MS) };
-        if waited != WAIT_OBJECT_0 {
-            let _ = trampoline.kill().ok();
+        let raw = trampoline.as_raw_handle();
+        // SAFETY: `raw` is a valid process handle owned by `trampoline`.
+        if unsafe { WaitForSingleObject(raw, TRAMPOLINE_EXIT_TIMEOUT_MS) } == WAIT_OBJECT_0 {
+            return;
         }
-        let _ = trampoline.wait().ok();
+        let _ = trampoline.kill().ok();
+        // SAFETY: bounded post-kill wait so `finish_trampoline` can never block indefinitely.
+        let _ = unsafe { WaitForSingleObject(raw, TRAMPOLINE_KILL_WAIT_MS) };
+    }
+
+    pub(super) fn is_alive(pid: u32) -> bool {
+        let Ok(handle) = open_process_handle(pid, PROCESS_SYNCHRONIZE) else {
+            return false;
+        };
+        // SAFETY: `handle` is a live synchronize handle opened for `pid`.
+        unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) != WAIT_OBJECT_0 }
     }
 
     pub(super) fn try_wait_handle(handle: &OwnedHandle) -> io::Result<Option<ExitStatus>> {
@@ -555,13 +680,9 @@ mod win {
         if pid == unsafe { GetCurrentProcessId() } {
             return;
         }
-        // SAFETY: opens the target PID with terminate rights, requests termination, and closes handle.
-        unsafe {
-            let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
-            if !handle.is_null() {
-                TerminateProcess(handle, 1);
-                CloseHandle(handle);
-            }
+        if let Ok(handle) = open_process_handle(pid, PROCESS_TERMINATE) {
+            // SAFETY: `handle` is a live process handle opened with `PROCESS_TERMINATE`.
+            let _ = unsafe { TerminateProcess(handle.as_raw_handle(), 1) };
         }
     }
 }
