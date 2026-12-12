@@ -271,6 +271,27 @@ pub fn peek<'a, K: Hash + Eq, V>(state: &'a WriteBehindState<K, V>, key: &K) -> 
     }
 }
 
+/// Visits every queued or in-flight `(key, value)` entry in `state` (latest value last).
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn visit_entries<K, V>(state: &WriteBehindState<K, V>, mut f: impl FnMut(&K, &V)) {
+    match state {
+        WriteBehindState::Scheduled(s) => {
+            for (k, v) in &s.pending {
+                f(k, v);
+            }
+        }
+        WriteBehindState::Flushing(fl) => {
+            for (k, v) in &fl.in_flight {
+                f(k, v);
+            }
+            for (k, v) in &fl.queued {
+                f(k, v);
+            }
+        }
+        WriteBehindState::Idle | WriteBehindState::Closed => {}
+    }
+}
+
 /// Visits every queued or in-flight value currently buffered in `state`.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub fn visit_values<K, V>(state: &WriteBehindState<K, V>, mut f: impl FnMut(&V)) {

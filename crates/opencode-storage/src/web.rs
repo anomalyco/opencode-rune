@@ -25,10 +25,10 @@ use wasm_bindgen::prelude::*;
 
 use self::coalesce::{
     DocValue, StateKey, StateValue, TaggedValue, caches_event, docs_event, flush_all,
-    flush_docs_for_outbox, has_any_pending, load_state, ls_set_classified, previews_event,
-    state_event, windows_event,
+    flush_docs_for_outbox, has_any_pending, load_docs, load_state, ls_set_classified,
+    previews_event, replay_draft_journal, state_event, unpack_tagged, windows_event,
 };
-use self::idb::{Idb, QueuedIdb, collect, get, load_docs, open_idb, put_blob_with_meta, unpack_tagged};
+use self::idb::{Idb, QueuedIdb, collect, get, open_idb, put_blob_with_meta};
 use crate::cache::DocsIndex;
 use crate::machine::draft_gc::{self, DraftGcEffect, DraftGcEvent, DraftGcState, STARTUP_COLLECT_DELAY_MS};
 use crate::machine::write_behind::{self as wb, WriteBehindEvent, WriteBehindState};
@@ -65,6 +65,7 @@ pub(crate) struct Web {
     gc: DraftGcState,
     /// In-memory mirror of recently touched blobs (persisted in IDB `"blobs"` under `"meta:<id>"`).
     pub(crate) touched: HashMap<String, i64>,
+    pub(super) docs_index_waiters: Vec<crate::Loaded>,
     pub(crate) cache: Arc<std::sync::Mutex<crate::cache::Cache>>,
 }
 
@@ -222,6 +223,11 @@ impl Storage {
         for (name, rows) in rows {
             cache.state.insert(name, crate::cache::Namespace::Loaded { rows, revision: 1 });
         }
+        let active_set = match &active_windows {
+            ActiveWindows::Active(s) => Some(s),
+            ActiveWindows::Empty => None,
+        };
+        let replayed_docs = replay_draft_journal(ls.as_ref(), active_set, &mut cache);
         let cache = Arc::new(std::sync::Mutex::new(cache));
         let mut seq = Seq::default();
         let (gc, gc_effects) = draft_gc::initial(&mut seq, now_ms(), STARTUP_COLLECT_DELAY_MS);
@@ -237,8 +243,13 @@ impl Storage {
             caches: WriteBehindState::Idle,
             gc,
             touched: HashMap::new(),
+            docs_index_waiters: Vec::new(),
             cache: cache.clone(),
         }));
+        crate::outbox::web::attach_web(&web);
+        for (key, value, seq) in replayed_docs {
+            docs_event(&web, WriteBehindEvent::Set { key, value: (value, seq) });
+        }
         open_idb(&web);
         gc_run(&web, gc_effects.into_iter().collect());
         report.micros = (js_sys::Date::now() - start) * 1000.0;
@@ -258,6 +269,25 @@ impl Backend {
         }
     }
 
+    pub(crate) fn on_docs_index_ready(&self, wake: crate::Loaded) {
+        let Some(web) = &self.web else {
+            wake();
+            return;
+        };
+        let ready = {
+            let mut w = web.borrow_mut();
+            if lock_cache(&w.cache).docs_index == DocsIndex::Ready {
+                true
+            } else {
+                w.docs_index_waiters.push(wake);
+                return;
+            }
+        };
+        if ready {
+            wake();
+        }
+    }
+
     pub(crate) fn flush(&self, reason: FlushReason, _deadline: std::time::Duration) -> FlushReport {
         if matches!(reason, FlushReason::Close | FlushReason::Quit) {
             crate::outbox::web::release_all_leases();
@@ -265,7 +295,7 @@ impl Backend {
         let Some(web) = self.web.as_ref().filter(|w| has_any_pending(&w.borrow())) else {
             return FlushReport { clean: true, ..FlushReport::default() };
         };
-        let rows = flush_all(web);
+        let rows = flush_all(web, reason);
         FlushReport { clean: false, rows, ..FlushReport::default() }
     }
 
@@ -426,16 +456,26 @@ pub(super) fn idb_cmd(web: &Rc<RefCell<Web>>, cmd: Cmd) {
         Cmd::LoadOutbox { done } => crate::outbox::web::load_outbox(web, done),
         Cmd::GetBlob { id, done } => get(web, "blobs", &id, move |v| done(idb::bytes(&v))),
         Cmd::GetPreview { server, session, done } => {
-            let idb_key = preview_idb_key(web.borrow().sidecar.as_deref(), &server, &session);
-            if let Some(pending) = wb::peek(&web.borrow().previews, &idb_key).cloned() {
+            let (idb_key, pending) = {
+                let w = web.borrow();
+                let idb_key = preview_idb_key(w.sidecar.as_deref(), &server, &session);
+                let pending = wb::peek(&w.previews, &idb_key).cloned();
+                (idb_key, pending)
+            };
+            if let Some(pending) = pending {
                 done(pending.map(|(at, b)| (at, b.to_vec())));
                 return;
             }
             get(web, "previews", &idb_key, move |v| done(unpack_tagged(&v)));
         }
         Cmd::GetCache { key, min_version, max_version, done } => {
-            let idb_key = cache_idb_key(web.borrow().sidecar.as_deref(), &key);
-            if let Some(pending) = wb::peek(&web.borrow().caches, &idb_key).cloned() {
+            let (idb_key, pending) = {
+                let w = web.borrow();
+                let idb_key = cache_idb_key(w.sidecar.as_deref(), &key);
+                let pending = wb::peek(&w.caches, &idb_key).cloned();
+                (idb_key, pending)
+            };
+            if let Some(pending) = pending {
                 done(pending.filter(|(ver, _)| (min_version..=max_version).contains(ver)).map(|(_, b)| b.to_vec()));
                 return;
             }

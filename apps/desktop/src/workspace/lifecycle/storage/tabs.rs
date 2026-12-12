@@ -115,22 +115,38 @@ pub fn forget_window(id: &str) {
     with(|s| { s.windows().forget(id); s.commit_soon(); }, |_, queued| queued.forgotten.push(id.to_owned()));
 }
 
-/// Clears every key of state namespace `name` (used on `wasm32` to prune expired per-tab window
-/// namespaces from `localStorage`).
+/// Removes an expired inactive browser sub-tab window's `localStorage` namespace AND its
+/// obsolete IndexedDB draft documents.
 #[cfg(target_arch = "wasm32")]
-pub fn clear_namespace(name: &str) {
-    with(|s| { s.state().clear(name); }, |_, _| {});
+pub fn forget_web_window(id: &str) {
+    let name = opencode_storage::window_namespace(id);
+    let prefix = format!("{name}:");
+    with(
+        |s| {
+            let drafts = s.documents().keys(&prefix);
+            s.state().clear(&name);
+            for key in drafts {
+                s.documents().set(&key, None);
+            }
+        },
+        |_, _| {},
+    );
 }
 
-/// Records the most recently written browser tab window ID under `opencode.settings` so newly
-/// opened tabs for the same server seed from the last active tab's open tabs and layout.
+/// Records the most recently written browser tab window ID (both primary `browser.<hash>` and
+/// sibling `browser.<hash>.<sub8>`) under `opencode.settings` using fresh `localStorage` reads
+/// so switching focus back from Tab 2 to Tab 1 always updates `browserLastWindow.<hash>`.
 #[cfg(target_arch = "wasm32")]
 pub(super) fn note_web_window_write(namespace: &str) {
     let Some(rest) = namespace.strip_prefix("opencode.window.") else { return };
     let Some(id) = rest.strip_suffix(".dat") else { return };
     let Some(after_browser) = id.strip_prefix("browser.") else { return };
-    let Some((hash, sub)) = after_browser.split_once('.') else { return };
-    if hash.len() != 16 || sub.is_empty() {
+    let hash = match after_browser.split_once('.') {
+        Some((h, sub)) if !sub.is_empty() => h,
+        None => after_browser,
+        _ => return,
+    };
+    if hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
         return;
     }
     let last_key = format!("browserLastWindow.{hash}");
@@ -140,7 +156,7 @@ pub(super) fn note_web_window_write(namespace: &str) {
     }
     with(
         |s| {
-            if s.state().text("opencode.settings", &last_key).as_deref() != Some(encoded.as_str()) {
+            if s.state().text_fresh("opencode.settings", &last_key).as_deref() != Some(encoded.as_str()) {
                 s.state().set("opencode.settings", &last_key, encoded);
             }
         },

@@ -62,6 +62,9 @@ pub fn open_outbox(host: &mut dyn SendFailedHost) {
         }
         return;
     }
+    if let Some(prev) = host.unsent_untracked().store.server() {
+        opencode_storage::release_outbox_lease(prev);
+    }
     *host.unsent_mut() = Log::default();
     if !host.persists() {
         return;
@@ -498,9 +501,17 @@ fn release_lease_if_idle(host: &dyn SendFailedHost) {
 /// queue-first prompt was inserted ahead of it. Queue rewrites retain the same session fence.
 pub fn pump_outbox(host: &mut dyn SendFailedHost) -> bool {
     if host.is_reconnect_down() || matches!(host.unsent().store, Store::Reading { .. }) || !host.live_allow_send() {
+        if let Some(server) = host.unsent_untracked().store.server() {
+            opencode_storage::release_outbox_lease(server);
+        }
         return false;
     }
-    let Some(writer) = host.live_writer() else { return false };
+    let Some(writer) = host.live_writer() else {
+        if let Some(server) = host.unsent_untracked().store.server() {
+            opencode_storage::release_outbox_lease(server);
+        }
+        return false;
+    };
     super::check_sends_if_idle(host);
     let sent = &host.unsent().sent;
     let mut blocked: std::collections::HashSet<&str> = sent.iter()
@@ -514,12 +525,16 @@ pub fn pump_outbox(host: &mut dyn SendFailedHost) -> bool {
         release_lease_if_idle(host);
         return false;
     }
-    // Serialize per-server outbox pumping across duplicate browser tabs (`navigator.locks` / TTL lease).
-    if !host.unsent().store.is_memory()
-        && let Some(server) = host.unsent().store.server().map(str::to_owned)
-    {
+    // Serialize per-server outbox claim passes across duplicate browser tabs (`navigator.locks`
+    // with atomic IDB fencing-token fallback); the lock releases once the claim transactions commit.
+    let leased_server = if !host.unsent().store.is_memory() {
+        host.unsent().store.server().map(str::to_owned)
+    } else {
+        None
+    };
+    if let Some(ref server) = leased_server {
         let wake = host.waker().map(|w| Box::new(move || w()) as Box<dyn FnOnce() + Send>);
-        if opencode_storage::acquire_outbox_lease(&server, wake) != opencode_storage::OutboxLease::Held {
+        if opencode_storage::acquire_outbox_lease(server, wake) != opencode_storage::OutboxLease::Held {
             return false;
         }
     }
@@ -546,6 +561,9 @@ pub fn pump_outbox(host: &mut dyn SendFailedHost) -> bool {
                 super::step_send(host, &id, Event::NotSent { why: "waiting for connection", handoff });
             }
         }
+    }
+    if let Some(ref server) = leased_server {
+        opencode_storage::release_outbox_lease(server);
     }
     changed
 }
@@ -681,6 +699,7 @@ pub fn outbox_action(host: &mut dyn SendFailedHost, id: &str, action: &str) {
                 return;
             }
             super::step_send(host, id, Event::Act(act));
+            release_lease_if_idle(host);
         }
     }
 }

@@ -757,13 +757,23 @@ const unstarted = (stage, words) => postDiag({ stage, source: String(words ?? ''
 // `{ kind: 'idle' } | { kind: 'ready', worker: ServiceWorker } | { kind: 'dismissed', worker: ServiceWorker } | { kind: 'applying', worker: ServiceWorker } | { kind: 'superseded' } | { kind: 'supersededDismissed' } | { kind: 'reloading' }`.
 let swUpdate = { kind: 'idle' };
 let swControlWired = false;
-let hadSwController = !!navigator.serviceWorker?.controller;
+// Track the exact controller identity observed when this page booted so first-install activation
+// (initial controller === null) and duplicate events for the same controller never prompt reload.
+let activeSwController = navigator.serviceWorker?.controller ?? null;
+let activeSwScriptUrl = activeSwController?.scriptURL ?? null;
 const expectedSwScope = new URL('./', location.href).href;
 const watchedRegistrations = new WeakSet();
 const trackedWorkers = new WeakSet();
 const updateBar = document.querySelector('#update');
 const updateReloadBtn = document.querySelector('#update-reload');
 const updateDismissBtn = document.querySelector('#update-dismiss');
+
+function reportClientBuildToSw(controller) {
+  if (!controller || !PAGE.build) return;
+  try {
+    controller.postMessage({ type: 'CLIENT_BUILD', build: PAGE.build });
+  } catch {}
+}
 
 function stepSwUpdate(state, event) {
   switch (event.type) {
@@ -797,9 +807,9 @@ function stepSwUpdate(state, event) {
       if (state.kind === 'applying') {
         return { state: { kind: 'reloading' }, effect: 'reload' };
       }
-      // A sibling tab applied a newer service worker while this tab was already controlled:
-      // surface the reload prompt (even if previously dismissed) so the tab upgrades cleanly.
-      if (event.hadController) {
+      // Only treat `controllerchange` as a sibling-tab upgrade when an existing active controller
+      // was replaced by a genuinely different ServiceWorker instance.
+      if (event.replaced) {
         return { state: { kind: 'superseded' }, effect: 'show' };
       }
       return { state, effect: 'none' };
@@ -835,17 +845,33 @@ function dispatchSwUpdate(event) {
   }
 }
 
+function observeControllerChange(sw) {
+  const next = sw.controller ?? null;
+  if (!next) return;
+  const prev = activeSwController;
+  const prevUrl = activeSwScriptUrl;
+  activeSwController = next;
+  activeSwScriptUrl = next.scriptURL ?? null;
+  reportClientBuildToSw(next);
+  // First-install activation (`prev === null`) or duplicate signal for the identical controller.
+  if (!prev || next === prev) return;
+  const replaced = next !== prev || (prevUrl !== null && activeSwScriptUrl !== prevUrl);
+  dispatchSwUpdate({ type: 'controllerchange', replaced });
+}
+
 function watchServiceWorkerRegistration(reg) {
   const sw = navigator.serviceWorker;
   if (!reg || !sw || reg.scope !== expectedSwScope) return;
-  if (sw.controller) hadSwController = true;
+  if (sw.controller) {
+    if (!activeSwController) {
+      activeSwController = sw.controller;
+      activeSwScriptUrl = sw.controller.scriptURL ?? null;
+    }
+    reportClientBuildToSw(sw.controller);
+  }
   if (!swControlWired) {
     swControlWired = true;
-    sw.addEventListener('controllerchange', () => {
-      const prev = hadSwController;
-      hadSwController = true;
-      dispatchSwUpdate({ type: 'controllerchange', hadController: prev });
-    });
+    sw.addEventListener('controllerchange', () => observeControllerChange(sw));
     if (updateReloadBtn) updateReloadBtn.onclick = () => dispatchSwUpdate({ type: 'reload', controller: sw.controller ?? null });
     if (updateDismissBtn) updateDismissBtn.onclick = () => dispatchSwUpdate({ type: 'dismiss' });
   }
@@ -856,9 +882,7 @@ function watchServiceWorkerRegistration(reg) {
       if (worker.state === 'installed' && sw.controller) {
         dispatchSwUpdate({ type: 'waiting', worker });
       } else if (worker.state === 'activated' && sw.controller === worker) {
-        const prev = hadSwController;
-        hadSwController = true;
-        dispatchSwUpdate({ type: 'controllerchange', hadController: prev });
+        observeControllerChange(sw);
       } else if (worker.state === 'redundant') {
         dispatchSwUpdate({ type: 'redundant', worker });
       }
@@ -1596,7 +1620,7 @@ function showPanicRecovery(detail) {
   heading.style.cssText = 'margin:0 0 8px;font-size:14px;font-weight:600;color:var(--fg);';
 
   const body = document.createElement('p');
-  body.textContent = 'Your saved tabs and drafts are safe. Reload this tab to continue.';
+  body.textContent = 'Reload this tab to continue. Unsaved changes from the last few seconds may need to be re-entered.';
   body.style.cssText = 'margin:0 0 10px;font-size:13px;line-height:19px;color:var(--fg-muted);';
 
   const errText = document.createElement('pre');
@@ -1628,14 +1652,15 @@ window.addEventListener('runepanic', (event) => {
 // preserving `?session=<id>` and other active URL query params across re-authentication.
 window.opencodeSignOut = async () => {
   if (server) await forget(server);
-  const next = new URLSearchParams(location.search);
+  const target = new URL(folder, window.location.origin);
+  const next = new URLSearchParams(window.location.search);
   next.delete('password');
   next.delete('auth_token');
   next.delete('settings');
   if (server) next.set('server', server);
   else next.delete('server');
-  const query = next.toString();
-  location.replace(query ? `${folder}?${query}` : folder);
+  target.search = next.toString();
+  window.location.replace(target.href);
 };
 // Remembered only once it answered, so a mistyped address never becomes the next start.
 function connect(next, answered) {

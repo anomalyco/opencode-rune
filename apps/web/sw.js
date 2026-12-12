@@ -19,6 +19,39 @@ const CACHE = `${PREFIX}${BUILD}`;
 // Pre-scoped legacy caches (`rune-v2-<12-hex-build>`) cleaned up on upgrade so iOS PWAs don't
 // retain stale ~40 MiB caches indefinitely.
 const LEGACY_CACHE = /^rune-v2-[0-9a-f]{12}$/;
+// Active window client IDs -> reported build ID (`CLIENT_BUILD` message), used to prune old
+// build caches once no live window clients remain on an older build.
+const clientBuilds = new Map();
+
+async function pruneOldBuildCaches() {
+  const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+  const liveIds = new Set(windows.map(w => w.id));
+  for (const id of [...clientBuilds.keys()]) {
+    if (!liveIds.has(id)) clientBuilds.delete(id);
+  }
+  const activeOtherBuilds = new Set();
+  for (const [id, build] of clientBuilds) {
+    if (liveIds.has(id) && build && build !== BUILD) {
+      activeOtherBuilds.add(`${PREFIX}${build}`);
+    }
+  }
+  // If multiple window clients exist and none have reported yet (during initial activate), wait
+  // to prune the single most recent prior cache until tabs report their active build.
+  const keepRecentPrior = windows.length > 1 && clientBuilds.size < windows.length;
+  const priorBuilds = [];
+  for (const name of await caches.keys()) {
+    if (LEGACY_CACHE.test(name)) {
+      await caches.delete(name);
+    } else if (name.startsWith(PREFIX) && name !== CACHE) {
+      priorBuilds.push(name);
+    }
+  }
+  const latestPrior = keepRecentPrior ? priorBuilds[priorBuilds.length - 1] : null;
+  for (const name of priorBuilds) {
+    if (activeOtherBuilds.has(name) || name === latestPrior) continue;
+    await caches.delete(name);
+  }
+}
 
 self.addEventListener('install', event => {
   event.waitUntil((async () => {
@@ -66,44 +99,25 @@ self.addEventListener('install', event => {
 });
 
 self.addEventListener('message', event => {
-  if (event.data?.type !== 'SKIP_WAITING') return;
-  const wait = self.skipWaiting();
-  if (typeof event.waitUntil === 'function') event.waitUntil(wait);
+  const type = event.data?.type;
+  if (type === 'SKIP_WAITING') {
+    const wait = self.skipWaiting();
+    if (typeof event.waitUntil === 'function') event.waitUntil(wait);
+  } else if (type === 'CLIENT_BUILD' && event.source?.id) {
+    if (typeof event.data.build === 'string' && event.data.build) {
+      clientBuilds.set(event.source.id, event.data.build);
+    }
+    const wait = pruneOldBuildCaches();
+    if (typeof event.waitUntil === 'function') event.waitUntil(wait);
+  }
 });
 
 self.addEventListener('activate', event => {
   event.waitUntil((async () => {
-    const priorBuilds = [];
-    for (const name of await caches.keys()) {
-      if (LEGACY_CACHE.test(name)) {
-        await caches.delete(name);
-      } else if (name.startsWith(PREFIX) && name !== CACHE) {
-        priorBuilds.push(name);
-      }
-    }
-    const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-    // When sibling tabs are open during an upgrade, keep the single most recent prior build cache
-    // so older tabs are never stranded on deleted lazy assets before they reload. Once only one
-    // tab is open on a later activation, prune all older build caches to stay lean on iOS PWAs.
-    const toDelete = windows.length > 1 ? priorBuilds.slice(0, -1) : priorBuilds;
-    for (const name of toDelete) {
-      await caches.delete(name);
-    }
+    await pruneOldBuildCaches();
     await self.clients.claim();
   })());
 });
-
-async function matchPriorBuildCache(key) {
-  const keys = await caches.keys();
-  for (let i = keys.length - 1; i >= 0; i--) {
-    const name = keys[i];
-    if (!name.startsWith(PREFIX) || name === CACHE) continue;
-    const prior = await caches.open(name);
-    const hit = await prior.match(key);
-    if (hit) return hit;
-  }
-  return null;
-}
 
 self.addEventListener('fetch', event => {
   const request = event.request;
@@ -114,9 +128,8 @@ self.addEventListener('fetch', event => {
   // The page itself, whatever its query (`?server=…&session=…`): the folder's index.
   const page = request.mode === 'navigate' && (path === '' || path === 'index.html');
   if (!page && !SHELL.includes(path) && !LATER.test(path)) return;
-  // Serve `app_bg.wasm` (both `app_bg.wasm?v=${BUILD}` and bare `app_bg.wasm`) from this active
-  // worker's `BUILD`-scoped cache so JS and Wasm always stay atomically paired across deploys
-  // online and offline. On an unexpected cache miss, fetch `WASM_URL` through normal HTTP cache.
+  // Pin every asset strictly to this active worker's `BUILD`-scoped cache: never fall back to a
+  // different build's Wasm or generated modules so JS/Wasm stay atomically paired.
   const key = page ? new URL('./', scope) : path === 'app_bg.wasm' ? WASM_KEY : new URL(path, scope);
   const cachePromise = caches.open(CACHE);
   let writePromise = Promise.resolve();
@@ -124,25 +137,12 @@ self.addEventListener('fetch', event => {
     const cache = await cachePromise;
     const kept = await cache.match(key);
     if (kept) return kept;
-    try {
-      const response = await fetch(path === 'app_bg.wasm' ? WASM_URL : page ? key : request);
-      if (response.ok) {
-        const copy = response.clone();
-        writePromise = cache.put(key, copy).catch(() => {});
-        return response;
-      }
-      if (!page && LATER.test(path)) {
-        const fallback = await matchPriorBuildCache(key);
-        if (fallback) return fallback;
-      }
-      return response;
-    } catch (err) {
-      if (!page && LATER.test(path)) {
-        const fallback = await matchPriorBuildCache(key);
-        if (fallback) return fallback;
-      }
-      throw err;
+    const response = await fetch(path === 'app_bg.wasm' ? WASM_URL : page ? key : request);
+    if (response.ok) {
+      const copy = response.clone();
+      writePromise = cache.put(key, copy).catch(() => {});
     }
+    return response;
   })();
   // Register both `respondWith` and `waitUntil` synchronously during dispatch (WebKit throws
   // `InvalidStateError` if `waitUntil` is invoked after an `await`).

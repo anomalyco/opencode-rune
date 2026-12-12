@@ -1,11 +1,12 @@
 //! The outbox in IndexedDB (`outbox`, `blobs`) and per-server cross-tab pump lease coordination
-//! (`navigator.locks` with `localStorage` TTL fallback). A put's blobs, persisted `touched_at`
-//! metadata, cleared drafts, and row go in one readwrite transaction; its callback runs once that
-//! transaction completes. Rows are keyed `<server>\n<id>`.
+//! (`navigator.locks` with an atomic IndexedDB fencing-token lease fallback). Every `"sending"`
+//! claim revalidates durable row eligibility inside the IndexedDB `Readwrite` transaction so
+//! duplicate tabs can never double-send, and leases release immediately once claim transactions
+//! settle (never held across slow network I/O, disconnects, or unconfirmed rows).
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
-use std::rc::Rc;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use wasm_bindgen::JsCast;
@@ -14,7 +15,10 @@ use web_sys::{IdbTransaction, IdbTransactionMode};
 
 use super::{OutboxEntry, OutboxLease, OutboxOp, OutboxPut, Written};
 use crate::cache::OutboxCache;
-use crate::web::idb::{blob_meta_key, bytes, on_success, store, transaction};
+use crate::web::idb::{
+    OUTBOX_LEASE_PREFIX, TxErrTrack, blob_meta_key, bytes, classify_js_error, on_success, store,
+    transaction, wire_tx,
+};
 use crate::web::{Web, fnv1a_64, lock_cache, now_ms};
 use crate::{Done, Loaded, OutboxRow, StorageError};
 
@@ -31,7 +35,11 @@ extern "C" {
 /// Explicit per-server cross-tab pump lease state machine.
 enum LeaseState {
     Released,
-    Acquiring {
+    AcquiringLock {
+        token: u64,
+        wakers: Vec<Box<dyn FnOnce() + Send>>,
+    },
+    AcquiringIdb {
         token: u64,
         wakers: Vec<Box<dyn FnOnce() + Send>>,
     },
@@ -39,8 +47,8 @@ enum LeaseState {
         token: u64,
         release: js_sys::Function,
     },
-    HeldStorage {
-        owner: String,
+    HeldIdb {
+        fence: u64,
         expires_ms: i64,
     },
 }
@@ -49,16 +57,17 @@ enum LeaseEvent {
     Acquire { wake: Option<Box<dyn FnOnce() + Send>>, now: i64, web_locks: bool },
     LockGranted { token: u64, release: js_sys::Function },
     LockFailed { token: u64 },
+    IdbClaimed { token: u64, fence: u64, expires_ms: i64 },
+    IdbContended { token: u64 },
     Release,
 }
 
 enum LeaseEffect {
     None,
     RequestLock { token: u64 },
-    TryStorageClaim { owner: String, now: i64 },
-    RenewStorage { owner: String, now: i64 },
+    RequestIdbLease { token: u64, owner: String, now: i64 },
     ReleaseLock(js_sys::Function),
-    ReleaseStorage(String),
+    ReleaseIdbLease { owner: String, fence: u64 },
     Wake(Vec<Box<dyn FnOnce() + Send>>),
 }
 
@@ -73,10 +82,21 @@ impl Default for LeaseSlot {
 }
 
 thread_local! {
+    static ACTIVE_WEB: RefCell<Weak<RefCell<Web>>> = const { RefCell::new(Weak::new()) };
     static LEASES: RefCell<HashMap<String, LeaseSlot>> = RefCell::new(HashMap::new());
+    static IN_FLIGHT_CLAIMS: RefCell<HashMap<String, usize>> = RefCell::new(HashMap::new());
+    static DEFERRED_RELEASE: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     static NEXT_TOKEN: Cell<u64> = const { Cell::new(1) };
     static WEB_LOCKS_BROKEN: Cell<bool> = const { Cell::new(false) };
     static TAB_OWNER: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn attach_web(web: &Rc<RefCell<Web>>) {
+    ACTIVE_WEB.with(|slot| *slot.borrow_mut() = Rc::downgrade(web));
+}
+
+fn active_web() -> Option<Rc<RefCell<Web>>> {
+    ACTIVE_WEB.with(|slot| slot.borrow().upgrade())
 }
 
 fn tab_owner() -> String {
@@ -103,8 +123,8 @@ fn lock_name(server: &str) -> String {
     format!("opencode-outbox:{:016x}", fnv1a_64(server.trim_end_matches('/').as_bytes()))
 }
 
-fn ls_lease_key(server: &str) -> String {
-    format!("opencode.outbox.lease.{:016x}", fnv1a_64(server.trim_end_matches('/').as_bytes()))
+fn idb_lease_key(server: &str) -> JsValue {
+    JsValue::from_str(&[OUTBOX_LEASE_PREFIX, server.trim_end_matches('/')].concat())
 }
 
 fn step_lease(state: &mut LeaseState, event: LeaseEvent) -> (OutboxLease, LeaseEffect) {
@@ -113,37 +133,41 @@ fn step_lease(state: &mut LeaseState, event: LeaseEvent) -> (OutboxLease, LeaseE
             *state = LeaseState::HeldLock { token, release };
             (OutboxLease::Held, LeaseEffect::None)
         }
-        (LeaseState::HeldStorage { owner, expires_ms }, LeaseEvent::Acquire { now, .. }) => {
-            *state = LeaseState::HeldStorage { owner: owner.clone(), expires_ms };
-            if now + LEASE_TTL_MS / 3 >= expires_ms {
-                (OutboxLease::Held, LeaseEffect::RenewStorage { owner, now })
-            } else {
-                (OutboxLease::Held, LeaseEffect::None)
-            }
+        (LeaseState::HeldIdb { fence, expires_ms }, LeaseEvent::Acquire { now, .. }) if now < expires_ms => {
+            *state = LeaseState::HeldIdb { fence, expires_ms };
+            (OutboxLease::Held, LeaseEffect::None)
         }
-        (LeaseState::Acquiring { token, mut wakers }, LeaseEvent::Acquire { wake, .. }) => {
+        (LeaseState::AcquiringLock { token, mut wakers }, LeaseEvent::Acquire { wake, .. }) => {
             if let Some(w) = wake {
                 wakers.clear();
                 wakers.push(w);
             }
-            *state = LeaseState::Acquiring { token, wakers };
+            *state = LeaseState::AcquiringLock { token, wakers };
             (OutboxLease::Contended, LeaseEffect::None)
         }
-        (LeaseState::Released, LeaseEvent::Acquire { wake, now, web_locks }) => {
+        (LeaseState::AcquiringIdb { token, mut wakers }, LeaseEvent::Acquire { wake, .. }) => {
+            if let Some(w) = wake {
+                wakers.clear();
+                wakers.push(w);
+            }
+            *state = LeaseState::AcquiringIdb { token, wakers };
+            (OutboxLease::Contended, LeaseEffect::None)
+        }
+        (LeaseState::Released | LeaseState::HeldIdb { .. }, LeaseEvent::Acquire { wake, now, web_locks }) => {
+            let token = next_token();
+            let mut wakers = Vec::new();
+            if let Some(w) = wake {
+                wakers.push(w);
+            }
             if web_locks {
-                let token = next_token();
-                let mut wakers = Vec::new();
-                if let Some(w) = wake {
-                    wakers.push(w);
-                }
-                *state = LeaseState::Acquiring { token, wakers };
+                *state = LeaseState::AcquiringLock { token, wakers };
                 (OutboxLease::Contended, LeaseEffect::RequestLock { token })
             } else {
-                *state = LeaseState::Released;
-                (OutboxLease::Contended, LeaseEffect::TryStorageClaim { owner: tab_owner(), now })
+                *state = LeaseState::AcquiringIdb { token, wakers };
+                (OutboxLease::Contended, LeaseEffect::RequestIdbLease { token, owner: tab_owner(), now })
             }
         }
-        (LeaseState::Acquiring { token: expected, wakers }, LeaseEvent::LockGranted { token, release }) if token == expected => {
+        (LeaseState::AcquiringLock { token: expected, wakers }, LeaseEvent::LockGranted { token, release }) if token == expected => {
             *state = LeaseState::HeldLock { token, release };
             (OutboxLease::Held, LeaseEffect::Wake(wakers))
         }
@@ -151,24 +175,36 @@ fn step_lease(state: &mut LeaseState, event: LeaseEvent) -> (OutboxLease, LeaseE
             *state = other;
             (OutboxLease::Contended, LeaseEffect::ReleaseLock(release))
         }
-        (LeaseState::Acquiring { token: expected, wakers }, LeaseEvent::LockFailed { token }) if token == expected => {
+        (LeaseState::AcquiringLock { token: expected, wakers }, LeaseEvent::LockFailed { token }) if token == expected => {
             *state = LeaseState::Released;
             (OutboxLease::Contended, LeaseEffect::Wake(wakers))
+        }
+        (LeaseState::AcquiringIdb { token: expected, wakers }, LeaseEvent::IdbClaimed { token, fence, expires_ms }) if token == expected => {
+            *state = LeaseState::HeldIdb { fence, expires_ms };
+            (OutboxLease::Held, LeaseEffect::Wake(wakers))
+        }
+        (other, LeaseEvent::IdbClaimed { fence, .. }) => {
+            *state = other;
+            (OutboxLease::Contended, LeaseEffect::ReleaseIdbLease { owner: tab_owner(), fence })
+        }
+        (LeaseState::AcquiringIdb { token: expected, .. }, LeaseEvent::IdbContended { token }) if token == expected => {
+            *state = LeaseState::Released;
+            (OutboxLease::Contended, LeaseEffect::None)
         }
         (LeaseState::HeldLock { release, .. }, LeaseEvent::Release) => {
             *state = LeaseState::Released;
             (OutboxLease::Contended, LeaseEffect::ReleaseLock(release))
         }
-        (LeaseState::HeldStorage { owner, .. }, LeaseEvent::Release) => {
+        (LeaseState::HeldIdb { fence, .. }, LeaseEvent::Release) => {
             *state = LeaseState::Released;
-            (OutboxLease::Contended, LeaseEffect::ReleaseStorage(owner))
+            (OutboxLease::Contended, LeaseEffect::ReleaseIdbLease { owner: tab_owner(), fence })
         }
-        (LeaseState::Acquiring { .. } | LeaseState::Released, LeaseEvent::Release) => {
+        (LeaseState::AcquiringLock { .. } | LeaseState::AcquiringIdb { .. } | LeaseState::Released, LeaseEvent::Release) => {
             *state = LeaseState::Released;
             (OutboxLease::Contended, LeaseEffect::None)
         }
         (other, _) => {
-            let status = if matches!(other, LeaseState::HeldLock { .. } | LeaseState::HeldStorage { .. }) {
+            let status = if matches!(other, LeaseState::HeldLock { .. } | LeaseState::HeldIdb { .. }) {
                 OutboxLease::Held
             } else {
                 OutboxLease::Contended
@@ -179,41 +215,132 @@ fn step_lease(state: &mut LeaseState, event: LeaseEvent) -> (OutboxLease, LeaseE
     }
 }
 
-fn claim_storage_lease(server: &str, owner: &str, now: i64) -> Option<i64> {
-    let ls = web_sys::window().and_then(|w| w.local_storage().ok().flatten())?;
-    let key = ls_lease_key(server);
-    if let Ok(Some(raw)) = ls.get_item(&key)
-        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
-    {
-        let cur_owner = v["owner"].as_str().unwrap_or_default();
-        let expires = v["expires"].as_i64().unwrap_or(0);
-        if !cur_owner.is_empty() && cur_owner != owner && expires > now {
-            return None;
+/// Atomically claims or renews the server's lease inside a single IndexedDB `Readwrite` transaction
+/// with a monotonic fencing token (used when `navigator.locks` is unavailable).
+fn claim_idb_lease(server: String, token: u64, owner: String, now: i64) {
+    let finish_contended = |srv: String| {
+        let (_, eff) = LEASES.with(|map| {
+            let mut g = map.borrow_mut();
+            let slot = g.entry(srv.clone()).or_default();
+            step_lease(&mut slot.state, LeaseEvent::IdbContended { token })
+        });
+        run_post_effect(&srv, eff);
+    };
+    let Some(web) = active_web() else {
+        finish_contended(server.clone());
+        return;
+    };
+    let Some(tx) = transaction(&web, &["outbox"], IdbTransactionMode::Readwrite) else {
+        finish_contended(server.clone());
+        return;
+    };
+    let Ok(rows) = tx.object_store("outbox") else {
+        let _ = tx.abort();
+        finish_contended(server.clone());
+        return;
+    };
+    let lease_key = idb_lease_key(&server);
+    let Ok(req) = rows.get(&lease_key) else {
+        let _ = tx.abort();
+        finish_contended(server.clone());
+        return;
+    };
+    let claimed: Rc<Cell<Option<(u64, i64)>>> = Rc::new(Cell::new(None));
+    let cl_ok = claimed.clone();
+    let tx_c = tx.clone();
+    let key_c = lease_key;
+    on_success(&req, move |v| {
+        let (cur_owner, cur_fence, cur_exp) = v
+            .as_string()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .map(|j| {
+                (
+                    j["owner"].as_str().unwrap_or_default().to_owned(),
+                    j["fence"].as_u64().unwrap_or(0),
+                    j["expires"].as_i64().unwrap_or(0),
+                )
+            })
+            .unwrap_or_default();
+        if !cur_owner.is_empty() && cur_owner != owner && cur_exp > now {
+            return;
         }
-    }
-    let expires = now + LEASE_TTL_MS;
-    let payload = serde_json::json!({ "owner": owner, "expires": expires }).to_string();
-    ls.set_item(&key, &payload).ok()?;
-    let verified = ls.get_item(&key).ok().flatten()?;
-    let v: serde_json::Value = serde_json::from_str(&verified).ok()?;
-    (v["owner"].as_str() == Some(owner)).then_some(expires)
+        let next_fence = cur_fence.saturating_add(1);
+        let expires_ms = now + LEASE_TTL_MS;
+        let payload = serde_json::json!({ "owner": owner, "fence": next_fence, "expires": expires_ms }).to_string();
+        if rows.put_with_key(&JsValue::from_str(&payload), &key_c).is_ok() {
+            cl_ok.set(Some((next_fence, expires_ms)));
+        } else {
+            let _ = tx_c.abort();
+        }
+    });
+    let track = TxErrTrack::new();
+    track.watch_req(&req, "IndexedDB lease read failed");
+    let srv_done = server.clone();
+    wire_tx(&tx, track, "IndexedDB lease claim failed", move |res| {
+        let ev = match (res, claimed.get()) {
+            (Ok(()), Some((fence, expires_ms))) => LeaseEvent::IdbClaimed { token, fence, expires_ms },
+            _ => LeaseEvent::IdbContended { token },
+        };
+        let (_, eff) = LEASES.with(|map| {
+            let mut g = map.borrow_mut();
+            let slot = g.entry(srv_done.clone()).or_default();
+            step_lease(&mut slot.state, ev)
+        });
+        run_post_effect(&srv_done, eff);
+    });
 }
 
-fn drop_storage_lease(server: &str, owner: &str) {
-    let Some(ls) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) else { return };
-    let key = ls_lease_key(server);
-    if let Ok(Some(raw)) = ls.get_item(&key)
-        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
-        && v["owner"].as_str() == Some(owner)
-    {
-        let _ = ls.remove_item(&key);
+/// Atomically releases an IndexedDB fallback lease only if its stored `(owner, fence)` still matches.
+fn drop_idb_lease(server: &str, owner: String, fence: u64) {
+    let Some(web) = active_web() else { return };
+    let Some(tx) = transaction(&web, &["outbox"], IdbTransactionMode::Readwrite) else { return };
+    let Ok(rows) = tx.object_store("outbox") else {
+        let _ = tx.abort();
+        return;
+    };
+    let lease_key = idb_lease_key(server);
+    let Ok(req) = rows.get(&lease_key) else {
+        let _ = tx.abort();
+        return;
+    };
+    on_success(&req, move |v| {
+        if let Some(j) = v.as_string().and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            && j["owner"].as_str() == Some(owner.as_str())
+            && j["fence"].as_u64() == Some(fence)
+        {
+            let _ = rows.delete(&lease_key);
+        }
+    });
+}
+
+fn note_claim_started(server: &str) {
+    IN_FLIGHT_CLAIMS.with(|m| {
+        *m.borrow_mut().entry(server.to_owned()).or_insert(0) += 1;
+    });
+}
+
+fn note_claim_finished(server: &str) {
+    let should_release = IN_FLIGHT_CLAIMS.with(|m| {
+        let mut g = m.borrow_mut();
+        if let Some(n) = g.get_mut(server) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                g.remove(server);
+                return DEFERRED_RELEASE.with(|d| d.borrow_mut().remove(server));
+            }
+        }
+        false
+    });
+    if should_release {
+        release_lease_now(server);
     }
 }
 
 pub(super) fn acquire_lease(server: &str, wake: Option<Box<dyn FnOnce() + Send>>) -> OutboxLease {
+    DEFERRED_RELEASE.with(|d| d.borrow_mut().remove(server));
     let now = now_ms();
     let web_locks = !WEB_LOCKS_BROKEN.with(Cell::get) && has_web_locks();
-    let (mut status, effect) = LEASES.with(|map| {
+    let (status, effect) = LEASES.with(|map| {
         let mut g = map.borrow_mut();
         let slot = g.entry(server.to_owned()).or_default();
         step_lease(&mut slot.state, LeaseEvent::Acquire { wake, now, web_locks })
@@ -227,78 +354,67 @@ pub(super) fn acquire_lease(server: &str, wake: Option<Box<dyn FnOnce() + Send>>
                 let Ok(release) = release.dyn_into::<js_sys::Function>() else { return };
                 let (_, eff) = LEASES.with(|map| {
                     let mut g = map.borrow_mut();
-                    let slot = g.entry(srv_ok).or_default();
+                    let slot = g.entry(srv_ok.clone()).or_default();
                     step_lease(&mut slot.state, LeaseEvent::LockGranted { token, release })
                 });
-                run_post_effect(eff);
+                run_post_effect(&srv_ok, eff);
             });
             let on_failed = Closure::once_into_js(move || {
                 WEB_LOCKS_BROKEN.with(|c| c.set(true));
                 let (_, eff) = LEASES.with(|map| {
                     let mut g = map.borrow_mut();
-                    let slot = g.entry(srv_err).or_default();
+                    let slot = g.entry(srv_err.clone()).or_default();
                     step_lease(&mut slot.state, LeaseEvent::LockFailed { token })
                 });
-                run_post_effect(eff);
+                run_post_effect(&srv_err, eff);
             });
             request_web_lock(&lock_name(server), on_granted.unchecked_ref(), on_failed.unchecked_ref());
         }
-        LeaseEffect::TryStorageClaim { owner, now } => {
-            if let Some(expires_ms) = claim_storage_lease(server, &owner, now) {
-                LEASES.with(|map| {
-                    let mut g = map.borrow_mut();
-                    g.entry(server.to_owned()).or_default().state = LeaseState::HeldStorage { owner, expires_ms };
-                });
-                status = OutboxLease::Held;
-            }
+        LeaseEffect::RequestIdbLease { token, owner, now } => {
+            claim_idb_lease(server.to_owned(), token, owner, now);
         }
-        LeaseEffect::RenewStorage { owner, now } => match claim_storage_lease(server, &owner, now) {
-            Some(expires_ms) => {
-                LEASES.with(|map| {
-                    if let Some(slot) = map.borrow_mut().get_mut(server) {
-                        slot.state = LeaseState::HeldStorage { owner, expires_ms };
-                    }
-                });
-            }
-            None => {
-                LEASES.with(|map| {
-                    if let Some(slot) = map.borrow_mut().get_mut(server) {
-                        slot.state = LeaseState::Released;
-                    }
-                });
-                status = OutboxLease::Contended;
-            }
-        },
-        other => run_post_effect(other),
+        other => run_post_effect(server, other),
     }
     status
 }
 
+/// Releases `server`'s pump lease once all in-flight `"sending"` claim IDB transactions for
+/// `server` settle (or immediately if none are in flight).
 pub(super) fn release_lease(server: &str) {
+    let busy = IN_FLIGHT_CLAIMS.with(|m| m.borrow().get(server).copied().unwrap_or(0) > 0);
+    if busy {
+        DEFERRED_RELEASE.with(|d| d.borrow_mut().insert(server.to_owned()));
+        return;
+    }
+    release_lease_now(server);
+}
+
+fn release_lease_now(server: &str) {
+    DEFERRED_RELEASE.with(|d| d.borrow_mut().remove(server));
     let effect = LEASES.with(|map| {
         let mut g = map.borrow_mut();
         let Some(slot) = g.get_mut(server) else { return LeaseEffect::None };
         let (_, eff) = step_lease(&mut slot.state, LeaseEvent::Release);
         eff
     });
-    match effect {
-        LeaseEffect::ReleaseStorage(owner) => drop_storage_lease(server, &owner),
-        other => run_post_effect(other),
-    }
+    run_post_effect(server, effect);
 }
 
 pub(crate) fn release_all_leases() {
+    IN_FLIGHT_CLAIMS.with(|m| m.borrow_mut().clear());
+    DEFERRED_RELEASE.with(|d| d.borrow_mut().clear());
     let servers: Vec<String> = LEASES.with(|map| map.borrow().keys().cloned().collect());
     for server in servers {
-        release_lease(&server);
+        release_lease_now(&server);
     }
 }
 
-fn run_post_effect(effect: LeaseEffect) {
+fn run_post_effect(server: &str, effect: LeaseEffect) {
     match effect {
         LeaseEffect::ReleaseLock(release) => {
             let _ = release.call0(&JsValue::UNDEFINED);
         }
+        LeaseEffect::ReleaseIdbLease { owner, fence } => drop_idb_lease(server, owner, fence),
         LeaseEffect::Wake(wakers) => {
             for w in wakers {
                 w();
@@ -346,11 +462,16 @@ fn outbox_json(row: &OutboxRow) -> String {
 
 fn outbox_from(text: &str) -> Option<OutboxRow> {
     let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    let server = v.get("server")?.as_str()?;
+    let id = v.get("id")?.as_str()?;
+    if server.is_empty() || id.is_empty() {
+        return None;
+    }
     let s = |k: &str| v[k].as_str().unwrap_or_default().to_owned();
     let opt = |k: &str| v[k].as_str().map(str::to_owned);
     let flag = |k: &str, default: bool| v[k].as_bool().unwrap_or(default);
     Some(OutboxRow {
-        server: s("server"), id: s("id"), seq: v["seq"].as_i64().unwrap_or(0), session: s("session"), state: s("state"),
+        server: server.to_owned(), id: id.to_owned(), seq: v["seq"].as_i64().unwrap_or(0), session: s("session"), state: s("state"),
         operation_json: s("operation_json"), draft_json: s("draft_json"), prompt_json: opt("prompt_json"),
         attachments: serde_json::from_value(v["attachments"].clone()).unwrap_or_default(), paths_json: s("paths_json"),
         inbox: flag("inbox", false), why: s("why"), after_check: opt("after_check"), restored: flag("restored", false),
@@ -362,104 +483,202 @@ fn key(server: &str, id: &str) -> JsValue {
     JsValue::from_str(&format!("{server}\n{id}"))
 }
 
-/// `done` once `tx` completes (`Ok`) or fails or aborts (`Err`).
-fn on_complete(tx: &IdbTransaction, done: impl FnOnce(Result<(), StorageError>) + 'static) {
-    let done = Rc::new(RefCell::new(Some(done)));
-    let ok = done.clone();
-    let complete = Closure::once_into_js(move || {
-        if let Some(d) = ok.borrow_mut().take() {
-            d(Ok(()));
-        }
-    });
-    tx.set_oncomplete(Some(complete.unchecked_ref()));
-    let failed = done.clone();
-    let error = Closure::once_into_js(move || {
-        if let Some(d) = failed.borrow_mut().take() {
-            d(Err(StorageError("IndexedDB outbox write failed".into())));
-        }
-    });
-    tx.set_onerror(Some(error.unchecked_ref()));
-    let aborted = done;
-    let abort = Closure::once_into_js(move || {
-        if let Some(d) = aborted.borrow_mut().take() {
-            d(Err(StorageError("IndexedDB outbox write aborted".into())));
-        }
-    });
-    tx.set_onabort(Some(abort.unchecked_ref()));
+fn fail_done(done: Option<Done>, msg: impl Into<String>) {
+    if let Some(done) = done {
+        done(Err(StorageError(msg.into())));
+    }
 }
 
 pub(crate) fn handle_put(web: &Rc<RefCell<Web>>, put: OutboxPut, done: Option<Done>) {
-    let unavailable = |done: Option<Done>| {
-        if let Some(done) = done {
-            done(Err(StorageError("IndexedDB is unavailable".into())));
-        }
-    };
     let Some(tx) = transaction(web, &["blobs", "outbox", "documents"], IdbTransactionMode::Readwrite) else {
-        return unavailable(done);
+        return fail_done(done, "IndexedDB is unavailable");
     };
     let (Ok(blobs), Ok(rows), Ok(docs)) = (tx.object_store("blobs"), tx.object_store("outbox"), tx.object_store("documents")) else {
-        return unavailable(done);
+        let _ = tx.abort();
+        return fail_done(done, "IndexedDB outbox stores unavailable");
     };
+    let track = TxErrTrack::new();
     for (k, _) in &put.clear_documents {
-        docs.delete(&JsValue::from_str(k)).ok();
+        match docs.delete(&JsValue::from_str(k)) {
+            Ok(req) => track.watch_req(&req, "IndexedDB draft clear failed"),
+            Err(e) => {
+                let (msg, is_quota) = classify_js_error(&e);
+                let _ = tx.abort();
+                crate::note_write(Some((msg.clone(), is_quota)));
+                return fail_done(done, msg);
+            }
+        }
     }
     let now = now_ms();
     for (id, data) in &put.blobs {
-        blobs.put_with_key(&js_sys::Uint8Array::from(&**data).into(), &JsValue::from_str(id)).ok();
-        blobs.put_with_key(&JsValue::from_f64(now as f64), &JsValue::from_str(&blob_meta_key(id))).ok();
+        match blobs.put_with_key(&js_sys::Uint8Array::from(&**data).into(), &JsValue::from_str(id)) {
+            Ok(req) => track.watch_req(&req, "IndexedDB outbox blob write failed"),
+            Err(e) => {
+                let (msg, is_quota) = classify_js_error(&e);
+                let _ = tx.abort();
+                crate::note_write(Some((msg.clone(), is_quota)));
+                return fail_done(done, msg);
+            }
+        }
+        match blobs.put_with_key(&JsValue::from_f64(now as f64), &JsValue::from_str(&blob_meta_key(id))) {
+            Ok(req) => track.watch_req(&req, "IndexedDB outbox blob metadata write failed"),
+            Err(e) => {
+                let (msg, is_quota) = classify_js_error(&e);
+                let _ = tx.abort();
+                crate::note_write(Some((msg.clone(), is_quota)));
+                return fail_done(done, msg);
+            }
+        }
         web.borrow_mut().touched.insert(id.clone(), now);
     }
-    rows.put_with_key(&JsValue::from_str(&outbox_json(&put.row)), &key(&put.row.server, &put.row.id)).ok();
-    settle(web, &tx, Written::Put(put.row), done);
+    let row_key = key(&put.row.server, &put.row.id);
+    let is_claim = put.row.state == "sending";
+    let claim_server = is_claim.then(|| put.row.server.clone());
+    if is_claim {
+        let Ok(check_req) = rows.get(&row_key) else {
+            let _ = tx.abort();
+            return fail_done(done, "IndexedDB outbox claim read failed");
+        };
+        track.watch_req(&check_req, "IndexedDB outbox claim read failed");
+        let payload = outbox_json(&put.row);
+        let t = tx.clone();
+        let err_track = track.clone();
+        on_success(&check_req, move |existing| {
+            let already_claimed = existing
+                .as_string()
+                .as_deref()
+                .and_then(outbox_from)
+                .is_some_and(|r| matches!(r.state.as_str(), "sending" | "unconfirmed" | "accepted"));
+            if already_claimed {
+                err_track.set_if_empty(("outbox row already claimed by another tab".into(), false));
+                let _ = t.abort();
+                return;
+            }
+            match rows.put_with_key(&JsValue::from_str(&payload), &row_key) {
+                Ok(req) => err_track.watch_req(&req, "IndexedDB outbox put failed"),
+                Err(e) => {
+                    err_track.set_if_empty(classify_js_error(&e));
+                    let _ = t.abort();
+                }
+            }
+        });
+    } else {
+        match rows.put_with_key(&JsValue::from_str(&outbox_json(&put.row)), &row_key) {
+            Ok(req) => track.watch_req(&req, "IndexedDB outbox put failed"),
+            Err(e) => {
+                let (msg, is_quota) = classify_js_error(&e);
+                let _ = tx.abort();
+                crate::note_write(Some((msg.clone(), is_quota)));
+                return fail_done(done, msg);
+            }
+        }
+    }
+    settle(web, &tx, track, Written::Put(put.row), claim_server, done);
 }
 
 pub(crate) fn handle(web: &Rc<RefCell<Web>>, op: OutboxOp, done: Option<Done>) {
-    let unavailable = |done: Option<Done>| {
-        if let Some(done) = done {
-            done(Err(StorageError("IndexedDB is unavailable".into())));
-        }
-    };
     match op {
         OutboxOp::Put(build) => handle_put(web, build(), done),
         OutboxOp::Update { server, id, update } => {
-            let Some(tx) = transaction(web, &["outbox"], IdbTransactionMode::Readwrite) else { return unavailable(done) };
-            let Ok(rows) = tx.object_store("outbox") else { return unavailable(done) };
-            let Ok(req) = rows.get(&key(&server, &id)) else { return unavailable(done) };
-            let (u, k, t) = (update.clone(), key(&server, &id), tx.clone());
+            let Some(tx) = transaction(web, &["outbox"], IdbTransactionMode::Readwrite) else {
+                return fail_done(done, "IndexedDB is unavailable");
+            };
+            let Ok(rows) = tx.object_store("outbox") else {
+                let _ = tx.abort();
+                return fail_done(done, "IndexedDB outbox store unavailable");
+            };
+            let Ok(req) = rows.get(&key(&server, &id)) else {
+                let _ = tx.abort();
+                return fail_done(done, "IndexedDB outbox read failed");
+            };
+            let track = TxErrTrack::new();
+            track.watch_req(&req, "IndexedDB outbox read failed");
+            let is_claim = update.state == "sending";
+            let claim_server = is_claim.then(|| server.clone());
+            let (u, k, t, err_track) = (update.clone(), key(&server, &id), tx.clone(), track.clone());
             on_success(&req, move |v| match v.as_string().as_deref().and_then(outbox_from) {
                 Some(mut row) => {
+                    if is_claim && matches!(row.state.as_str(), "sending" | "unconfirmed" | "accepted") {
+                        err_track.set_if_empty(("outbox row already claimed by another tab".into(), false));
+                        let _ = t.abort();
+                        return;
+                    }
                     row.state = u.state;
                     row.why = u.why;
                     row.after_check = u.after_check;
                     row.restored = u.restored;
                     row.operation_json = u.operation_json;
-                    rows.put_with_key(&JsValue::from_str(&outbox_json(&row)), &k).ok();
+                    match rows.put_with_key(&JsValue::from_str(&outbox_json(&row)), &k) {
+                        Ok(put_req) => err_track.watch_req(&put_req, "IndexedDB outbox update failed"),
+                        Err(e) => {
+                            err_track.set_if_empty(classify_js_error(&e));
+                            let _ = t.abort();
+                        }
+                    }
                 }
                 None => {
-                    t.abort().ok();
+                    err_track.set_if_empty(("outbox row missing".into(), false));
+                    let _ = t.abort();
                 }
             });
-            settle(web, &tx, Written::Update { server, id, update }, done);
+            settle(web, &tx, track, Written::Update { server, id, update }, claim_server, done);
         }
         OutboxOp::Delete { server, id } => {
-            let Some(tx) = transaction(web, &["outbox"], IdbTransactionMode::Readwrite) else { return unavailable(done) };
-            let Ok(rows) = tx.object_store("outbox") else { return unavailable(done) };
-            rows.delete(&key(&server, &id)).ok();
-            settle(web, &tx, Written::Delete { server, id }, done);
+            let Some(tx) = transaction(web, &["outbox"], IdbTransactionMode::Readwrite) else {
+                return fail_done(done, "IndexedDB is unavailable");
+            };
+            let Ok(rows) = tx.object_store("outbox") else {
+                let _ = tx.abort();
+                return fail_done(done, "IndexedDB outbox store unavailable");
+            };
+            let track = TxErrTrack::new();
+            match rows.delete(&key(&server, &id)) {
+                Ok(req) => track.watch_req(&req, "IndexedDB outbox delete failed"),
+                Err(e) => {
+                    let (msg, _) = classify_js_error(&e);
+                    let _ = tx.abort();
+                    return fail_done(done, msg);
+                }
+            }
+            settle(web, &tx, track, Written::Delete { server, id }, None, done);
         }
         OutboxOp::Read { server, adopt, done } => read(web, server, adopt, done),
     }
 }
 
-/// Once `tx` completes: the rows in memory follow, then `done`.
-fn settle(web: &Rc<RefCell<Web>>, tx: &IdbTransaction, written: Written, done: Option<Done>) {
+/// Once `tx` completes: the rows in memory follow, any deferred pump lease releases, then `done`.
+fn settle(
+    web: &Rc<RefCell<Web>>,
+    tx: &IdbTransaction,
+    track: TxErrTrack,
+    written: Written,
+    claim_server: Option<String>,
+    done: Option<Done>,
+) {
+    if let Some(ref srv) = claim_server {
+        note_claim_started(srv);
+    }
     let cache = web.borrow().cache.clone();
-    on_complete(tx, move |result| {
-        if result.is_ok() {
-            super::cached(&mut cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).outbox, &written);
+    wire_tx(tx, track, "IndexedDB outbox write failed", move |res| {
+        if let Some(ref srv) = claim_server {
+            note_claim_finished(srv);
         }
-        if let Some(done) = done {
-            done(result);
+        match res {
+            Ok(()) => {
+                crate::note_write(None);
+                super::cached(&mut lock_cache(&cache).outbox, &written);
+                if let Some(done) = done {
+                    done(Ok(()));
+                }
+            }
+            Err((msg, is_quota)) => {
+                if is_quota {
+                    crate::note_write(Some((msg.clone(), true)));
+                }
+                if let Some(done) = done {
+                    done(Err(StorageError(msg)));
+                }
+            }
         }
     });
 }
@@ -468,11 +687,19 @@ fn read(web: &Rc<RefCell<Web>>, server: String, adopt: Vec<String>, done: super:
     let Some(tx) = transaction(web, &["outbox"], IdbTransactionMode::Readwrite) else {
         return done(Err(StorageError("IndexedDB is unavailable".into())));
     };
-    let Ok(store) = tx.object_store("outbox") else { return done(Err(StorageError("IndexedDB is unavailable".into()))) };
-    let Ok(req) = store.get_all() else { return done(Err(StorageError("IndexedDB is unavailable".into()))) };
+    let Ok(store) = tx.object_store("outbox") else {
+        let _ = tx.abort();
+        return done(Err(StorageError("IndexedDB is unavailable".into())));
+    };
+    let Ok(req) = store.get_all() else {
+        let _ = tx.abort();
+        return done(Err(StorageError("IndexedDB is unavailable".into())));
+    };
     let found: Rc<RefCell<Vec<OutboxRow>>> = Rc::default();
     let into = found.clone();
     let target = server.clone();
+    let track = TxErrTrack::new();
+    track.watch_req(&req, "IndexedDB outbox read failed");
     on_success(&req, move |all| {
         let rows: Vec<OutboxRow> = js_sys::Array::from(&all).iter().filter_map(|v| v.as_string()).filter_map(|t| outbox_from(&t)).collect();
         let mine: Vec<String> = rows.iter().filter(|r| r.server == target).map(|r| r.id.clone()).collect();
@@ -491,9 +718,9 @@ fn read(web: &Rc<RefCell<Web>>, server: String, adopt: Vec<String>, done: super:
         }
     });
     let web = web.clone();
-    on_complete(&tx, move |result| {
-        if let Err(e) = result {
-            return done(Err(e));
+    wire_tx(&tx, track, "IndexedDB outbox read failed", move |result| {
+        if let Err((msg, _)) = result {
+            return done(Err(StorageError(msg)));
         }
         let mut rows = std::mem::take(&mut *found.borrow_mut());
         rows.sort_unstable_by(|a, b| a.seq.cmp(&b.seq).then_with(|| a.id.cmp(&b.id)));
@@ -534,6 +761,7 @@ fn with_blobs(web: &Rc<RefCell<Web>>, rows: Vec<OutboxRow>, done: super::OutboxR
     let Some(tx) = transaction(web, &["blobs"], IdbTransactionMode::Readonly) else { return finish(Vec::new()) };
     let Ok(store) = tx.object_store("blobs") else { return finish(Vec::new()) };
     let loaded: Rc<RefCell<Vec<(String, Arc<[u8]>)>>> = Rc::default();
+    let track = TxErrTrack::new();
     for id in ids {
         let Ok(req) = store.get(&JsValue::from_str(&id)) else { continue };
         let into = loaded.clone();
@@ -543,5 +771,7 @@ fn with_blobs(web: &Rc<RefCell<Web>>, rows: Vec<OutboxRow>, done: super::OutboxR
             }
         });
     }
-    on_complete(&tx, move |_| finish(std::mem::take(&mut *loaded.borrow_mut())));
+    wire_tx(&tx, track, "IndexedDB outbox blob read failed", move |_| {
+        finish(std::mem::take(&mut *loaded.borrow_mut()));
+    });
 }

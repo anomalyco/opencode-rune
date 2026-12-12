@@ -231,7 +231,7 @@ pub fn start(password: Option<String>) {
         if !cpu_only {
             sync_permanent_cpu_canvas(handle.clone());
         }
-        flush_on_pagehide(handle.clone());
+        flush_on_pagehide();
         web_api::attach_perf(app, move || {
             let mut s = web_api::new_app();
             if let Some(dpr) = CACHED_DPR.get() {
@@ -251,9 +251,10 @@ pub fn start(password: Option<String>) {
         })
         .on_rest(web_api::rest)
         .on_quit(|s, _| {
-            // Runs synchronously inside Rune's pagehide hook before storage flushes so debounced
-            // tabs, routes, and drafts never lose the last 1-2 s on tab close, reload, or sign-out.
-            s.save_on_close();
+            // Reversible, idempotent flush inside Rune's synchronous pagehide hook: lands
+            // debounced tabs, routes, drafts, and terminals without destructive server teardown
+            // or undo commits so BFCache hide/restore resumes cleanly.
+            s.poll_restore(true);
             web_api::terminal_flush();
             web_api::storage_flush(opencode_storage::FlushReason::Close, false);
         })
@@ -356,24 +357,20 @@ fn sync_permanent_cpu_canvas(handle: rune::AppHandle<App>) {
     on_change.forget();
 }
 
-/// Closing, hiding, or reloading a browser tab flushes debounced tabs/drafts and write-behind
-/// storage buffers synchronously (`App::on_quit` handles synchronous `save_on_close` during
-/// `pagehide`; these listeners cover early startup before mount and `visibilitychange` hides).
+/// Flushes queued terminal snapshots and write-behind storage buffers synchronously on
+/// `pagehide` (covering early startup before `App::on_quit` mounts) and `visibilitychange` hides
+/// without queueing duplicate callbacks that would re-run after BFCache restore.
 #[cfg(not(feature = "playground"))]
-fn flush_on_pagehide(handle: rune::AppHandle<App>) {
+fn flush_on_pagehide() {
     let Some(window) = web_sys::window() else { return };
-    let on_hide = Closure::<dyn FnMut()>::new(move || {
-        handle.update_if(|s, _| {
-            s.save_on_close();
-            false
-        });
+    let on_hide = Closure::<dyn FnMut()>::new(|| {
         web_api::terminal_flush();
         web_api::storage_flush(opencode_storage::FlushReason::Close, false);
     });
     window.add_event_listener_with_callback("pagehide", on_hide.as_ref().unchecked_ref()).ok();
     on_hide.forget();
     if let Some(doc) = window.document() {
-        let on_vis = Closure::<dyn FnMut()>::new(move || {
+        let on_vis = Closure::<dyn FnMut()>::new(|| {
             if web_sys::window().and_then(|w| w.document()).is_some_and(|d| d.hidden()) {
                 web_api::terminal_flush();
                 web_api::storage_flush(opencode_storage::FlushReason::Hide, false);

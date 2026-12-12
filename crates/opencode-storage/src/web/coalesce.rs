@@ -1,6 +1,6 @@
 //! Write-behind coalescing buffers for the `wasm32` storage backend (`state`, `windows`,
-//! `docs`, `previews`, `caches`) with per-key `QuotaExceededError` isolation so one oversized
-//! key never blocks deletes or wedges `WriteBehind`.
+//! `docs`, `previews`, `caches`) with per-key `QuotaExceededError` isolation and a synchronous
+//! `localStorage` emergency draft journal for `pagehide` / `visibilitychange` durability.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
@@ -9,14 +9,29 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 use rune_core::machine::Attempt;
+use serde_json::{Map, Value as JsonValue};
 use wasm_bindgen::JsValue;
 
-use crate::cache::PostLoadGuard;
-use crate::{Loaded, WindowFrame};
+use crate::cache::{Doc, PostLoadGuard};
 use crate::machine::draft_gc::DraftGcEvent;
 use crate::machine::write_behind::{self as wb, WriteBehindEffect, WriteBehindEvent};
+use crate::{FlushReason, Loaded, WindowFrame};
 
-use super::idb::{BatchOutcome, Idb, QueuedIdb, classify_js_error, pack_tagged, write_batch_isolated};
+use super::idb::{BatchOutcome, Idb, QueuedIdb, bytes, classify_js_error, get, put, write_batch_isolated};
+
+pub(super) fn pack_tagged(tag: i64, data: &[u8]) -> JsValue {
+    let mut b = tag.to_le_bytes().to_vec();
+    b.extend_from_slice(data);
+    JsValue::from(js_sys::Uint8Array::from(&b[..]))
+}
+
+pub(super) fn unpack_tagged(v: &JsValue) -> Option<(i64, Vec<u8>)> {
+    let b = bytes(v)?;
+    if b.len() < 8 {
+        return None;
+    }
+    Some((i64::from_le_bytes(b[..8].try_into().unwrap_or([0; 8])), b[8..].to_vec()))
+}
 use super::{FRAMES, Web, gc_event, later, lock_cache, now_ms};
 
 pub(super) type StateKey = (String, String);
@@ -32,6 +47,10 @@ pub(super) const WINDOWS_MS: u64 = 2_000;
 pub(super) const PREVIEWS_MS: u64 = 5_000;
 pub(super) const CACHES_MS: u64 = 5_000;
 
+/// Synchronous `localStorage` emergency journal for pending/in-flight drafts during `pagehide`.
+const DRAFT_JOURNAL_KEY: &str = "rune.web.draft_journal";
+const MAX_JOURNAL_BYTES: usize = 512 * 1024;
+
 pub(super) fn has_any_pending(web: &Web) -> bool {
     wb::has_pending(&web.state)
         || wb::has_pending(&web.windows)
@@ -40,7 +59,10 @@ pub(super) fn has_any_pending(web: &Web) -> bool {
         || wb::has_pending(&web.caches)
 }
 
-pub(super) fn flush_all(web: &Rc<RefCell<Web>>) -> usize {
+pub(super) fn flush_all(web: &Rc<RefCell<Web>>, reason: FlushReason) -> usize {
+    if matches!(reason, FlushReason::Close | FlushReason::Quit | FlushReason::Hide) {
+        snapshot_draft_journal(web);
+    }
     let mut rows = 0;
     rows += state_event(web, WriteBehindEvent::FlushRequested);
     rows += windows_event(web, WriteBehindEvent::FlushRequested);
@@ -50,12 +72,124 @@ pub(super) fn flush_all(web: &Rc<RefCell<Web>>) -> usize {
     rows
 }
 
+/// Synchronously snapshots all currently buffered or in-flight `Cmd::Doc` entries into
+/// `localStorage` so closing or freezing the tab mid-IDB-transaction never loses typed drafts.
+fn snapshot_draft_journal(web: &Rc<RefCell<Web>>) {
+    let (ls, pending): (Option<web_sys::Storage>, Vec<(String, Option<Arc<str>>)>) = {
+        let w = web.borrow();
+        let mut entries = Vec::new();
+        wb::visit_entries(&w.docs, |k, (v, _)| {
+            entries.push((k.clone(), v.clone()));
+        });
+        (w.ls.clone(), entries)
+    };
+    if pending.is_empty() {
+        return;
+    }
+    let Some(ls) = ls else { return };
+    let mut map: Map<String, JsonValue> = ls
+        .get_item(DRAFT_JOURNAL_KEY)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Map<String, JsonValue>>(&raw).ok())
+        .unwrap_or_default();
+    let mut approx_bytes: usize = map.iter().map(|(k, v)| k.len() + v.to_string().len()).sum();
+    for (k, v) in pending {
+        let val = match v {
+            Some(text) => JsonValue::String(text.to_string()),
+            None => JsonValue::Null,
+        };
+        let entry_size = k.len() + val.to_string().len();
+        if approx_bytes + entry_size > MAX_JOURNAL_BYTES {
+            continue;
+        }
+        approx_bytes += entry_size;
+        map.insert(k, val);
+    }
+    if let Ok(encoded) = serde_json::to_string(&map) {
+        let _ = ls.set_item(DRAFT_JOURNAL_KEY, &encoded);
+    }
+}
+
+/// Removes committed document keys from the `localStorage` emergency journal (skipping any key
+/// that already has a newer pending write buffered in `web.docs`).
+fn clear_draft_journal_keys(web: &Rc<RefCell<Web>>, committed: &[String]) {
+    if committed.is_empty() {
+        return;
+    }
+    let (ls, removable): (Option<web_sys::Storage>, Vec<&String>) = {
+        let w = web.borrow();
+        let keys = committed.iter().filter(|k| wb::peek(&w.docs, *k).is_none()).collect();
+        (w.ls.clone(), keys)
+    };
+    if removable.is_empty() {
+        return;
+    }
+    let Some(ls) = ls else { return };
+    let Some(raw) = ls.get_item(DRAFT_JOURNAL_KEY).ok().flatten() else { return };
+    let Ok(mut map) = serde_json::from_str::<Map<String, JsonValue>>(&raw) else {
+        let _ = ls.remove_item(DRAFT_JOURNAL_KEY);
+        return;
+    };
+    let mut changed = false;
+    for k in removable {
+        if map.remove(k).is_some() {
+            changed = true;
+        }
+    }
+    if !changed {
+        return;
+    }
+    if map.is_empty() {
+        let _ = ls.remove_item(DRAFT_JOURNAL_KEY);
+    } else if let Ok(encoded) = serde_json::to_string(&map) {
+        let _ = ls.set_item(DRAFT_JOURNAL_KEY, &encoded);
+    }
+}
+
+/// Replays any emergency `pagehide` draft entries from `localStorage` belonging to this tab's
+/// active window namespaces (or global docs), hydrating `cache.docs` immediately and returning
+/// `(key, value, seq)` rows to commit durably once IndexedDB opens.
+pub(super) fn replay_draft_journal(
+    ls: Option<&web_sys::Storage>,
+    active_namespaces: Option<&HashSet<String>>,
+    cache: &mut crate::cache::Cache,
+) -> Vec<(String, Option<Arc<str>>, u64)> {
+    let Some(ls) = ls else { return Vec::new() };
+    let Some(raw) = ls.get_item(DRAFT_JOURNAL_KEY).ok().flatten() else { return Vec::new() };
+    let Ok(map) = serde_json::from_str::<Map<String, JsonValue>>(&raw) else { return Vec::new() };
+    let mut replay = Vec::new();
+    for (doc_key, val) in map {
+        let owner_ns = doc_key.split_once(":draft:").map(|(ns, _)| ns);
+        if let (Some(ns), Some(active)) = (owner_ns, active_namespaces)
+            && ns.starts_with("opencode.window.browser.")
+            && !active.contains(ns)
+        {
+            continue;
+        }
+        let value: Option<Arc<str>> = match val {
+            JsonValue::String(s) => Some(Arc::from(s)),
+            JsonValue::Null => None,
+            _ => continue,
+        };
+        match &value {
+            Some(v) => { cache.docs.insert(doc_key.clone(), Doc::Present(v.clone())); }
+            None => { cache.docs.insert(doc_key.clone(), Doc::Absent); }
+        }
+        let seq = cache.mark_doc_dirty(&doc_key);
+        replay.push((doc_key, value, seq));
+    }
+    replay
+}
+
 /// Flushes queued documents before a Tier-0 `OutboxOp::Put` and drops `clear_keys` from the
 /// document buffer so a cleared draft can never be resurrected by a later write-behind retry.
 pub(super) fn flush_docs_for_outbox(web: &Rc<RefCell<Web>>, clear_keys: &[(String, u64)]) {
     if !clear_keys.is_empty() {
         let drop_set: HashSet<String> = clear_keys.iter().map(|(k, _)| k.clone()).collect();
+        let keys_vec: Vec<String> = drop_set.iter().cloned().collect();
         let _ = docs_event(web, WriteBehindEvent::Drop(Box::new(move |k, _| drop_set.contains(k))));
+        clear_draft_journal_keys(web, &keys_vec);
     }
     let _ = docs_event(web, WriteBehindEvent::FlushRequested);
 }
@@ -66,6 +200,62 @@ pub(super) fn close_idb_buffers(web: &Rc<RefCell<Web>>) {
     let _ = docs_event(web, WriteBehindEvent::CloseRequested);
     let _ = previews_event(web, WriteBehindEvent::CloseRequested);
     let _ = caches_event(web, WriteBehindEvent::CloseRequested);
+}
+
+pub(super) fn settle_closed_docs(web: &Rc<RefCell<Web>>, attempt: Attempt) {
+    let _ = docs_event(web, WriteBehindEvent::WriteSucceeded { attempt });
+}
+
+pub(super) fn settle_closed_previews(web: &Rc<RefCell<Web>>, attempt: Attempt) {
+    let _ = previews_event(web, WriteBehindEvent::WriteSucceeded { attempt });
+}
+
+pub(super) fn settle_closed_caches(web: &Rc<RefCell<Web>>, attempt: Attempt) {
+    let _ = caches_event(web, WriteBehindEvent::WriteSucceeded { attempt });
+}
+
+pub(super) fn handle_batch_failure(
+    web: &Rc<RefCell<Web>>,
+    store_name: &'static str,
+    (msg, is_quota): (String, bool),
+    entries: Vec<(String, Option<JsValue>)>,
+    cb: impl FnOnce(BatchOutcome) + 'static,
+) {
+    crate::note_write(Some((msg.clone(), is_quota)));
+    if !is_quota {
+        cb(BatchOutcome::Failed(msg));
+        return;
+    }
+    if entries.len() <= 1 {
+        if let Some((k, _)) = entries.first() {
+            web_sys::console::warn_1(&format!("opencode-storage: skipping {store_name}:{k} after quota error: {msg}").into());
+        }
+        cb(BatchOutcome::IsolatedQuota { committed: HashSet::new() });
+        return;
+    }
+    let remaining = Rc::new(RefCell::new((entries.len(), HashSet::<String>::new(), Some(cb))));
+    for (k, v) in entries {
+        let rem = remaining.clone();
+        let key_name = k.clone();
+        put(web, store_name, &k, v.as_ref(), Some(Box::new(move |res| {
+            let done = {
+                let mut g = rem.borrow_mut();
+                match res {
+                    Ok(()) => { g.1.insert(key_name); }
+                    Err(e) => web_sys::console::warn_1(&format!("opencode-storage: skipping {store_name}:{key_name}: {e}").into()),
+                }
+                g.0 -= 1;
+                if g.0 == 0 {
+                    Some((std::mem::take(&mut g.1), g.2.take()))
+                } else {
+                    None
+                }
+            };
+            if let Some((committed, Some(cb))) = done {
+                cb(BatchOutcome::IsolatedQuota { committed });
+            }
+        })));
+    }
 }
 
 fn rehydrate_keys(c: &mut crate::cache::Cache, ls: &web_sys::Storage, name: &str, keys: Vec<String>) {
@@ -116,6 +306,47 @@ pub(super) fn load_state(web: &Rc<RefCell<Web>>, names: Vec<String>, done: Optio
         for name in &pinned {
             c.finish_state_load(name);
         }
+    }
+}
+
+pub(super) fn load_docs(web: &Rc<RefCell<Web>>, keys: Vec<String>, done: Option<Loaded>) {
+    let left = Rc::new(RefCell::new((keys.len(), Vec::<String>::new(), done)));
+    if keys.is_empty()
+        && let Some(done) = left.borrow_mut().2.take()
+    {
+        done();
+    }
+    for key in keys {
+        let (cache, left) = (web.borrow().cache.clone(), left.clone());
+        let k = key.clone();
+        get(web, "documents", &key, move |v| {
+            let mut pinned = false;
+            if let Some(text) = v.as_string() {
+                let mut c = lock_cache(&cache);
+                if matches!(c.docs.get(&k), Some(Doc::Stored)) {
+                    c.pin_doc_load(&k);
+                    c.docs.insert(k.clone(), Doc::Present(text.into()));
+                    pinned = true;
+                }
+            }
+            let (finished_done, finished_pins) = {
+                let mut l = left.borrow_mut();
+                if pinned {
+                    l.1.push(k);
+                }
+                l.0 -= 1;
+                if l.0 == 0 { (l.2.take(), std::mem::take(&mut l.1)) } else { (None, Vec::new()) }
+            };
+            if let Some(done) = finished_done {
+                done();
+            }
+            if !finished_pins.is_empty() {
+                let mut c = lock_cache(&cache);
+                for key in &finished_pins {
+                    c.finish_doc_load(key);
+                }
+            }
+        });
     }
 }
 
@@ -181,7 +412,6 @@ enum LsOutcome<K> {
 
 fn write_state_isolated(web: &Rc<RefCell<Web>>, batch: &IndexMap<StateKey, StateValue>) -> LsOutcome<StateKey> {
     let mut entries: Vec<(&StateKey, &StateValue)> = batch.iter().collect();
-    // Run deletes (`None`) first so freeing storage happens before `set_item` calls.
     entries.sort_by_key(|(_, (v, _))| u8::from(v.is_some()));
     let mut succeeded = HashSet::new();
     let mut quota_err: Option<String> = None;
@@ -218,7 +448,6 @@ fn write_state_isolated(web: &Rc<RefCell<Web>>, batch: &IndexMap<StateKey, State
     }
 }
 
-/// Steps the coalesced window-frame buffer (`WINDOWS_MS = 2_000`).
 pub(super) fn windows_event(web: &Rc<RefCell<Web>>, event: WriteBehindEvent<String, Option<WindowFrame>>) -> usize {
     let effects: Vec<_> = {
         let mut w = web.borrow_mut();
@@ -277,7 +506,6 @@ pub(super) fn windows_event(web: &Rc<RefCell<Web>>, event: WriteBehindEvent<Stri
     written
 }
 
-/// Steps the coalesced IndexedDB document buffer (`DOCS_MS = 3_000`).
 pub(super) fn docs_event(web: &Rc<RefCell<Web>>, event: WriteBehindEvent<String, DocValue>) -> usize {
     let effects: Vec<_> = {
         let mut w = web.borrow_mut();
@@ -320,6 +548,7 @@ pub(super) fn write_docs_batch(web: &Rc<RefCell<Web>>, attempt: Attempt, batch: 
             Idb::Open(_) => {}
         }
     }
+    let all_keys: Vec<String> = batch.keys().cloned().collect();
     let seqs: Vec<(String, u64)> = batch.iter().filter(|(_, (_, seq))| *seq > 0).map(|(k, (_, seq))| (k.clone(), *seq)).collect();
     let entries: Vec<(String, Option<JsValue>)> = batch
         .into_iter()
@@ -337,6 +566,7 @@ pub(super) fn write_docs_batch(web: &Rc<RefCell<Web>>, attempt: Attempt, batch: 
                 drop(g);
                 gc_event(&done_web, DraftGcEvent::DocumentsWritten { at_ms: now_ms() });
                 let _ = docs_event(&done_web, WriteBehindEvent::WriteSucceeded { attempt });
+                clear_draft_journal_keys(&done_web, &all_keys);
             }
             BatchOutcome::IsolatedQuota { committed } => {
                 let mut g = lock_cache(&cache);
@@ -349,7 +579,9 @@ pub(super) fn write_docs_batch(web: &Rc<RefCell<Web>>, attempt: Attempt, batch: 
                 if !committed.is_empty() {
                     gc_event(&done_web, DraftGcEvent::DocumentsWritten { at_ms: now_ms() });
                 }
+                let committed_vec: Vec<String> = committed.into_iter().collect();
                 let _ = docs_event(&done_web, WriteBehindEvent::WriteSucceeded { attempt });
+                clear_draft_journal_keys(&done_web, &committed_vec);
             }
             BatchOutcome::Failed(error) => {
                 let _ = docs_event(&done_web, WriteBehindEvent::WriteFailed { attempt, error });
@@ -358,7 +590,6 @@ pub(super) fn write_docs_batch(web: &Rc<RefCell<Web>>, attempt: Attempt, batch: 
     });
 }
 
-/// Steps the coalesced IndexedDB preview buffer (`PREVIEWS_MS = 5_000`).
 pub(super) fn previews_event(web: &Rc<RefCell<Web>>, event: WriteBehindEvent<String, TaggedValue>) -> usize {
     let effects: Vec<_> = {
         let mut w = web.borrow_mut();
@@ -415,7 +646,6 @@ pub(super) fn write_previews_batch(web: &Rc<RefCell<Web>>, attempt: Attempt, bat
     });
 }
 
-/// Steps the coalesced IndexedDB cache buffer (`CACHES_MS = 5_000`).
 pub(super) fn caches_event(web: &Rc<RefCell<Web>>, event: WriteBehindEvent<String, TaggedValue>) -> usize {
     let effects: Vec<_> = {
         let mut w = web.borrow_mut();

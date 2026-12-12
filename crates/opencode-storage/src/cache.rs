@@ -73,6 +73,10 @@ pub(crate) enum Doc {
     Present(Arc<str>),
     /// Stored but not read yet: it loads on the storage thread.
     Stored,
+    /// Deleted while `DocsIndex::Loading`: prevents `index_documents` from resurrecting a buffered
+    /// delete as `Doc::Stored`; pruned once `DocsIndex::Ready`.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    Absent,
 }
 
 /// Explicit eviction guard for freshly loaded documents so `trim_cold` never drops a document

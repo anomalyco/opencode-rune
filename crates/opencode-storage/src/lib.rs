@@ -379,6 +379,28 @@ impl Storage {
         self.send(Cmd::CommitSoon);
     }
 
+    /// Whether the document key index is ready (always `true` on native and in-memory storage;
+    /// on `wasm32`, `true` once IndexedDB `index_documents` finishes or IDB fails permanently).
+    pub fn docs_index_ready(&self) -> bool {
+        self.cache().docs_index == cache::DocsIndex::Ready
+    }
+
+    /// Invokes `wake` once [`Self::docs_index_ready`] becomes `true` (immediately if ready).
+    pub fn on_docs_index_ready(&self, wake: Loaded) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            if self.docs_index_ready() {
+                wake();
+                return;
+            }
+            self.inner.backend.on_docs_index_ready(wake);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            wake();
+        }
+    }
+
     /// The first frame is on screen: the work that waited for it (removing imported files, the
     /// first-run seed from Desktop's database, the blob sweep's clock) starts on the storage
     /// thread. `done` runs there once a seed put new rows in memory.

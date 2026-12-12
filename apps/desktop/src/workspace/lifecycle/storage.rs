@@ -30,7 +30,7 @@ pub use self::notice::{Notice, drafts_replayed, seed_deferred, take_notice};
 use self::notice::{BootNoticeEvent, Opened, told};
 use self::queued::{Queued, StorageTask};
 #[cfg(target_arch = "wasm32")]
-pub use self::tabs::clear_namespace;
+pub use self::tabs::forget_web_window;
 #[cfg(not(target_arch = "wasm32"))]
 pub use self::tabs::{forget_window, frame, set_frame};
 pub use self::tabs::{doc, doc_keys, hand_off_doc, load_docs, save_window_ids, set_doc, update, window_ids, window_rows};
@@ -259,16 +259,18 @@ pub(crate) fn wake_all() {
 /// locks the file, waits for the claim ([`claimed`]), so a launch that hands off never takes it.
 pub fn start() {
     #[cfg(target_arch = "wasm32")]
-    let phase = match config() {
+    let (phase, ready_for_index) = match config() {
         Some(config) => {
-            // Browser storage hydrates synchronously at open: transition directly to Ready without
-            // serializing or cloning a BootPacket.
+            // Browser storage hydrates localStorage synchronously at open: transition directly to
+            // Ready without serializing or cloning a BootPacket, while gating `is_ready()` on
+            // IndexedDB `docs_index_ready()` so draft hydration waits for document keys.
             let (storage, report) = Storage::open_async(config).storage();
             told().boot.step(BootNoticeEvent::Adopted { opened: Opened::of(report), held_by_another_copy: false });
             rune::marks::mark("storage.boot");
-            Phase::Ready(storage)
+            let s = storage.clone();
+            (Phase::Ready(storage), Some(s))
         }
-        None => Phase::Memory(Storage::memory()),
+        None => (Phase::Memory(Storage::memory()), None),
     };
     #[cfg(not(target_arch = "wasm32"))]
     let phase = match config() {
@@ -276,6 +278,10 @@ pub fn start() {
         None => Phase::Memory(Storage::memory()),
     };
     *lock() = Some(phase);
+    #[cfg(target_arch = "wasm32")]
+    if let Some(storage) = ready_for_index {
+        storage.on_docs_index_ready(Box::new(wake_all));
+    }
     rune::marks::mark("storage.started");
     rune::marks::mark("instance.claim");
 }
@@ -318,10 +324,11 @@ pub fn on_ready(waker: Waker) {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn on_disk() -> bool { !in_memory() }
 
-/// Whether every stored value is in memory (stage B joined, or a run in memory).
+/// Whether every stored value and document key index is ready (stage B joined on native,
+/// IndexedDB `docs_index` indexed or failed on `wasm32`, or a run in memory).
 pub fn is_ready() -> bool {
     let guard = lock();
-    guard.as_ref().is_none_or(|p| p.storage().is_some())
+    guard.as_ref().is_none_or(|p| p.storage().is_some_and(Storage::docs_index_ready))
 }
 
 /// Runs `f` with the storage when it's ready; otherwise with the boot packet and the queue.
