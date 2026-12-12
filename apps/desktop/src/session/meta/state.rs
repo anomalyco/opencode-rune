@@ -112,6 +112,12 @@ impl States {
         self.0.get(server).into_iter().flatten().map(|(id, _)| id)
     }
 
+    pub fn has_or_is_parent(&self, server: &str, id: &str) -> bool {
+        self.0.get(server).is_some_and(|ids| {
+            ids.contains_key(id) || ids.values().any(|e| e.parent.as_deref() == Some(id))
+        })
+    }
+
     fn apply(&mut self, server: &str, id: &str, parent: Option<&str>, event: ResolutionEvent) -> Effects<ResolutionEffect> {
         let (next, effects) = Resolution::step(self.get(server, id), event);
         match next {
@@ -308,18 +314,35 @@ fn direct_parent(s: &App, srv: &str, id: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn run(s: &mut App, effects: Effects<ResolutionEffect>, tx: &mut Tx) -> bool {
+fn direct_parent_on(s: &App, srv: &ServerKey, id: &str) -> Option<String> {
+    if srv == s.checkout.active_untracked() {
+        return direct_parent(s, srv.as_str(), id);
+    }
+    off_checkout_ancestors(s, srv, id).into_iter().nth(1)
+}
+
+fn run_opt(s: &mut App, effects: Effects<ResolutionEffect>, mut tx: Option<&mut Tx>) -> bool {
     let mut changed = false;
     for effect in effects {
         match effect {
-            ResolutionEffect::WakeAt(at) => tx.wake_after(std::time::Duration::from_secs_f64((at - *s.clock).max(0.0))),
+            ResolutionEffect::WakeAt(at) => {
+                if let Some(tx) = tx.as_deref_mut() {
+                    tx.wake_after(std::time::Duration::from_secs_f64((at - *s.clock).max(0.0)));
+                }
+            }
             ResolutionEffect::Repaint => {
-                tx.instant();
+                if let Some(tx) = tx.as_deref_mut() {
+                    tx.instant();
+                }
                 changed = true;
             }
         }
     }
     changed
+}
+
+fn run(s: &mut App, effects: Effects<ResolutionEffect>, tx: &mut Tx) -> bool {
+    run_opt(s, effects, Some(tx))
 }
 
 /// The tab of `id` opened.
@@ -352,20 +375,51 @@ pub fn missing(s: &mut App, id: &str, tx: &mut Tx) -> bool {
 }
 
 pub fn missing_with_parent(s: &mut App, id: &str, hint_parent: Option<&str>, tx: &mut Tx) -> bool {
+    let srv = s.checkout.active_untracked().clone();
+    missing_on_server(s, &srv, id, hint_parent, Some(tx))
+}
+
+pub fn missing_on_server(
+    s: &mut App,
+    srv: &ServerKey,
+    id: &str,
+    hint_parent: Option<&str>,
+    tx: Option<&mut Tx>,
+) -> bool {
     if rune::Tracked::untracked(&s.queue.starts).has_rollback(id) {
         return false;
     }
-    let srv = server(s);
     let parent = hint_parent
         .filter(|p| *p != id)
         .map(str::to_owned)
-        .or_else(|| direct_parent(s, &srv, id));
-    let pruned = prune_stub(s, id);
-    let effects = s.services.session_states.apply(&srv, id, parent.as_deref(), ResolutionEvent::Missing);
-    if !s.route.is_session(id) && !s.tabs.iter().any(|t| !t.is_draft() && t.id == id) {
-        s.forget_history(|_, hid| hid == id);
+        .or_else(|| direct_parent_on(s, srv, id));
+    let on_active = srv == s.checkout.active_untracked();
+    let pruned = if on_active {
+        prune_stub(s, id)
+    } else {
+        crate::servers::runtime::with_server_no_snap(s, srv, |s| prune_stub(s, id)).unwrap_or(false)
+    };
+    let effects = s
+        .services
+        .session_states
+        .apply(srv.as_str(), id, parent.as_deref(), ResolutionEvent::Missing);
+    let is_routed = matches!(
+        rune::Tracked::untracked(&s.route),
+        Route::Session { id: open, server } if server == srv && open == id
+    );
+    let has_tab = rune::Tracked::untracked(&s.tabs)
+        .iter()
+        .any(|t| !t.is_draft() && t.server == *srv && t.id == id);
+    if !is_routed && !has_tab {
+        if on_active {
+            s.forget_history(|_, hid| hid == id);
+        } else {
+            crate::servers::runtime::with_server_no_snap(s, srv, |s| {
+                s.forget_history(|_, hid| hid == id);
+            });
+        }
     }
-    run(s, effects, tx) || pruned
+    run_opt(s, effects, tx) || pruned
 }
 
 /// The server came back: what didn't resolve tries again.
