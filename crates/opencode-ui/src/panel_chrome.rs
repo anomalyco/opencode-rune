@@ -45,20 +45,24 @@ fn sidebar_toggle_shell(p: &Pal, key: &'static str, open: bool, disabled: bool, 
     // `session-review-v2-sidebar-toggle`: 8 from the inline start, or from the inline end with
     // the sidebar on the end edge (`data-sidebar-side="end"`).
     let b = if end { el().pin(None, Some(9.5), Some(8.0), None) } else { el().absolute(8.0, 9.5) };
+    // A disabled IconButton draws at half opacity, its expanded fill too. Multiplying 0.5 into
+    // `fill` and `icon` ink directly avoids isolating the button into an offscreen `Kind::Layer`.
+    let alpha = if disabled { 0.5 } else { 1.0 };
+    let fill = if open { p.layer2.alpha(p.layer2.a * alpha) } else { Color::TRANSPARENT };
+    let ink = p.icon.alpha(p.icon.a * alpha);
     let b = b
         .key(key)
         .size(36.0, 28.0)
         .radius(6.0)
         .center()
-        .fill(if open { p.layer2 } else { Color::TRANSPARENT })
+        .fill(fill)
         .role("button")
         .label_static(opencode_i18n::t!("ui.sessionReviewV2.toggleSidebar"))
         .help(opencode_i18n::t!("ui.sessionReviewV2.toggleSidebar"))
         .help_keys(crate::keymap::Bind::TreeToggle.keycaps())
-        .child(icon(&FILETREE, 16.0).color(p.icon));
-    // A disabled IconButton draws at half opacity, its expanded fill too.
+        .child(icon(&FILETREE, 16.0).color(ink));
     if disabled {
-        return b.opacity(0.5).inert();
+        return b.inert();
     }
     b
         .hover(if open { p.layer2 } else { p.hover })

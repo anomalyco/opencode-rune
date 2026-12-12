@@ -301,6 +301,7 @@ impl<'a> Drum<'a> {
             .width_leads()
             .animated_changes()
             .clip_fade_linear(0.0, pad_y, edge_x, pad_y)
+            .clip_fade_while_moving()
             .child(strip);
 
         if self.shrink {
