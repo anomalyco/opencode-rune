@@ -319,6 +319,11 @@ fn quiet_view<S: TimelineHost>(s: &S, p: &Pal, c: &Compaction, run: Run) -> El {
         0.0
     };
     let mut bar = col().key("bar").w_full().child(divider);
+    if expandable {
+        // Keep `bar` opaque before opening so opening at the pinned end never tweens its fill
+        // from transparent and lets rising summary lines bleed through `"Compacted"` (`style.rs`).
+        bar = bar.fill(p.bg_base);
+    }
     let mut bar_anchor = None;
     if open || shutting {
         // While open it sticks to the timeline's top until the summary scrolls past, so it shuts
