@@ -147,7 +147,7 @@ impl TimelineVetoReport {
         }
         self.pose_wheel_frames += pose.wheel;
         self.pose_admitted += u64::from(pose.admitted > 0);
-        self.narrow_frames += u64::from(!facts.has(ScrollFacts::STICKY_HEADER));
+        self.narrow_frames += u64::from(!facts.has(ScrollFacts::IDENTITY_HEADER));
         self.more_above_frames += u64::from(facts.has(ScrollFacts::MORE_ABOVE));
         for (i, n) in self.blockers.iter_mut().enumerate() {
             *n += u64::from(mask & (1 << i) != 0);

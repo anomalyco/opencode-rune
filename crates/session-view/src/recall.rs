@@ -91,26 +91,24 @@ impl ScrollFacts {
     pub const NESTED_SCROLLER: u16 = 1 << 7;
     /// Older messages still to land above (the `above` spacer is mounted).
     pub const MORE_ABOVE: u16 = 1 << 8;
+    /// Stationary session identity header sits over the timeline's top (wide mode, `top > 0.0`).
+    pub const IDENTITY_HEADER: u16 = 1 << 9;
     /// Set on every build, so an unbuilt scrollport is never read as "no blockers".
     pub const BUILT: u16 = 1 << 15;
 
-    /// The facts of `timeline::timeline`'s scrollport: always `stick_bottom` with a fade.
-    /// `list`: `None` without rows, `Some(eager)` with them (rows always get a visible-rows observer).
+    /// Structural facts of `timeline::timeline_with_top`'s scrollport (`rune#6503` certified:
+    /// clears `STICK_BOTTOM`, `FADE`, `STICKY_HEADER`, `ROOT_OBSERVER`, and `ROWS_OBSERVER`,
+    /// recording `IDENTITY_HEADER` when `header` is mounted above the viewport).
     pub fn timeline(
         header: bool,
         list: Option<bool>,
         nested: bool,
         more_above: bool,
-        observer: bool,
     ) -> Self {
         let flag = |on: bool, bit: u16| if on { bit } else { 0 };
         Self(
             Self::BUILT
-                | Self::STICK_BOTTOM
-                | Self::FADE
-                | flag(header, Self::STICKY_HEADER)
-                | flag(observer, Self::ROOT_OBSERVER)
-                | flag(list.is_some(), Self::ROWS_OBSERVER)
+                | flag(header, Self::IDENTITY_HEADER)
                 | flag(list == Some(true), Self::EAGER_LIST)
                 | flag(list.is_none(), Self::NO_LIST)
                 | flag(nested, Self::NESTED_SCROLLER)
@@ -179,6 +177,12 @@ impl Recall {
             let [_, y, _, h] = rows.get(key)?.drawn.get();
             (h > 0.0 && y + h > top + 0.5).then(|| (key.clone(), y, top))
         })
+    }
+
+    /// Current vertical scroll offset of `session`'s timeline from quiet `drawn_rect_into` rects.
+    pub fn scroll_offset(&self, session: &str) -> Option<f32> {
+        let marks = self.marks.borrow().get(session)?.clone();
+        marks.scroll_offset()
     }
 
     pub fn forget(&self, session: &str) {
@@ -269,19 +273,22 @@ impl Marks {
         self.at_top.set(at_top);
     }
 
-    /// How far the timeline's first row is scrolled above the viewport's content top when row 0 is
-    /// visible (so virtualized `before` is zero). Assumes no `"above"` spacer is mounted
-    /// (`!more_above`); returns `None` once row 0 scrolls out of view or before the first draw.
-    pub fn scrolled_above(&self) -> Option<f32> {
-        if !self.at_top.get() {
-            return None;
-        }
+    /// Quiet vertical scroll offset read from the last drawn `view` and `stack` rects
+    /// (`(vy + header_h - sy).max(0.0)`), or `None` before both rects draw.
+    pub fn scroll_offset(&self) -> Option<f32> {
         let [_, vy, _, vh] = self.view.get();
         let [_, sy, _, sh] = self.stack.get();
         if vh <= 0.0 || sh <= 0.0 {
             return None;
         }
         Some((vy + self.header_h.get() - sy).max(0.0))
+    }
+
+    /// How far the timeline's first row is scrolled above the viewport's content top when row 0 is
+    /// visible (so virtualized `before` is zero). Assumes no `"above"` spacer is mounted
+    /// (`!more_above`); returns `None` once row 0 scrolls out of view or before the first draw.
+    pub fn scrolled_above(&self) -> Option<f32> {
+        self.at_top.get().then(|| self.scroll_offset()).flatten()
     }
 
     /// The timeline viewport's drawn height from the last frame, once drawn.

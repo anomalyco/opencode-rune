@@ -119,6 +119,7 @@ pub(super) fn build_body<H: FilesHost + 'static>(
     let vdoc = Rc::clone(&slot.doc);
     let heights = Rc::clone(&slot.heights);
     let recall = Rc::clone(&slot.recall);
+    let tables = Rc::clone(&slot.tables);
     let mount_guard = recall.acquire_mount();
 
     let env_stamp = compute_env_stamp(p);
@@ -142,17 +143,28 @@ pub(super) fn build_body<H: FilesHost + 'static>(
 
     let est_vdoc = Rc::clone(&vdoc);
     let est_heights = Rc::clone(&heights);
+    let est_tables = Rc::clone(&tables);
     let estimate_fn = move |_: &H, row_idx: usize| -> Option<f32> {
-        let min_h = est_vdoc.rows.get(row_idx)?.min_height;
+        let row = est_vdoc.rows.get(row_idx)?;
+        let fallback = row
+            .table_piece()
+            .and_then(|(tidx, ord)| {
+                let tbls = est_tables.try_borrow().ok()?;
+                let plan = tbls.get_cached(tidx)?;
+                super::tables::estimate_piece_height(plan, ord, super::READ_W)
+                    .map(|h| h + row.top_margin)
+            })
+            .unwrap_or(row.min_height);
         let h = est_heights
             .try_borrow()
-            .map_or(min_h, |tbl| tbl.estimate(env_stamp, row_idx, min_h));
+            .map_or(fallback, |tbl| tbl.estimate(env_stamp, row_idx, fallback));
         Some(h)
     };
 
     let build_vdoc = Rc::clone(&vdoc);
     let build_heights = Rc::clone(&heights);
     let build_recall = Rc::clone(&recall);
+    let build_tables = Rc::clone(&tables);
     let build_ctx = Rc::clone(&ctx);
     let build_fn = move |s: &H, row_idx: usize| -> El {
         let _keep_mounted = &mount_guard;
@@ -162,6 +174,7 @@ pub(super) fn build_body<H: FilesHost + 'static>(
             &build_vdoc,
             &build_heights,
             &build_recall,
+            &build_tables,
             row_idx,
         )
     };
@@ -218,6 +231,7 @@ fn render_virtual_row<H: FilesHost + 'static>(
     vdoc: &Rc<VirtualDoc>,
     heights: &Rc<std::cell::RefCell<super::cache::HeightTable>>,
     recall: &Rc<super::cache::DocRecall>,
+    tables: &Rc<std::cell::RefCell<super::tables::TablePlanCache>>,
     row_idx: usize,
 ) -> El {
     let Some(&row_meta) = vdoc.rows.get(row_idx) else {
@@ -271,6 +285,23 @@ fn render_virtual_row<H: FilesHost + 'static>(
         let Some(body) = vdoc.body_str(doc.text()) else {
             return el();
         };
+        if let Some((table_idx, ordinal)) = row_meta.table_piece() {
+            return super::tables::render_piece::<H>(
+                &ctx.pal,
+                &ctx.sid,
+                &ctx.path,
+                &ctx.base,
+                &ctx.found,
+                ctx.style_stamp,
+                ctx.paths_rev,
+                vdoc,
+                body,
+                find_view,
+                tables,
+                table_idx,
+                ordinal,
+            );
+        }
         let Some(raw_slice) = body.get(row_meta.src_range()) else {
             return el();
         };

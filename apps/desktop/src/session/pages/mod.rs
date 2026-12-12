@@ -22,7 +22,6 @@ const MEMORY_BYTES: usize = 4 << 20;
 pub const WARM: usize = 2;
 #[cfg(target_arch = "wasm32")]
 pub const WARM: usize = 0;
-const NEAR_TOP: f32 = 200.0;
 
 mod bridge;
 #[cfg(not(target_arch = "wasm32"))]
@@ -209,22 +208,17 @@ impl State {
         if hit { near.clear(); drop(near); rune::Tracked::touch(self.near_top_track.as_ref()); }
     }
 
-    /// For session `id`'s timeline scroll viewport: standing near its top, the next poll reads
-    /// the page before it.
-    pub fn watch_top(&self, id: &str) -> impl Fn(rune::ScrollPos) + 'static {
-        let (near, track, wake, id) = (self.near_top.clone(), self.near_top_track.clone(), self.wake.clone(), id.to_owned());
-        move |at| {
-            // Require a scrollable viewport off its bottom edge (`max > 0` and `offset + 1 < max`).
-            let is = at.max[1] > 0.0 && at.offset[1] < NEAR_TOP && at.offset[1] + 1.0 < at.max[1];
-            let mut n = near.borrow_mut();
-            let flipped = if is && *n != id { *n = id.clone(); true } else if !is && *n == id { n.clear(); true } else { false };
-            drop(n);
-            if flipped {
-                rune::Tracked::touch(track.as_ref());
-                let wake = wake.borrow().clone();
-                if let Some(wake) = wake { wake(); }
-            }
+    /// Records whether session `id`'s timeline stands near its top (`El::on_near_top_if`),
+    /// returning `true` only when the flip alters the slow older-page loading indicator.
+    pub fn set_near_top(&self, id: &str, is_near: bool) -> bool {
+        let mut n = self.near_top.borrow_mut();
+        let flipped = if is_near && *n != id { *n = id.to_owned(); true } else if !is_near && *n == id { n.clear(); true } else { false };
+        drop(n);
+        if flipped {
+            rune::Tracked::touch(self.near_top_track.as_ref());
+            if let Some(wake) = self.wake.borrow().clone() { wake(); }
         }
+        flipped && matches!(self.histories.get(self.server(), id), Some(History::Loading { slow: true, .. }))
     }
 
     /// Whether `id`'s transcript has a gap under its boot preview still to read.
