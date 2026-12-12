@@ -349,11 +349,19 @@ pub fn side_region<H: PanelsHost + 'static>(
             .grow(1.0)
             .min_h(0.0);
         if shown && side_mounted(host) {
+            let view_sid = active_sid.unwrap_or("none");
+            let (mut body_key_buf, mut body_key_owned) = ([0u8; 160], String::new());
+            let body_key = super::pane::stack_region_key(
+                &mut body_key_buf,
+                &mut body_key_owned,
+                "side-body-",
+                view_sid,
+            );
             let body = if !col_open {
                 // Closing flight (`CLOSE_FADE`): validate the cached `ResolvedRegion` against the
                 // active pane's session so rapid tab switches never mix outgoing panel content into
                 // an incoming session, while freezing same-session closes via `rune::memo` with
-                // zero tracked route reads inside `"side-body"`.
+                // zero tracked route reads inside `"side-body-{view_session}"`.
                 let panel_sid = host.panel_session_id();
                 let reg = peek_resolved_side_region(side).filter(|r| {
                     panel_sid == Some(r.session_id.as_str())
@@ -379,17 +387,20 @@ pub fn side_region<H: PanelsHost + 'static>(
                         .hash(&mut h);
                     h.finish()
                 };
-                rune::memo("side-body", closing_ver, || {
-                    let Some(reg) = reg else {
-                        return col().key("side-body").w_full().grow(1.0).min_h(0.0);
+                rune::memo(body_key, closing_ver, || {
+                    let inner = match reg {
+                        Some(reg) => {
+                            let col_h = side.col_drag_h.get().unwrap_or_else(|| 720.0 / host.zoom());
+                            let ratio = side
+                                .sessions
+                                .get(&reg.session_id)
+                                .and_then(|st| st.split_ratio)
+                                .unwrap_or(SPLIT_DEFAULT_RATIO);
+                            region_body(host, p, &reg, w, col_h, col_h, scale, false, ratio, false)
+                        }
+                        None => col().key("side-body").w_full().grow(1.0).min_h(0.0),
                     };
-                    let col_h = side.col_drag_h.get().unwrap_or_else(|| 720.0 / host.zoom());
-                    let ratio = side
-                        .sessions
-                        .get(&reg.session_id)
-                        .and_then(|st| st.split_ratio)
-                        .unwrap_or(SPLIT_DEFAULT_RATIO);
-                    region_body(host, p, &reg, w, col_h, col_h, scale, false, ratio, false)
+                    col().w_full().grow(1.0).min_h(0.0).child(inner)
                 })
             } else {
                 let compact = crate::width::active_compact_in_pane(host, SessionPane::Side);
@@ -444,37 +455,40 @@ pub fn side_region<H: PanelsHost + 'static>(
                     (host.composer_focused_untracked(), opencode_ui::style::a11y_active()),
                 );
                 // Leave the `region_with` placeholder unmodified for Rune's `same_root_el` reuse.
-                rune::region_with("side-body", body_inputs, || {
-                    let Some(reg) = resolve_side_region(host) else {
-                        return col().key("side-body").w_full().grow(1.0).min_h(0.0);
-                    };
-                    let (exact_col_h, body_col_h, col_h_known) = if resizing_bottom {
-                        // Derive exact `side-column` height from idle `col_base_h - bottom_reserve`
-                        // so split ratio tracks the dock 1:1 with zero `Phase::Down` shift and zero
-                        // raw `layout_with` registration; only `body_col_h` quantizes to 32 pt buckets.
-                        let bch = f32::from_bits(body_col_key);
-                        (live_col_h, bch, false)
-                    } else {
-                        let measured = cx.layout_with("side-column", |r| r[3]);
-                        let exact = measured.unwrap_or(720.0 / host.zoom());
-                        side.col_drag_h.set(Some(exact));
-                        if let Some(m) = measured {
-                            side.col_base_h.set(Some(m + bottom_reserve));
+                rune::region_with(body_key, body_inputs, || {
+                    let inner = match resolve_side_region(host) {
+                        Some(reg) => {
+                            let (exact_col_h, body_col_h, col_h_known) = if resizing_bottom {
+                                // Derive exact `side-column` height from idle `col_base_h - bottom_reserve`
+                                // so split ratio tracks the dock 1:1 with zero `Phase::Down` shift and zero
+                                // raw `layout_with` registration; only `body_col_h` quantizes to 32 pt buckets.
+                                let bch = f32::from_bits(body_col_key);
+                                (live_col_h, bch, false)
+                            } else {
+                                let measured = cx.layout_with("side-column", |r| r[3]);
+                                let exact = measured.unwrap_or(720.0 / host.zoom());
+                                side.col_drag_h.set(Some(exact));
+                                if let Some(m) = measured {
+                                    side.col_base_h.set(Some(m + bottom_reserve));
+                                }
+                                (exact, exact, measured.is_some_and(|m| m.is_finite() && m > 0.0))
+                            };
+                            let geom_known = !resizing_w
+                                && !resizing_split
+                                && !resizing_bottom
+                                && !flying_pose
+                                && zoomed_w.is_finite()
+                                && zoomed_w > 0.0
+                                && body_w.is_finite()
+                                && body_w > 0.0
+                                && scale.is_finite()
+                                && scale > 0.0
+                                && col_h_known;
+                            region_body(host, p, &reg, body_w, exact_col_h, body_col_h, scale, geom_known, ratio, clip_rounded)
                         }
-                        (exact, exact, measured.is_some_and(|m| m.is_finite() && m > 0.0))
+                        None => col().key("side-body").w_full().grow(1.0).min_h(0.0),
                     };
-                    let geom_known = !resizing_w
-                        && !resizing_split
-                        && !resizing_bottom
-                        && !flying_pose
-                        && zoomed_w.is_finite()
-                        && zoomed_w > 0.0
-                        && body_w.is_finite()
-                        && body_w > 0.0
-                        && scale.is_finite()
-                        && scale > 0.0
-                        && col_h_known;
-                    region_body(host, p, &reg, body_w, exact_col_h, body_col_h, scale, geom_known, ratio, clip_rounded)
+                    col().w_full().grow(1.0).min_h(0.0).child(inner)
                 })
             };
             card = card.child(body);

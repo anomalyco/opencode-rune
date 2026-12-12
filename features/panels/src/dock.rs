@@ -14,6 +14,28 @@ use crate::tabs::session_tab_pane;
 use crate::view::{SIDE_SPRING, pane_box};
 use crate::width::bottom_height;
 
+#[inline]
+fn stack_region_key<'a>(
+    buf: &'a mut [u8; 160],
+    overflow: &'a mut String,
+    prefix: &str,
+    id: &str,
+) -> &'a str {
+    let len = prefix.len() + id.len();
+    if let Some(dst) = buf.get_mut(..len) {
+        dst[..prefix.len()].copy_from_slice(prefix.as_bytes());
+        dst[prefix.len()..].copy_from_slice(id.as_bytes());
+        if let Ok(s) = std::str::from_utf8(dst) {
+            return s;
+        }
+    }
+    overflow.clear();
+    overflow.reserve(len);
+    overflow.push_str(prefix);
+    overflow.push_str(id);
+    overflow.as_str()
+}
+
 /// Pinned tabs always live at the side (`resolve_side_region_now`). A bottom tab must
 /// therefore be stored in that pane, or be a New tab in it. Only ask providers then;
 /// an empty dock doesn't need the Review file count or a terminal's title.
@@ -122,51 +144,56 @@ pub fn bottom_dock<H: PanelsHost + 'static>(
         (host.composer_focused_untracked(), host.stage_active(), host.narrow(), opencode_ui::style::a11y_active()),
         eh.finish(),
     );
-    let body = rune::region_with("bottom-body", body_inputs, || {
+    let (mut body_key_buf, mut body_key_owned) = ([0u8; 160], String::new());
+    let body_key = stack_region_key(&mut body_key_buf, &mut body_key_owned, "bottom-body-", &reg.view_session);
+    let body = rune::region_with(body_key, body_inputs, || {
         // Replays cached `ResolvedRegion` tracked reads into this region (O(1) cache hit).
-        let Some(live_reg) = crate::state::resolve_side_region(host) else {
-            return col().key("bottom-body").w_full().grow(1.0).min_h(0.0);
+        let inner = match crate::state::resolve_side_region(host) {
+            Some(live_reg) => {
+                let geom_known = open
+                    && !resizing_w
+                    && !resizing_h
+                    && body_w.is_finite()
+                    && body_w > 0.0
+                    && body_h.is_finite()
+                    && body_h > 0.0
+                    && scale.is_finite()
+                    && scale > 0.0;
+                let side_w = crate::width::side_width(host, host.side().laid_w.get());
+                let pose_target =
+                    crate::menus::designated_pose_pane(host, &live_reg, side_w, body_w, geom_known);
+                let pose_owner = pose_target
+                    .and_then(|(p, t)| (t == crate::menus::PosePaneTarget::Launcher).then_some(p));
+                let bottom_corners = pose_target
+                    .and_then(|(p, t)| (p == SessionPane::Bottom).then_some(t.bottom_corners()));
+                let mut frame = col()
+                    .key("bottom-body")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0);
+                frame = match bottom_corners {
+                    Some([br, bl]) => frame.clip_corners([10.0, 10.0, br, bl]),
+                    None => frame.clip_rounded(10.0),
+                };
+                // The dock spans the window past the sidebar, 8 in from each side.
+                frame.child(
+                    pane_box(
+                        host,
+                        p,
+                        &live_reg,
+                        SessionPane::Bottom,
+                        (body_w, body_h),
+                        scale,
+                        false,
+                        pose_owner,
+                    )
+                    .grow(1.0)
+                    .min_h(0.0),
+                )
+            }
+            None => col().key("bottom-body").w_full().grow(1.0).min_h(0.0),
         };
-        let geom_known = open
-            && !resizing_w
-            && !resizing_h
-            && body_w.is_finite()
-            && body_w > 0.0
-            && body_h.is_finite()
-            && body_h > 0.0
-            && scale.is_finite()
-            && scale > 0.0;
-        let side_w = crate::width::side_width(host, host.side().laid_w.get());
-        let pose_target =
-            crate::menus::designated_pose_pane(host, &live_reg, side_w, body_w, geom_known);
-        let pose_owner = pose_target
-            .and_then(|(p, t)| (t == crate::menus::PosePaneTarget::Launcher).then_some(p));
-        let bottom_corners = pose_target
-            .and_then(|(p, t)| (p == SessionPane::Bottom).then_some(t.bottom_corners()));
-        let mut frame = col()
-            .key("bottom-body")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0);
-        frame = match bottom_corners {
-            Some([br, bl]) => frame.clip_corners([10.0, 10.0, br, bl]),
-            None => frame.clip_rounded(10.0),
-        };
-        // The dock spans the window past the sidebar, 8 in from each side.
-        frame.child(
-            pane_box(
-                host,
-                p,
-                &live_reg,
-                SessionPane::Bottom,
-                (body_w, body_h),
-                scale,
-                false,
-                pose_owner,
-            )
-            .grow(1.0)
-            .min_h(0.0),
-        )
+        col().w_full().grow(1.0).min_h(0.0).child(inner)
     });
     let handle = rune::el()
         .key("bottom-resize")
