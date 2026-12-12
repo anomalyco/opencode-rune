@@ -27,13 +27,10 @@ use super::{
 };
 use crate::App;
 
-/// Maximum interval (seconds) between OS `WindowHandle::scale()` refreshes when no tracked
-/// `window`, `settings`, or `zoom` cell moved (covers cross-monitor DPI moves).
-const SCALE_REFRESH_SECS: f64 = 0.25;
-
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct ScaleKey {
     window_ver: u64,
+    live_scale_bits: u32,
     window_scale_bits: u32,
     settings_ver: u64,
     zoom_bits: u32,
@@ -92,7 +89,7 @@ impl DockFaceSnap {
 /// Untracked per-window preamble caches stored inside `TickFrame` (`Cell<PreambleCache>`).
 #[derive(Clone, Copy, Default)]
 pub(crate) struct PreambleCache {
-    scale: Option<(ScaleKey, f32, f64)>,
+    scale: Option<(ScaleKey, f32)>,
     history: Option<HistoryKey>,
     last_clock_sec: Option<i64>,
     inbox_wake_wrap: (usize, u64),
@@ -180,21 +177,22 @@ pub(crate) fn run_preamble(
     #[cfg(target_arch = "wasm32")]
     let _ = host_inbox_mail_seq;
 
+    let win = Tracked::untracked(&s.window);
+    let live_scale_bits = crate::windows::handle(&win.id)
+        .and_then(|h| h.scale().map(|sc| (sc as f32).to_bits()))
+        .unwrap_or(0);
     let skey = ScaleKey {
         window_ver: Tracked::version(&s.window),
-        window_scale_bits: Tracked::untracked(&s.window).scale.to_bits(),
+        live_scale_bits,
+        window_scale_bits: win.scale.to_bits(),
         settings_ver: Tracked::version(&s.settings),
         zoom_bits: s.effective_zoom_untracked().to_bits(),
     };
     let scale = match cache.scale {
-        Some((prev, cached, checked_at))
-            if prev == skey && now >= checked_at && now - checked_at < SCALE_REFRESH_SECS =>
-        {
-            cached
-        }
+        Some((prev, cached)) if prev == skey => cached,
         _ => {
             let fresh = crate::windows::view_scale(s);
-            cache.scale = Some((skey, fresh, now));
+            cache.scale = Some((skey, fresh));
             fresh
         }
     };
@@ -248,11 +246,16 @@ pub(super) struct CadenceCertKey {
     media_wake_seq: u64,
     host_inbox_mail_seq: u64,
     focus_hash: u64,
+    narrow_view_hash: u64,
     browser_dormancy_sig: u64,
     parked_wake_seq: u64,
+    render_anchor: (u64, bool),
+    active_anchor: u64,
+    active_renderer: rune::RendererKind,
+    render_tier: Option<rune::RenderTier>,
     servers: (u64, u64, u64, u64, u64),
     aux_epochs: [u64; 10],
-    flags: u16,
+    flags: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -299,31 +302,33 @@ fn capture_cert_key(
     #[cfg(not(target_arch = "wasm32"))]
     let (conn_ver, outbound_ver) = s.browser_rpc_cert_epochs();
     #[cfg(target_arch = "wasm32")]
-    let (conn_ver, outbound_ver) = (0, 0);
+    let (conn_ver, outbound_ver) = (0_u64, 0_u64);
     #[cfg(not(target_arch = "wasm32"))]
     let sidecar_pub = crate::servers::sidecar::published_version();
     #[cfg(target_arch = "wasm32")]
-    let sidecar_pub = 0;
+    let sidecar_pub = 0_u64;
     #[cfg(not(target_arch = "wasm32"))]
     let egg_cap = crate::egg::sound::capturing();
     #[cfg(target_arch = "wasm32")]
     let egg_cap = false;
-    let flags = u16::from(tx.window_visible())
-        | (u16::from(plugins.window_blurred.get()) << 1)
-        | (u16::from(plugins.dark.get()) << 2)
-        | (u16::from(plugins.asked.get()) << 3)
-        | (u16::from(crate::rune_mcp::has_pending_mail(s)) << 4)
-        | (u16::from(crate::storage::is_ready()) << 5)
-        | (u16::from(crate::menubar::is_active()) << 6)
-        | (u16::from(crate::updater::shared_enabled()) << 7)
-        | (u16::from(crate::launch::trace::held().is_some()) << 8)
-        | (u16::from(crate::launch::onboarding::is_pending()) << 9)
-        | (u16::from(egg_cap) << 10)
-        | (u16::from(session_view::timeline::projection_climbing()) << 11)
-        | (u16::from(opencode_code_view::any_pending_docs()) << 12)
-        | (u16::from(s.plugin_has_running_app_half()) << 13)
-        | (u16::from(crate::dictation::needs_poll(s)) << 14)
-        | (u16::from(s.persists()) << 15);
+    let flags = u32::from(tx.window_visible())
+        | (u32::from(plugins.window_blurred.get()) << 1)
+        | (u32::from(plugins.dark.get()) << 2)
+        | (u32::from(plugins.asked.get()) << 3)
+        | (u32::from(crate::rune_mcp::has_pending_mail(s)) << 4)
+        | (u32::from(crate::storage::is_ready()) << 5)
+        | (u32::from(crate::menubar::is_active()) << 6)
+        | (u32::from(crate::updater::shared_enabled()) << 7)
+        | (u32::from(crate::launch::trace::held().is_some()) << 8)
+        | (u32::from(crate::launch::onboarding::is_pending()) << 9)
+        | (u32::from(egg_cap) << 10)
+        | (u32::from(session_view::timeline::projection_climbing()) << 11)
+        | (u32::from(opencode_code_view::any_pending_docs()) << 12)
+        | (u32::from(s.plugin_has_running_app_half()) << 13)
+        | (u32::from(crate::dictation::needs_poll(s)) << 14)
+        | (u32::from(s.persists()) << 15)
+        | (u32::from(s.narrow()) << 16)
+        | (u32::from(session_view::TimelineHost::software_decorative_reduced(s)) << 17);
     CadenceCertKey {
         tracked_mutation_epoch: rune::tracked::current_mutation_epoch(),
         plugin_epoch: crate::plugin_host::epoch(),
@@ -332,8 +337,13 @@ fn capture_cert_key(
         media_wake_seq: plugins.media_wake_seq.load(Ordering::Acquire),
         host_inbox_mail_seq,
         focus_hash: str_hash(tx.focused()),
+        narrow_view_hash: str_hash(Some(s.narrow_view())),
         browser_dormancy_sig: dormancy_sig(s, host_inbox_mail_seq, dormancy),
         parked_wake_seq,
+        render_anchor: crate::plugin_host::services::timeline::render_anchor_state(s),
+        active_anchor: crate::plugin_host::services::timeline::active_anchor_stamp(s),
+        active_renderer: s.active_renderer(),
+        render_tier: s.render_tier(),
         servers: crate::plugin_host::services::servers_version_parts(s),
         aux_epochs: [
             crate::plugin_host::signal_epoch(),

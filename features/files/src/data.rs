@@ -101,14 +101,15 @@ impl crate::FilesPane {
                     break;
                 }
             }
+            // Check `is_pending()` before `lands()` (matching `poll.rs`) so an image finishing
+            // decode between the two checks cannot make both return `false` and certify clean.
             for img in ws.images.values() {
-                if img.lands() {
+                if img.is_pending() {
+                    certifiable_clean = false;
+                } else if img.lands() {
                     any_work = true;
                     certifiable_clean = false;
                     break;
-                }
-                if img.is_pending() {
-                    certifiable_clean = false;
                 }
             }
             if any_work {

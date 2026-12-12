@@ -416,13 +416,24 @@ pub(super) fn reconcile_sessions(app: &mut App, now: Instant) -> bool {
         let tabs = Tracked::untracked(&app.tabs);
         let st = app.kernel.slots.untracked(&BROWSER_RPC);
         scratch.open_dirs.clear();
-        for key in &st.routed_sessions {
+        let mut insert_tab = |key: &Key| {
+            if scratch.open_dirs.contains_key(key) { return; }
             if let Some(t) = tabs.iter().find(|t| !t.is_draft() && t.server == key.0 && t.id == key.1 && !pending_create(&t.server, &t.id)) {
                 let mut dir = String::new();
                 if update_tab_dir(app, active_srv, parked_unchanged, key, t, &mut dir) {
                     scratch.open_dirs.insert(key.clone(), dir);
                 }
             }
+        };
+        for key in &st.routed_sessions {
+            insert_tab(key);
+        }
+        // Include the newly routed tab before resolving `routed_now` so restored tabs whose
+        // session metadata has not yet loaded retain their saved `Tab.directory` fallback.
+        if let Route::Session { server: rk, id } = Tracked::untracked(&app.route)
+            && !pending_create(rk, id)
+        {
+            insert_tab(&(rk.clone(), id.clone()));
         }
     } else {
         let tabs = Tracked::untracked(&app.tabs);

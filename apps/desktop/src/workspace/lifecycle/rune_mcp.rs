@@ -491,7 +491,6 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
         .try_untracked(&RUNE_MCP_STAMP)
         .and_then(|c| c.held_call.borrow_mut().take());
     let first = held.or_else(|| opencode_feature_workspace_tools::rune_mcp::try_recv_call(s));
-    let mut deferred_sync = false;
     if !is_deferring_route_sync(s) {
         let inputs = sync_inputs(s);
         let prev = s.kernel.slots.try_untracked(&RUNE_MCP_STAMP).and_then(|c| c.sync.get());
@@ -517,16 +516,8 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
                 if let Some(slot) = s.kernel.slots.try_untracked(&RUNE_MCP_STAMP) {
                     apply_sync_defer(slot, SyncDeferEvent::Synced, tx);
                 }
-            } else {
-                deferred_sync = true;
             }
         } else if let Some(slot) = s.kernel.slots.try_untracked(&RUNE_MCP_STAMP) {
-            apply_sync_defer(slot, SyncDeferEvent::Synced, tx);
-        }
-    }
-    if deferred_sync && first.is_some() {
-        run_sync_window(s);
-        if let Some(slot) = s.kernel.slots.try_untracked(&RUNE_MCP_STAMP) {
             apply_sync_defer(slot, SyncDeferEvent::Synced, tx);
         }
     }

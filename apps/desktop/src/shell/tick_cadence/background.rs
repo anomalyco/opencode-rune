@@ -41,13 +41,17 @@ impl ParkedReadiness {
     }
 }
 
-/// O(1) UI-thread structural stamp covering non-waker inputs read by `Half::parked_readiness`
-/// (server switches, layout changes to Inbox, launch/route/tab/link/queue mutations).
+/// O(1) UI-thread structural stamp covering non-waker inputs read by `Half::parked_readiness`,
+/// parked snapshot staleness (`snap::is_parked_stale`), and archived fetches (server switches,
+/// health, settings, menus/unread/preferences, permissions, sandboxes, layout, launch, queue).
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct BgUiStamp {
     pub(crate) parked_len: usize,
     pub(crate) checkout_ver: u64,
     pub(crate) runtime_ver: u64,
+    pub(crate) servers_ver: u64,
+    pub(crate) servers_health_ver: u64,
+    pub(crate) settings_ver: u64,
     pub(crate) launch_ver: u64,
     pub(crate) route_ver: u64,
     pub(crate) tabs_ver: u64,
@@ -55,23 +59,43 @@ pub(crate) struct BgUiStamp {
     pub(crate) server_links_ver: u64,
     pub(crate) session_states_ver: u64,
     pub(crate) queue_ver: u64,
+    pub(crate) menus_ver: u64,
+    pub(crate) menu_gens: (u64, u64),
+    pub(crate) permissions_ver: u64,
+    pub(crate) project_sandboxes_ver: u64,
     pub(crate) sidebar_redraw: bool,
 }
 
 #[inline]
 pub(crate) fn capture_bg_ui_stamp(s: &crate::App) -> BgUiStamp {
     use rune::Tracked;
+    let sl = &s.kernel.slots;
     BgUiStamp {
         parked_len: crate::servers::runtime::parked_count(s),
         checkout_ver: s.checkout.version(),
         runtime_ver: crate::servers::runtime::version(),
+        servers_ver: crate::servers::version(),
+        servers_health_ver: crate::servers::health::version(),
+        settings_ver: Tracked::version(&s.settings),
         launch_ver: Tracked::version(&s.launch),
         route_ver: Tracked::version(&s.route),
         tabs_ver: Tracked::version(&s.tabs),
         layout_ver: Tracked::version(&s.layout),
         server_links_ver: Tracked::version(&s.services.server_links),
         session_states_ver: Tracked::version(&s.services.session_states),
-        queue_ver: Tracked::version(&s.queue.starts) ^ Tracked::version(&s.inboxes).rotate_left(17),
+        queue_ver: Tracked::version(&s.queue.starts)
+            ^ Tracked::version(&s.inboxes).rotate_left(17)
+            ^ Tracked::version(&s.pending).rotate_left(31)
+            ^ Tracked::version(&s.requests).rotate_left(47),
+        menus_ver: sl.try_tracked(&crate::session_menu::MENUS).map_or(0, Tracked::version),
+        menu_gens: (
+            crate::session_menu::unread::current_generation(),
+            crate::session_menu::preferences::current_generation(),
+        ),
+        permissions_ver: sl
+            .try_tracked(&crate::permission::PERMISSION_SENT)
+            .map_or(0, Tracked::version),
+        project_sandboxes_ver: opencode_kit::model::project_sandboxes_version(),
         sidebar_redraw: s.sidebar_inbox.state_untracked().redraw,
     }
 }
