@@ -425,6 +425,11 @@ pub trait ConnectHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback + 
     fn open_usage(&mut self, _tx: &mut Tx) {}
     /// Opens the model picker filtered to OpenCode Go models.
     fn open_go_model_picker(&mut self, _tx: &mut Tx) {}
+    /// Whether the server enables the experimental `go_onboarding` flag at `dir` (or the server's
+    /// default location when `dir` is `None`, `packages/app/src/providers/connect/dialog.tsx`, `opencode#70458`).
+    fn go_onboarding_enabled(&self, _dir: Option<&str>) -> bool {
+        false
+    }
 
     /// Models currently known to the composer's pickers.
     fn models(&self) -> &[Model];

@@ -35,9 +35,12 @@ pub(crate) fn on_late_refresh_complete(
     if host.connect().go_session_seq != generation || host.connect().is_go_onboarding_open() {
         return;
     }
+    let Some(scope) = scope.as_deref() else {
+        return;
+    };
     let current = current_selection(host);
     if let Some(model) = machine::select_go_model(host.models(), current.as_ref()) {
-        host.select_go_model(&model.provider_id, &model.model_id, scope.as_deref(), tx);
+        host.select_go_model(&model.provider_id, &model.model_id, Some(scope), tx);
     }
 }
 
@@ -386,8 +389,9 @@ fn run_effect(host: &mut dyn ConnectHost, effect: GoEffect, queue: &mut VecDeque
             catalog::sync_catalogs_with(host, dir, SyncAfter::GoOnboardingRefresh { session });
         }
         GoEffect::SelectModel { model } => {
-            let scope = host.connect().go_onboarding().and_then(|go| go.scope.clone());
-            host.select_go_model(&model.provider_id, &model.model_id, scope.as_deref(), tx);
+            if let Some(scope) = host.connect().go_onboarding().and_then(|go| go.scope.clone()) {
+                host.select_go_model(&model.provider_id, &model.model_id, Some(&scope), tx);
+            }
         }
         GoEffect::StopPolling => {
             let cancel_oauth = {
@@ -492,7 +496,8 @@ pub(super) fn try_complete_activation(host: &mut dyn ConnectHost, tx: &mut Tx) {
         return;
     }
     let models = host.models().to_vec();
-    let selection = current_selection(host);
+    let has_scope = host.connect().go_onboarding().is_some_and(|go| go.scope.is_some());
+    let selection = has_scope.then(|| current_selection(host)).flatten();
     dispatch(host, GoEvent::ModelsSynced { models, selection }, tx);
 }
 

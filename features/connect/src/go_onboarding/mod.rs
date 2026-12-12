@@ -125,14 +125,25 @@ impl GoOnboarding {
 
 /// Opens the Go onboarding dialog for the active composer's location.
 pub fn open(host: &mut dyn ConnectHost, tx: &mut Tx) {
+    let dir = host.agent_directory().filter(|d| !d.is_empty());
+    open_at(host, dir, false, tx);
+}
+
+/// Opens the Go onboarding dialog for `dir` (`None` reads the server's default location).
+/// When `from_settings` is true, no composer model selection is attached (`openGoOnboarding`,
+/// `packages/app/src/onboarding/go-dialog.tsx`, `opencode#70458`).
+pub fn open_at(host: &mut dyn ConnectHost, dir: Option<String>, from_settings: bool, tx: &mut Tx) {
     tx.instant();
+    if host.connect().is_open() {
+        crate::connect_event(host, crate::dialog::Event::Disposed, tx);
+    }
     host.before_dialog_open();
     // Opening a fresh dialog drops any recheck left behind by an earlier cancelled checkout.
     host.connect_mut().late_recheck = None;
     let session = next_session(host);
     let server = host.server_key();
-    let dir = host.agent_directory().filter(|d| !d.is_empty());
-    let scope = Some(host.picker_scope());
+    let dir = dir.filter(|d| !d.is_empty());
+    let scope = (!from_settings).then(|| host.picker_scope());
     let ctx = GoContext {
         window_id: host.window_id().to_owned(),
         arm: None,
@@ -293,11 +304,15 @@ pub(super) fn act(host: &mut dyn ConnectHost, action: GoAction, tx: &mut Tx) {
             host.open_usage(tx);
         }
         GoAction::ChooseModel => {
+            let has_scope = host.connect().go_onboarding().is_some_and(|go| go.scope.is_some());
             crate::apply_modal(host, ModalEvent::CloseGoOnboarding, tx);
-            host.open_go_model_picker(tx);
+            if has_scope {
+                host.open_go_model_picker(tx);
+            }
         }
         GoAction::SwitchWorkspace => {
-            crate::open_accounts(host, CONSOLE, false, tx);
+            let from_settings = host.connect().go_onboarding().is_some_and(|go| go.scope.is_none());
+            crate::open_accounts(host, CONSOLE, from_settings, tx);
         }
         GoAction::OpenSignIn => {
             let open_info = host.connect().go_onboarding().and_then(|go| {

@@ -198,6 +198,10 @@ impl ConnectHost for App {
         self.open_model_picker_for_provider("opencode-go", tx);
     }
 
+    fn go_onboarding_enabled(&self, dir: Option<&str>) -> bool {
+        crate::session::meta::flags::go_onboarding_for_dir(self, dir)
+    }
+
     fn load_providers(&mut self, list: &Value) { self.composer_ext.pickers.load_providers(list); }
     fn load_config(&mut self, list: &Value) {
         self.composer_ext.pickers.load_config(list);
@@ -294,6 +298,8 @@ impl App {
     pub fn open_connect_accounts(&mut self, provider: &str, from_settings: bool, tx: &mut Tx) { open_accounts(self, provider, from_settings, tx); }
     /// Opens the OpenCode Go onboarding dialog (`openGoOnboarding`, `opencode#70448`).
     pub fn open_go_onboarding(&mut self, tx: &mut Tx) { go_onboarding::open(self, tx); }
+    /// Opens the OpenCode Go onboarding dialog for `dir` (or default location when `from_settings`, `opencode#70458`).
+    pub fn open_go_onboarding_at(&mut self, dir: Option<String>, from_settings: bool, tx: &mut Tx) { go_onboarding::open_at(self, dir, from_settings, tx); }
     /// Switches a provider's active credential from outside the Connect dialog (`opencode#66848`).
     pub fn activate_provider_account(&mut self, provider_name: &str, account_id: &str, account_label: &str) { activate_account(self, provider_name, account_id, account_label); }
     /// The integrations at `dir` (the server's default when none), once read.
@@ -486,6 +492,14 @@ mod scenes {
     }
 
     rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
+        ("connect-picker-go", |s| {
+            use opencode_feature_connect::seed_catalogs;
+            use opencode_kit::integration::Integration;
+            crate::session::meta::flags::set_fixture(s, None, "go_onboarding", true);
+            let row = |id: &str, name: &str| Integration { id: id.into(), name: name.into(), methods: vec![api_key_method()], ..Default::default() };
+            seed_catalogs(s, vec![row("opencode-go", "OpenCode Go"), row("opencode", "OpenCode"), row("openai", "OpenAI")], vec![]);
+            super::open(s, None, true, &mut rune::Tx::default());
+        }),
         ("connect-list-grouped", |s| {
             anthropic_and_claude(s);
             super::open(s, None, false, &mut rune::Tx::default());
