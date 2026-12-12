@@ -138,7 +138,26 @@ pub(in super::super) fn install_os_hooks() {
     }
 }
 
+pub(in super::super) fn arm_fault_log(logs: Option<PathBuf>) {
+    super::super::place::arm(logs);
+}
+
+pub(in super::super) fn write_fault_log_file(text: &[u8]) {
+    super::super::place::write_file(text);
+}
+
 extern "C" fn on_sigabrt(_sig: i32) {
+    let mut line = [0u8; 96];
+    let mut len = 0usize;
+    let mut push = |bytes: &[u8]| {
+        let take = bytes.len().min(line.len() - len);
+        line[len..len + take].copy_from_slice(&bytes[..take]);
+        len += take;
+    };
+    push(b"opencode-rune ");
+    push(crate::updater::build_version().as_bytes());
+    push(b": fatal signal SIGABRT(22)\n");
+    super::super::place::write_file(&line[..len]);
     if TENTATIVE_PANIC.load(Ordering::Acquire) {
         TERMINAL_RECORDED.store(true, Ordering::Release);
         return;

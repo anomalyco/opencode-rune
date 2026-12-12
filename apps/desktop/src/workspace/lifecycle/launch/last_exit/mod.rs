@@ -29,6 +29,8 @@
 
 mod codec;
 #[cfg(not(target_arch = "wasm32"))]
+mod fault_log;
+#[cfg(not(target_arch = "wasm32"))]
 mod os;
 #[cfg(windows)]
 mod place;
@@ -139,6 +141,28 @@ pub enum PollPrevious {
     Taken,
 }
 
+/// RAII guard for the main thread's run loop (`windows::launch` / `app.run()`).
+///
+/// Latches `TERMINAL_RECORDED` only when the main thread actually unwinds due to an uncaught
+/// panic, keeping caught main-thread panics (e.g. `catch_unwind` around GPU device-loss recovery)
+/// tentative so clean exit (`mark_clean`) and later fatal OS signals are never blocked.
+pub struct MainUnwindGuard(());
+
+impl MainUnwindGuard {
+    pub fn arm() -> Self {
+        Self(())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for MainUnwindGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            imp::on_main_unwind_panic();
+        }
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 pub fn init_hooks() {}
 #[cfg(target_arch = "wasm32")]
@@ -170,10 +194,10 @@ mod imp {
     use std::thread::ThreadId;
 
     use super::os::{
-        EncodedPaths, LeaseProbe, close_raw, commit_short_and_avail, encode_fault_record,
-        install_os_hooks, into_raw_fd, is_valid_raw_fd, open_file, open_raw_emergency, pid_alive,
-        raw_pid, read_raw, reserve_main_stack_guarantee, try_lock_profile_lease, write_raw,
-        write_raw_truncate_emergency, write_skip_sentinel,
+        EncodedPaths, LeaseProbe, arm_fault_log, close_raw, commit_short_and_avail,
+        encode_fault_record, install_os_hooks, into_raw_fd, is_valid_raw_fd, open_file,
+        open_raw_emergency, pid_alive, raw_pid, read_raw, reserve_main_stack_guarantee,
+        try_lock_profile_lease, write_raw, write_raw_truncate_emergency, write_skip_sentinel,
     };
     use super::{
         Effect, Event, FLAG_HEAP_ALLOC, FLAG_PANIC, PollPrevious, Previous, RECORD_BYTES,
@@ -188,6 +212,8 @@ mod imp {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     pub(super) static TERMINAL_RECORDED: AtomicBool = AtomicBool::new(false);
     pub(super) static TENTATIVE_PANIC: AtomicBool = AtomicBool::new(false);
+    static TENTATIVE_WRITES: AtomicU32 = AtomicU32::new(0);
+    const MAX_TENTATIVE_PANICS: u32 = 8;
     /// Pre-resolved profile ownership flags read lock-free inside POSIX signal handlers
     /// without calling `flock` or any non-async-signal-safe syscall.
     #[cfg(unix)]
@@ -291,8 +317,7 @@ mod imp {
                     STARTUP_LEASE_FREE.store(true, Ordering::Release);
                 }
             }
-            #[cfg(windows)]
-            super::place::arm(crate::dirs::logs());
+            arm_fault_log(crate::dirs::logs());
             reserve_main_stack_guarantee();
             install_panic_hook();
             install_os_hooks();
@@ -465,6 +490,26 @@ mod imp {
                 }
                 let buf = encode_record(TAG_CLEAN, 0, 0, raw_pid(), 0, u64::MAX, seq, 0, 0);
                 write_raw(fd, &buf);
+                TENTATIVE_PANIC.store(false, Ordering::Release);
+            }
+        } else if TENTATIVE_PANIC.load(Ordering::Acquire)
+            && !TERMINAL_RECORDED.load(Ordering::Acquire)
+            && !is_blocked_by_peer(opencode_storage::holds_profile())
+        {
+            // A caught panic wrote a tentative fault record before `open_once()` ran; overwrite it
+            // with `Clean` so an early clean quit never triggers a false crash banner.
+            let fd = open_raw_emergency();
+            if is_valid_raw_fd(fd) {
+                if !TERMINAL_RECORDED.load(Ordering::Acquire) {
+                    if let Some(paths) = PATHS.get() {
+                        std::fs::remove_file(&paths.skip).ok();
+                    }
+                    let seq = SEQ.load(Ordering::Acquire).max(1);
+                    let buf = encode_record(TAG_CLEAN, 0, 0, raw_pid(), 0, u64::MAX, seq, 0, 0);
+                    write_raw(fd, &buf);
+                    TENTATIVE_PANIC.store(false, Ordering::Release);
+                }
+                close_raw(fd);
             }
         }
     }
@@ -558,8 +603,16 @@ mod imp {
             if TERMINAL_RECORDED.swap(true, Ordering::AcqRel) {
                 return;
             }
-        } else if TERMINAL_RECORDED.load(Ordering::Acquire) || TENTATIVE_PANIC.swap(true, Ordering::AcqRel) {
-            return;
+        } else {
+            if TERMINAL_RECORDED.load(Ordering::Acquire) {
+                return;
+            }
+            let ok = TENTATIVE_WRITES.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < MAX_TENTATIVE_PANICS).then_some(n + 1)
+            });
+            if ok.is_err() {
+                return;
+            }
         }
 
         let mut fd = RECORD_FD.load(Ordering::Acquire);
@@ -590,9 +643,6 @@ mod imp {
                             && pid_alive(ppid)
                         {
                             close_raw(fd);
-                            if !terminal {
-                                TENTATIVE_PANIC.store(false, Ordering::Release);
-                            }
                             return;
                         }
                         prev_tag = pt;
@@ -634,6 +684,15 @@ mod imp {
             session_hash,
             consecutive,
         );
+        if !terminal {
+            if TERMINAL_RECORDED.load(Ordering::Acquire) {
+                if opened_temp {
+                    close_raw(fd);
+                }
+                return;
+            }
+            TENTATIVE_PANIC.store(true, Ordering::Release);
+        }
         if use_truncate_write {
             write_raw_truncate_emergency(&buf);
         } else {
@@ -647,11 +706,24 @@ mod imp {
         }
     }
 
+    /// Permanently latches `TERMINAL_RECORDED` when the main thread unwinds out of its run loop
+    /// due to an uncaught panic, ensuring `mark_clean()` cannot overwrite the panic exit record.
+    pub(super) fn on_main_unwind_panic() {
+        record_fault(TAG_FATAL, FLAG_PANIC, 101, 0, u64::MAX, true);
+    }
+
     fn install_panic_hook() {
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             let on_main = MAIN_TID.get().is_some_and(|&tid| tid == std::thread::current().id());
-            record_fault(TAG_FATAL, FLAG_PANIC, 101, 0, u64::MAX, on_main);
+            if on_main && !is_blocked_by_peer(opencode_storage::holds_profile()) {
+                super::fault_log::write_panic(info);
+            }
+            // Record tentatively even on the main thread so a panic caught by `catch_unwind`
+            // (e.g. GPU device-loss recovery) never permanently latches `TERMINAL_RECORDED`.
+            // Uncaught main-thread panics latch via `MainUnwindGuard` (or `on_fatal_signal` if
+            // unwind aborts or faults).
+            record_fault(TAG_FATAL, FLAG_PANIC, 101, 0, u64::MAX, false);
             prev(info);
         }));
     }
