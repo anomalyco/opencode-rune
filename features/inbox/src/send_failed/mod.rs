@@ -275,7 +275,8 @@ impl Log {
 
     /// True while `session` has any unresolved, failed, or recoverable outbox entry (excludes `Accepted`).
     pub fn has_unresolved_for_session(&self, session: &str) -> bool {
-        self.sent.iter().any(|s| s.session == session && s.phase != Phase::Accepted)
+        self.checks.contains_key(session)
+            || self.sent.iter().any(|s| s.session == session && s.phase != Phase::Accepted)
     }
 
     /// True while the outbox holds a live create write (`Start` or `Worktree`) for `session`.
@@ -585,7 +586,10 @@ fn start_checks(host: &mut dyn SendFailedHost, again: bool) {
     }
     let waker = host.waker().unwrap_or_else(|| Arc::new(|| {}));
     for (session, ask) in sessions {
-        let since = host.inboxes().get(&session).map_or(0, Inbox::revision);
+        let since = match host.inboxes().get(&session) {
+            Some(ib) => ib.revision(),
+            None => host.inboxes_mut().entry(session.clone()).or_default().revision(),
+        };
         let check = host.unsent_mut().checks.entry(session).or_default();
         if let Check::Checking { again: queued } = &mut check.phase {
             *queued |= again;
@@ -639,7 +643,9 @@ fn apply_receipts(host: &mut dyn SendFailedHost, since: u64, receipts: Vec<(Stri
                 Found::Arrived
             }
             Ok(receipt::Receipt::Admitted(items)) => {
-                if let Some(session) = host.unsent().get(&id).map(|s| s.session.clone()) {
+                if let Some(session) = host.unsent().get(&id).map(|s| s.session.clone())
+                    && (since == 0 || host.inboxes().get(&session).is_some_and(|ib| since >= ib.created_rev()))
+                {
                     let dropped: Vec<InboxItem> = host
                         .inboxes_mut()
                         .entry(session.clone())

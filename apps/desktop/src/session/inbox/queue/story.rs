@@ -30,6 +30,7 @@ fn open(s: &mut App, _: &mut Play<App>) {
     let id = sid(s);
     s.running.insert(id.clone());
     s.queue_ops_mut().remove(&id);
+    s.queue_reveals().forget_session(&id);
     let inbox = s.inboxes.entry(id).or_default();
     for (k, (text, files)) in ROWS.into_iter().enumerate() {
         let files = (0..files).map(|n| Attachment { mime: "image/png".into(), name: format!("shot-{n}.png"), bytes: Arc::from(Vec::new()), media: None }).collect();
@@ -96,6 +97,7 @@ fn seed_fly(s: &mut App) {
     s.settings.smooth_timeline = Some(true);
     s.timeline_fx.ends.set_at_end(&id, true);
     s.queue_ops_mut().remove(&id);
+    s.queue_reveals().forget_session(&id);
     s.inboxes.remove(&id);
     s.inboxes.entry(id).or_default().upsert(InboxItem {
         id: PENDING.into(),

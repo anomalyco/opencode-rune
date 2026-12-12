@@ -46,6 +46,11 @@ impl Runs {
         self.0.contains_key(&(session.to_owned(), attempt.0))
     }
 
+    /// True when any rewrite chain is currently in flight for `session`.
+    pub fn has_session(&self, session: &str) -> bool {
+        self.0.keys().any(|(s, _)| s == session)
+    }
+
     pub(crate) fn insert(&mut self, session: String, attempt: Attempt, run: Arc<Mutex<Run>>) {
         self.0.insert((session, attempt.0), run);
     }

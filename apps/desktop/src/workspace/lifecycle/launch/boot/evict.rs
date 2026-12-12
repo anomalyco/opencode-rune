@@ -109,7 +109,10 @@ pub(super) fn finish_connect(s: &mut App, active_srv: &ServerKey, tx: &mut Tx) {
             s.transcripts.insert(id.clone(), Transcript::new(id.clone(), page.messages));
         }
         // And what waits in its inbox: steers, and shells and subagents that came back.
-        let since = s.inboxes.get(&id).map_or(0, opencode_kit::model::Inbox::revision);
+        let since = match rune::Tracked::untracked(&s.inboxes).get(&id) {
+            Some(ib) => ib.revision(),
+            None => s.inboxes.entry(id.clone()).or_default().revision(),
+        };
         if let Ok(v) = server.read(&format!("/api/session/{id}/inbox")) {
             let items = v["data"].as_array().or_else(|| v.as_array()).cloned().unwrap_or_default();
             s.inbox_listed(&id, &items, since);

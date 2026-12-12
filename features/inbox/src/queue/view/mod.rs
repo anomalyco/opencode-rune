@@ -4,6 +4,7 @@
 //! Generic `H: QueueHost + 'static` bounds appear strictly on `rune::El` view wrappers and delegate
 //! 1-line to non-generic functions.
 
+mod reveal;
 mod row;
 
 use std::rc::Rc;
@@ -19,7 +20,7 @@ use rune::{El, Key, KeyEvent, Tx, col, el, row as hrow, text};
 use super::QueueHost;
 use super::drag;
 use super::machine::Queue;
-pub(super) use row::row_shows_words;
+pub use reveal::RowReveals;
 use row::{queue_row, row_state};
 
 const LABEL: rune::TextStyle = rune::TextStyle::new(11.0, 530.0).lh(14.0).tracking(0.05);
@@ -170,7 +171,7 @@ pub(super) fn format_counts(has_preview: bool, quotes: usize, files: usize) -> S
 pub fn panel<H: QueueHost + 'static>(host: &H, p: &Pal, session: &str, busy: bool) -> El {
     let rows = shown_rows(host, session);
     let ops = host.queue_ops().get(session);
-    row::prune_session_reveals(session, &rows, ops);
+    host.queue_reveals().retain_session_rows(session, &rows, ops);
     let shell = col().key("queue").w_full().max_w(opencode_ui::style::dock_w()).clip_soft(0.0);
     if rows.is_empty() {
         return shell.h(0.0);

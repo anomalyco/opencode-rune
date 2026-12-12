@@ -470,14 +470,16 @@ impl App {
                     reread_inbox = true;
                 }
             }
-            self.prune_empty_inbox(sid);
+            if !reread_inbox {
+                self.prune_empty_inbox(sid);
+            }
         }
         (changed, reread_inbox)
     }
 
     /// Drops an empty, unsynced inbox map entry once drained so `self.inboxes` does not grow monotonically.
     fn prune_empty_inbox(&mut self, sid: &str) {
-        if self.inboxes.get(sid).is_some_and(opencode_kit::model::Inbox::is_prunable) { self.inboxes.remove(sid); }
+        crate::shell::memory_reclaim::prune_empty_inbox(self, sid);
     }
 
     /// Whether `sid`'s transcript is on screen: the open session's family (its page, agent

@@ -5,7 +5,7 @@ pub use opencode_feature_inbox::queue::*;
 #[cfg(not(target_arch = "wasm32"))]
 mod story;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use opencode_feature_inbox::send_failed::SendFailedHost;
@@ -25,6 +25,7 @@ use crate::{App, Route, Source};
 #[derive(Default)]
 pub(crate) struct ServerQueues {
     by_server: HashMap<ServerKey, HashMap<String, machine::Queue>>,
+    reveals: RefCell<HashMap<ServerKey, RowReveals>>,
     empty: HashMap<String, machine::Queue>,
     /// Window-scoped deadline currently armed under `QUEUE_TIMERS_WAKE_KEY`.
     armed_wake: Cell<Option<f64>>,
@@ -41,6 +42,26 @@ impl ServerQueues {
 
     pub(crate) fn has(&self, app: &App, session: &str) -> bool {
         self.for_server(app.checkout.active_untracked()).contains_key(session)
+    }
+
+    pub(crate) fn has_active(&self, server: &ServerKey, session: &str) -> bool {
+        self.for_server(server).get(session).is_some_and(|q| !q.is_prunable())
+    }
+
+    fn with_reveals(&self, server: &ServerKey, f: impl FnOnce(&RowReveals)) {
+        let mut map = self.reveals.borrow_mut();
+        if let Some(rev) = map.get(server) {
+            f(rev);
+            if rev.is_empty() { map.remove(server); }
+        }
+    }
+
+    pub(crate) fn forget_reveals_session(&self, server: &ServerKey, session: &str) {
+        self.with_reveals(server, |r| r.forget_session(session));
+    }
+
+    pub(crate) fn retain_reveals_sessions(&self, server: &ServerKey, keep: impl FnMut(&str) -> bool) {
+        self.with_reveals(server, |r| r.retain_sessions(keep));
     }
 
     pub(crate) fn edit_any(&self, session: &str) -> Option<&machine::Edit> {
@@ -151,6 +172,16 @@ impl QueueHost for App {
     fn queue_runs_mut(&mut self) -> &mut run::Runs {
         let key = self.checkout.active_untracked().clone();
         self.kernel.slots.get_mut(&QUEUE_RUNS).by_server.entry(key).or_default()
+    }
+
+    fn queue_reveals(&self) -> RowReveals {
+        let key = self.checkout.active_untracked();
+        let mut map = self.kernel.slots.untracked(&QUEUE_OPS).reveals.borrow_mut();
+        map.get(key).cloned().unwrap_or_else(|| {
+            let r = RowReveals::default();
+            map.insert(key.clone(), r.clone());
+            r
+        })
     }
 
     fn is_fixture(&self) -> bool {
@@ -438,9 +469,12 @@ impl App {
         inbox_for(self, session)
     }
 
-    pub(crate) fn inbox_request(&self, session: impl Into<String>) -> opencode_kit::client::Request {
+    pub(crate) fn inbox_request(&mut self, session: impl Into<String>) -> opencode_kit::client::Request {
         let session = session.into();
-        let since = self.inboxes.get(&session).map_or(0, Inbox::revision);
+        let since = match rune::Tracked::untracked(&self.inboxes).get(&session) {
+            Some(ib) if ib.has_pending_list_read() => ib.revision(),
+            _ => self.inboxes.entry(session.clone()).or_default().begin_list_read(),
+        };
         opencode_kit::client::Request::Inbox { session, since }
     }
 
@@ -497,22 +531,22 @@ impl App {
     }
 
     pub(crate) fn forget_server_queues(&mut self, server: &ServerKey) {
-        if let Some(mut runs) = self.kernel.slots.get_mut(&QUEUE_RUNS).by_server.remove(server) {
-            runs.abort_all();
-        }
-        if let Some(ops) = self.kernel.slots.get_mut(&QUEUE_OPS).by_server.remove(server) {
-            for (session, mut queue) in ops {
-                leave_removed_queue(self, &session, &mut queue);
-            }
+        if let Some(mut runs) = self.kernel.slots.get_mut(&QUEUE_RUNS).by_server.remove(server) { runs.abort_all(); }
+        let slot = self.kernel.slots.get_mut(&QUEUE_OPS);
+        slot.reveals.borrow_mut().remove(server);
+        if let Some(ops) = slot.by_server.remove(server) {
+            for (session, mut queue) in ops { leave_removed_queue(self, &session, &mut queue); }
         }
         self.kernel.slots.get_mut(&QUEUE_DRAG).by_server.remove(server);
     }
 
     pub(crate) fn forget_session_queues(&mut self, ids: &[String]) {
+        let server = self.checkout.active_untracked().clone();
         for id in ids {
             leave_edit(self, id);
             self.queue_runs_mut().abort_session(id);
             self.queue_ops_mut().remove(id);
+            if let Some(ops) = self.kernel.slots.try_untracked(&QUEUE_OPS) { ops.forget_reveals_session(&server, id); }
         }
     }
 

@@ -98,9 +98,12 @@ impl crate::App {
     /// Requests a fresh inbox listing after `session.revert.committed` when pending items existed:
     /// non-monotonic IDs (such as automation prompts `msg_aut_*`) may sort past `to` in either
     /// direction (`opencode#68219`).
-    pub(crate) fn reread_inbox(&self, sid: &str) {
-        if let crate::Source::Live { requests: Some(r), .. } = &*self.source {
-            r.send(self.inbox_request(sid)).ok();
+    pub(crate) fn reread_inbox(&mut self, sid: &str) {
+        if matches!(&*self.source, crate::Source::Live { requests: Some(_), .. }) {
+            let req = self.inbox_request(sid);
+            if let crate::Source::Live { requests: Some(r), .. } = &*self.source {
+                r.send(req).ok();
+            }
         }
     }
 

@@ -1,18 +1,17 @@
-//! Single queue row rendering, persistent complementary `Live<f32>` word/action reveal channels,
-//! and drag handle (`queue-panel.tsx:194-300`).
+//! Single queue row rendering and drag handle (`queue-panel.tsx:194-300`).
 
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::rc::Rc;
 
 use opencode_ui::keymap::Bind;
 use opencode_ui::palette::Pal;
 use opencode_ui::style::{UI, UI_MED};
-use rune::{Anim, Curve, Easing, El, Icon, KeyEvent, Live, Tx, col, el, icon, row, text};
+use rune::{El, Icon, KeyEvent, Tx, col, el, icon, row, text};
 use rune_theme_opencode::icons as ic;
 
 use super::super::QueueHost;
 use super::super::machine::Queue;
-use super::super::transfer::{CHROME_FADE_SECS, Descent};
+use super::super::transfer::Descent;
+use super::reveal::{FlightOwner, RowReveals, Shown};
 use super::{Preview, QueueRow, format_counts, launch_row_steer, on_edit_press, on_handle_drag, on_handle_key, row_key};
 
 const UNDO: Icon = Icon {
@@ -27,224 +26,6 @@ const XMARK: Icon = Icon {
 };
 /// The handle's width: its padding either side of two dot columns 2 apart.
 const HANDLE_W: f32 = 4.0 + 2.0 + 2.0 + 2.0 + 4.0;
-const MAX_ROW_REVEALS: usize = 256;
-
-/// When a row's actions show: always (parked, open in the composer, or a pointer that can't
-/// hover), with the row hovered or focused, or never (lifted by a drag).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Shown {
-    Always,
-    OnHover,
-    Never,
-}
-
-/// Persistent `Live<f32>` channels for one row (`"{session}\0{row_key}"`), keeping `full-slot`
-/// (`1 - w`), `left/words-slot` (`w`), and `actions` strictly complementary across editing,
-/// parking, resuming, and unrelated `Commit::Unprompted` refreshes (`apply.rs:511`).
-struct RowRevealEntry {
-    hovered: bool,
-    focused: bool,
-    shown: Shown,
-    pending: bool,
-    transfer_flying: bool,
-    reduced_motion: bool,
-    seen_edit_gen: u64,
-    words_target: f32,
-    full_target: f32,
-    actions_target: f32,
-    words: Live<f32>,
-    full: Live<f32>,
-    actions: Live<f32>,
-}
-
-impl RowRevealEntry {
-    fn targets(&self) -> (f32, f32, f32) {
-        let show_words = match self.shown {
-            Shown::Always => true,
-            Shown::Never => false,
-            Shown::OnHover => self.hovered || self.focused,
-        };
-        let want_words = if show_words { 1.0 } else { 0.0 };
-        let want_full = 1.0 - want_words;
-        let want_actions = if self.transfer_flying {
-            0.0
-        } else if self.pending {
-            1.0
-        } else {
-            want_words
-        };
-        (want_words, want_full, want_actions)
-    }
-
-    fn apply_targets(&mut self, snap_words: bool) {
-        let (want_words, want_full, want_actions) = self.targets();
-        let snap_all = self.reduced_motion;
-        if (want_words - self.words_target).abs() > 1e-4 || snap_words {
-            self.words_target = want_words;
-            if snap_all || snap_words {
-                let _ = self.words.snap(want_words);
-            } else {
-                self.words.set(want_words);
-            }
-        }
-        if (want_full - self.full_target).abs() > 1e-4 || snap_words {
-            self.full_target = want_full;
-            if snap_all || snap_words {
-                let _ = self.full.snap(want_full);
-            } else {
-                self.full.set(want_full);
-            }
-        }
-        if (want_actions - self.actions_target).abs() > 1e-4 {
-            self.actions_target = want_actions;
-            if snap_all {
-                let _ = self.actions.snap(want_actions);
-            } else {
-                self.actions.set(want_actions);
-            }
-        }
-    }
-}
-
-struct RowBindings {
-    words: rune::live::Binding<f32>,
-    full: rune::live::Binding<f32>,
-    actions: rune::live::Binding<f32>,
-}
-
-thread_local! {
-    static ROW_REVEALS: RefCell<HashMap<String, RowRevealEntry>> = RefCell::new(HashMap::new());
-}
-
-fn reveal_id(session: &str, row_key: &str) -> String {
-    let mut out = String::with_capacity(session.len() + 1 + row_key.len());
-    out.push_str(session);
-    out.push('\0');
-    out.push_str(row_key);
-    out
-}
-
-pub(super) fn prune_session_reveals(session: &str, rows: &[QueueRow], ops: Option<&Queue>) {
-    ROW_REVEALS.with(|cell| {
-        let mut map = cell.borrow_mut();
-        if map.is_empty() {
-            return;
-        }
-        let mut prefix = String::with_capacity(session.len() + 1);
-        prefix.push_str(session);
-        prefix.push('\0');
-        if rows.is_empty() {
-            map.retain(|k, _| !k.starts_with(&prefix));
-        } else {
-            let keep: Vec<String> = rows.iter().map(|r| row_key(ops, r)).collect();
-            map.retain(|k, _| match k.strip_prefix(&prefix) {
-                Some(rk) => keep.iter().any(|live| live == rk),
-                None => true,
-            });
-        }
-        if map.len() > MAX_ROW_REVEALS {
-            map.clear();
-        } else if map.capacity() > 64 && map.len() < 16 {
-            map.shrink_to(16);
-        }
-    });
-}
-
-fn set_row_hovered(id: &str, hovered: bool) {
-    ROW_REVEALS.with(|cell| {
-        let mut map = cell.borrow_mut();
-        if let Some(entry) = map.get_mut(id)
-            && entry.hovered != hovered
-        {
-            entry.hovered = hovered;
-            entry.apply_targets(false);
-        }
-    });
-}
-
-pub(in crate::queue) fn row_shows_words(session: &str, row_key: &str, parked: bool, lifted: bool) -> bool {
-    if parked || opencode_ui::style::hover_none() {
-        return true;
-    }
-    if lifted {
-        return false;
-    }
-    let id = reveal_id(session, row_key);
-    ROW_REVEALS.with(|cell| {
-        cell.borrow().get(&id).is_some_and(|e| e.hovered || e.focused)
-    })
-}
-
-fn set_row_focused(id: &str, focused: bool) {
-    ROW_REVEALS.with(|cell| {
-        let mut map = cell.borrow_mut();
-        if let Some(entry) = map.get_mut(id)
-            && entry.focused != focused
-        {
-            entry.focused = focused;
-            entry.apply_targets(false);
-        }
-    });
-}
-
-fn resolve_row_reveal(
-    id: &str,
-    shown: Shown,
-    pending: bool,
-    transfer_flying: bool,
-    reduced_motion: bool,
-    edit_gen: u64,
-) -> RowBindings {
-    let curve = if reduced_motion {
-        Anim::INSTANT
-    } else {
-        Anim::from(Curve::tween(CHROME_FADE_SECS, Easing::EASE_OUT))
-    };
-    let bind = |live: &Live<f32>| live.smooth_with(curve).rest_with(curve);
-    ROW_REVEALS.with(|cell| {
-        let mut map = cell.borrow_mut();
-        if !map.contains_key(id) && map.len() >= MAX_ROW_REVEALS {
-            map.clear();
-        }
-        let entry = map.entry(id.to_owned()).or_insert_with(|| {
-            let mut init = RowRevealEntry {
-                hovered: false,
-                focused: false,
-                shown,
-                pending,
-                transfer_flying,
-                reduced_motion,
-                seen_edit_gen: edit_gen,
-                words_target: 0.0,
-                full_target: 1.0,
-                actions_target: 0.0,
-                words: Live::new(0.0),
-                full: Live::new(1.0),
-                actions: Live::new(0.0),
-            };
-            let (w, f, a) = init.targets();
-            init.words_target = w;
-            init.full_target = f;
-            init.actions_target = a;
-            init.words = Live::new(w);
-            init.full = Live::new(f);
-            init.actions = Live::new(a);
-            init
-        });
-        entry.shown = shown;
-        entry.pending = pending;
-        entry.transfer_flying = transfer_flying;
-        entry.reduced_motion = reduced_motion;
-        let edit_confirmed = entry.seen_edit_gen != edit_gen;
-        entry.seen_edit_gen = edit_gen;
-        entry.apply_targets(edit_confirmed);
-        RowBindings {
-            words: bind(&entry.words),
-            full: bind(&entry.full),
-            actions: bind(&entry.actions),
-        }
-    })
-}
 
 pub(super) struct RowState {
     busy: bool,
@@ -258,6 +39,7 @@ pub(super) struct RowState {
     transfer_flying: bool,
     edit_gen: u64,
     reduced_motion: bool,
+    reveals: RowReveals,
     index: usize,
 }
 
@@ -275,6 +57,7 @@ pub(super) fn row_state(host: &dyn QueueHost, session: &str, r: &QueueRow, k: us
         transfer_flying: ops.and_then(|q| q.descent_for(&r.id)).is_some_and(Descent::is_flying),
         edit_gen: ops.map_or(0, |q| q.edit_gen(&r.id)),
         reduced_motion: host.reduced_motion(),
+        reveals: host.queue_reveals(),
         index: k,
     }
 }
@@ -346,6 +129,7 @@ fn sort_motion() -> rune::Anim {
     rune::Anim::new(rune::Curve::tween(0.25, rune::Easing::cubic(0.25, 1.0, 0.5, 1.0)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn icon_button<H: QueueHost + 'static>(
     p: &Pal,
     key: &str,
@@ -353,6 +137,7 @@ fn icon_button<H: QueueHost + 'static>(
     glyph: &'static Icon,
     side: f32,
     size: f32,
+    ink_alpha: rune::live::Binding<f32>,
     f: impl Fn(&mut H, &mut Tx) + 'static,
 ) -> El {
     row()
@@ -365,7 +150,16 @@ fn icon_button<H: QueueHost + 'static>(
         .hover(p.hover)
         .press(p.pressed)
         .on_press(move |s: &mut H, tx: &mut Tx| f(s, tx))
-        .child(icon(glyph, size).color(p.icon_muted))
+        .child(
+            el()
+                .key("ink")
+                .transition(rune::Transition::none())
+                .center()
+                .inert()
+                .a11y_hidden()
+                .live_opacity(ink_alpha)
+                .child(icon(glyph, size).color(p.icon_muted)),
+        )
 }
 
 pub(super) fn queue_row<H: QueueHost + 'static>(p: &Pal, session: &str, r: &QueueRow, ids: &[String], st: RowState) -> El {
@@ -381,17 +175,34 @@ pub(super) fn queue_row<H: QueueHost + 'static>(p: &Pal, session: &str, r: &Queu
         (false, true) => Shown::Never,
         (false, false) => Shown::OnHover,
     };
-    let rev_id = reveal_id(session, &st.key);
-    let reveal = resolve_row_reveal(&rev_id, shown, r.pending, st.transfer_flying, st.reduced_motion, st.edit_gen);
-    let (hover_id, focus_id) = (rev_id.clone(), rev_id);
+    let (entry, reveal) = st.reveals.resolve(
+        session,
+        &st.key,
+        shown,
+        r.pending,
+        st.transfer_flying,
+        st.reduced_motion,
+        st.edit_gen,
+    );
+    let (hover_entry, focus_entry) = (Rc::clone(&entry), entry);
     let dim = st.editing || r.pending;
     let rtl = r.text.lines().next().and_then(rune::Direction::of) == Some(rune::Direction::Rtl);
     let match_key = (st.transfer_flying && !session.is_empty() && !rtl)
         .then(|| format!("pending-words-{session}-{}", r.id));
-    let match_full = match_key.as_deref().filter(|_| shown != Shown::Always);
-    let match_words = match_key.as_deref().filter(|_| shown == Shown::Always);
+    let match_full = match_key.as_deref().filter(|_| reveal.flight == FlightOwner::Full);
+    let match_words = match_key.as_deref().filter(|_| reveal.flight == FlightOwner::Words);
 
     let steer_label = if busy { opencode_i18n::t!("session.queue.steer") } else { opencode_i18n::t!("session.queue.send") };
+    let steer_ink = row()
+        .key("ink")
+        .transition(rune::Transition::none())
+        .gap(2.0)
+        .center_y()
+        .inert()
+        .a11y_hidden()
+        .live_opacity(reveal.actions())
+        .child(icon(&ic::ARROW_UP, 16.0).color(p.icon_muted))
+        .child(text(steer_label).font(UI_MED).color(p.faint));
     let steer = row()
         .key("steer")
         .role("button")
@@ -399,7 +210,6 @@ pub(super) fn queue_row<H: QueueHost + 'static>(p: &Pal, session: &str, r: &Queu
         .h(24.0)
         .pl(4.0)
         .pr(9.0)
-        .gap(2.0)
         .center_y()
         .radius(4.0)
         .hover(p.hover)
@@ -408,8 +218,7 @@ pub(super) fn queue_row<H: QueueHost + 'static>(p: &Pal, session: &str, r: &Queu
             launch_row_steer(s, &ss, &from, &is, &target, tx);
             super::super::steer_queued(s, &ss, &is);
         })
-        .child(icon(&ic::ARROW_UP, 16.0).color(p.icon_muted))
-        .child(text(steer_label).font(UI_MED).color(p.faint));
+        .child(steer_ink);
     let steer = if busy {
         let s = steer.help(opencode_i18n::t!("session.queue.steerTooltip")).help_above();
         if st.index == 0 { s.help_keys(Bind::SubmitAlternate.keycaps()) } else { s }
@@ -417,22 +226,32 @@ pub(super) fn queue_row<H: QueueHost + 'static>(p: &Pal, session: &str, r: &Queu
         steer
     };
 
-    let edit_btn = words_body(
+    let edit_ink = words_body(
         p,
         r,
         dim,
         &counts,
         row()
-            .key("edit")
+            .key("ink")
             .transition(rune::Transition::none())
-            .role("button")
-            .label(label)
             .shrink()
             .min_w(0.0)
-            .radius(4.0)
-            .on_press(move |s: &mut H, tx: &mut Tx| on_edit_press(s, &se, &ie, tx)),
-    )
-    .child(marker(format!("edit-{}", st.index)));
+            .inert()
+            .a11y_hidden()
+            .live_opacity(reveal.words()),
+    );
+    let edit_btn = row()
+        .key("edit")
+        .transition(rune::Transition::none())
+        .role("button")
+        .label(label)
+        .shrink()
+        .min_w(0.0)
+        .radius(4.0)
+        .center_y()
+        .on_press(move |s: &mut H, tx: &mut Tx| on_edit_press(s, &se, &ie, tx))
+        .child(edit_ink)
+        .child(marker(format!("edit-{}", st.index)));
     // `queue-panel.tsx:228-230`: `cursor-progress` while the message is being sent, `cursor-text`
     // at rest, neither (the arrow) while it is open in the composer.
     let edit_btn = if r.pending {
@@ -451,7 +270,7 @@ pub(super) fn queue_row<H: QueueHost + 'static>(p: &Pal, session: &str, r: &Queu
         &counts,
         row().key("words").transition(rune::Transition::none()).shrink().min_w(0.0),
     );
-    let mut full_line = line(p, r, &counts, full_inner, full_backing);
+    let mut full_line = full_line_el(p, r, &counts, full_inner, full_backing);
     if let Some(mk) = match_full {
         full_line = full_line.matched(mk).matched_crop().matched_motion(opencode_ui::roll::SLIDE);
     }
@@ -478,11 +297,11 @@ pub(super) fn queue_row<H: QueueHost + 'static>(p: &Pal, session: &str, r: &Queu
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .inert()
         .a11y_hidden()
-        .live_opacity(reveal.full)
+        .live_opacity(reveal.full())
         .child(full);
 
     let words_backing = if st.editing || st.lifted { p.bg_base.alpha(0.0) } else { p.bg_base };
-    let mut words_line = line(p, r, &counts, edit_btn, words_backing);
+    let mut words_line = words_line_el(p, r, &counts, edit_btn, words_backing, &reveal);
     if let Some(mk) = match_words {
         words_line = words_line.matched(mk).matched_crop().matched_motion(opencode_ui::roll::SLIDE);
     }
@@ -499,9 +318,8 @@ pub(super) fn queue_row<H: QueueHost + 'static>(p: &Pal, session: &str, r: &Queu
         .shrink()
         .min_w(0.0)
         .center_y()
-        .live_opacity(reveal.words)
         .child(words_launch);
-    if st.transfer_flying {
+    if st.transfer_flying || st.lifted {
         words_slot = words_slot.inert();
     }
     let left = row()
@@ -521,17 +339,42 @@ pub(super) fn queue_row<H: QueueHost + 'static>(p: &Pal, session: &str, r: &Queu
             .key("actions")
             .gap(4.0)
             .center_y()
-            .live_opacity(reveal.actions)
+            .inert()
+            .live_opacity(reveal.actions())
             .child(rune_kit::Loader::new().size(14.0).color(p.faint).build(&opencode_ui::palette::kit(p)))
     } else {
-        let mut actions = row().key("actions").gap(4.0).center_y().live_opacity(reveal.actions);
+        let mut actions = row().key("actions").gap(4.0).center_y();
         if !st.editing {
             actions = actions
                 .child(steer.child(marker(format!("steer-{}", st.index))))
-                .child(icon_button::<H>(p, "undo", opencode_i18n::t!("session.queue.undo"), &UNDO, 24.0, 16.0, move |s, _| super::super::undo_queued(s, &su, &iu)).child(marker(format!("undo-{}", st.index))));
+                .child(
+                    icon_button::<H>(
+                        p,
+                        "undo",
+                        opencode_i18n::t!("session.queue.undo"),
+                        &UNDO,
+                        24.0,
+                        16.0,
+                        reveal.actions(),
+                        move |s, _| super::super::undo_queued(s, &su, &iu),
+                    )
+                    .child(marker(format!("undo-{}", st.index))),
+                );
         }
-        let actions = actions.child(icon_button::<H>(p, "remove", opencode_i18n::t!("session.queue.remove"), &XMARK, 24.0, 16.0, move |s, tx| super::super::withdraw(s, &sr, &ir, tx)).child(marker(format!("remove-{}", st.index))));
-        if st.changing || st.dragging || st.transfer_flying { actions.inert() } else { actions }
+        let actions = actions.child(
+            icon_button::<H>(
+                p,
+                "remove",
+                opencode_i18n::t!("session.queue.remove"),
+                &XMARK,
+                24.0,
+                16.0,
+                reveal.actions(),
+                move |s, tx| super::super::withdraw(s, &sr, &ir, tx),
+            )
+            .child(marker(format!("remove-{}", st.index))),
+        );
+        if st.changing || st.dragging || st.lifted || st.transfer_flying { actions.inert() } else { actions }
     };
 
     let row_el = row()
@@ -550,11 +393,11 @@ pub(super) fn queue_row<H: QueueHost + 'static>(p: &Pal, session: &str, r: &Queu
         .fill(if st.editing { p.hover } else { p.bg_base.alpha(0.0) })
         .transition(rune::Transition::none())
         .on_hover_change_any(move |inside, tx| {
-            set_row_hovered(&hover_id, inside);
+            hover_entry.borrow_mut().set_hovered(inside);
             tx.live_only();
         })
         .chain_on_focus_within_change(move |_: &mut H, inside, tx: &mut Tx| {
-            set_row_focused(&focus_id, inside);
+            focus_entry.borrow_mut().set_focused(inside);
             tx.live_only();
         })
         .child(full_slot)
@@ -567,7 +410,7 @@ pub(super) fn queue_row<H: QueueHost + 'static>(p: &Pal, session: &str, r: &Queu
     }
 }
 
-fn line(p: &Pal, r: &QueueRow, counts: &str, words: El, backing: rune::Color) -> El {
+fn full_line_el(p: &Pal, r: &QueueRow, counts: &str, words: El, backing: rune::Color) -> El {
     let line = row()
         .key("line")
         .transition(rune::Transition::none())
@@ -580,6 +423,48 @@ fn line(p: &Pal, r: &QueueRow, counts: &str, words: El, backing: rune::Color) ->
         .child(words);
     if (!r.text.is_empty() || r.preview.is_some()) && !counts.is_empty() {
         line.child(text(counts.to_owned()).font(UI).color(p.muted))
+    } else {
+        line
+    }
+}
+
+fn words_line_el(
+    p: &Pal,
+    r: &QueueRow,
+    counts: &str,
+    edit_btn: El,
+    backing: rune::Color,
+    reveal: &super::reveal::RowBindings,
+) -> El {
+    let bg = el()
+        .key("backing")
+        .transition(rune::Transition::none())
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .radius(4.0)
+        .inert()
+        .a11y_hidden()
+        .fill(backing)
+        .live_opacity(reveal.words());
+    let line = row()
+        .key("line")
+        .transition(rune::Transition::none())
+        .shrink()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .radius(4.0)
+        .child(bg)
+        .child(edit_btn);
+    if (!r.text.is_empty() || r.preview.is_some()) && !counts.is_empty() {
+        line.child(
+            row()
+                .key("counts")
+                .transition(rune::Transition::none())
+                .inert()
+                .a11y_hidden()
+                .live_opacity(reveal.words())
+                .child(text(counts.to_owned()).font(UI).color(p.muted)),
+        )
     } else {
         line
     }

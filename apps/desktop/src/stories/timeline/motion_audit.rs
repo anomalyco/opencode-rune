@@ -655,6 +655,7 @@ fn open_queue_delivery(s: &mut App, tx: &mut Play<App>, id: String) {
     s.fixture_run.fixture["reply"] = json!([]);
     s.leave_session_queue_edit(&id);
     crate::queue::QueueHost::queue_ops_mut(s).remove(&id);
+    crate::queue::QueueHost::queue_reveals(s).forget_session(&id);
     s.inboxes.remove(&id);
     s.running.insert(id.clone());
     let (id_enq, id_edit, live) = (id.clone(), id.clone(), id);

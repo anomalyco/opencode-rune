@@ -257,7 +257,7 @@ pub fn confirm_edit(host: &mut dyn QueueHost, alternate: bool) -> ConfirmedEdit 
         .or_default()
         .bump_edit_gen(&row_id);
     let row_key = row_key_id(host.queue_ops().get(&session), &row_id);
-    let use_words = super::view::row_shows_words(&session, &row_key, parked, lifted);
+    let use_words = host.queue_reveals().row_shows_words(&session, &row_key, parked, lifted);
     let target = if use_words {
         format!("{row_key}/left/words-slot/words-{edit_gen}")
     } else {

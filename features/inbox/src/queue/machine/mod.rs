@@ -51,6 +51,17 @@ impl Queue {
     /// Whether a change runs: the strip's actions wait.
     pub fn busy(&self) -> bool { self.active().is_some() }
 
+    /// True when the queue machine holds no open edit, active/queued mutations, timers, moved chains,
+    /// edit generations, undo doubt, or active descents.
+    pub fn is_prunable(&self) -> bool {
+        matches!(self.state, State::Idle)
+            && self.gone.is_empty()
+            && self.moved.is_empty()
+            && self.edit_gens.is_empty()
+            && self.doubt.is_none()
+            && self.descents.is_empty()
+    }
+
     /// The prompt of an undo whose cancel failed, which the server may still have cancelled.
     pub fn doubted(&self) -> Option<&str> { self.doubt.as_ref().map(|d| d.id.as_str()) }
 

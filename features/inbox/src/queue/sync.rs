@@ -122,9 +122,13 @@ pub fn inbox_landed(host: &mut dyn QueueHost, ty: &str, data: &serde_json::Value
 }
 
 /// Merges a server inbox snapshot whose read started at revision `since` into `sid`'s inbox,
-/// preserving items touched or tombstoned since `since` and re-asserting any still-active admitted
-/// optimistic pose across mid-flight refreshes.
+/// ignoring stale replies from before `sid`'s inbox was pruned/recreated, preserving items touched
+/// or tombstoned since `since`, and re-asserting an optimistic pose only when it was still current
+/// right before `merge_listed` and `merge_listed` itself displaced it.
 pub fn inbox_listed(host: &mut dyn QueueHost, sid: &str, rows: &[serde_json::Value], since: u64) {
+    if since > 0 && !host.inboxes().get(sid).is_some_and(|ib| since >= ib.created_rev()) {
+        return;
+    }
     let inflight = host
         .queue_ops()
         .get(sid)
@@ -148,8 +152,18 @@ pub fn inbox_listed(host: &mut dyn QueueHost, sid: &str, rows: &[serde_json::Val
     let mut updated_pose_rev = None;
     let dropped: Vec<InboxItem> = {
         let inbox = host.inboxes_mut().entry(sid.to_owned()).or_default();
+        let pose_was_current = inflight.as_ref().is_some_and(|(_, _, pose)| match pose {
+            AdmittedPose::Delivery { id, mutation_rev, .. } => {
+                inbox.item_revision(id) == Some(*mutation_rev)
+            }
+            AdmittedPose::InsertedSteerEdit { moved_id, mutation_rev } => {
+                inbox.item_revision(moved_id) == Some(*mutation_rev)
+            }
+        });
         let dropped = inbox.merge_listed(rows, since);
-        if let Some((attempt, _, pose)) = &inflight {
+        if pose_was_current
+            && let Some((attempt, _, pose)) = &inflight
+        {
             match pose {
                 AdmittedPose::Delivery { id, previous, mutation_rev, .. }
                     if inbox.item_revision(id) != Some(*mutation_rev) =>
@@ -204,7 +218,14 @@ pub(crate) fn sync_queue(host: &mut dyn QueueHost, sid: &str, show: Option<Strin
         let ids = host.inboxes().get(sid).map(|i| i.queued().map(|i| i.id.clone()).collect()).unwrap_or_default();
         let delivered = queue.doubted().is_some_and(|d| host.transcripts().get(sid).is_some_and(|t| t.messages.iter().any(|m| m.id() == d)));
         step_queue(host, sid, Event::Synced { ids, delivered, show });
+        if host.queue_ops().get(sid).is_some_and(super::machine::Queue::is_prunable)
+            && !host.queue_runs().has_session(sid)
+        {
+            host.queue_ops_mut().remove(sid);
+        }
     }
+    let current_rows = super::edit::rows(host, sid);
+    host.queue_reveals().retain_session_rows(sid, &current_rows, host.queue_ops().get(sid));
     host.on_inbox_changed(sid);
 }
 

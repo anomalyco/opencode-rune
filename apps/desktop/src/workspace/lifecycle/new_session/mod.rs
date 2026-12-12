@@ -460,10 +460,12 @@ impl App {
             self.confirm_start_turn(id);
         }
         crate::session_state::known(self, id, tx);
+        let inbox_req = matches!(&*self.source, Source::Live { requests: Some(_), .. })
+            .then(|| self.inbox_request(id));
         if let Source::Live { requests: Some(r), .. } = &*self.source {
             if !had_info { r.send(Request::Info(id.to_owned())).ok(); }
             if !self.pages.has_pool() { r.send(Request::Session(id.to_owned())).ok(); }
-            r.send(self.inbox_request(id)).ok();
+            if let Some(req) = inbox_req { r.send(req).ok(); }
             self.list_children(id);
             self.window_opened(id);
             if let Some(dir) = self.session(id).map(|i| i.directory.clone()) {
