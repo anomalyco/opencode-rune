@@ -199,11 +199,12 @@ pub fn group<S: TimelineHost>(
             placement.output_after.into_iter().map(|(k, (sid, text))| (k, (sid.to_owned(), text))).collect(),
         );
         let keys: std::rc::Rc<Vec<String>> = std::rc::Rc::new(items.iter().map(|&(i, _)| item_key(steps, at, i)).collect());
-        if skip > 0
-            && let Some(first_key) = keys.first()
-        {
-            s.ends().recall.marks(session).set_tail_anchor(key, first_key);
+        if open && rising_tail {
+            // Save the rise's planned pair until this frame's `on_visible_rows_detail` replaces it
+            // with steps the reader can actually see below the sticky header.
+            s.ends().recall.marks(session).set_tail_group(session, key, skip, &keys);
         }
+        let sight = (rising_tail && open).then(|| (session.to_owned(), key.to_owned(), keys.clone()));
         let at: std::rc::Rc<[Loc]> = at.into();
         let flatten = s.flatten_code_mode();
         let has_md_media = steps.iter().any(|st| matches!(st, Step::Text { body } if body.may_have_image()));
@@ -218,7 +219,14 @@ pub fn group<S: TimelineHost>(
         let version = (key, &*keys, flat, flatten, media_ver, diagram_ver, script_file_ver);
         let (count, session, p, group_key) = (items.len(), session.to_owned(), *p, key.to_owned());
         let (row_keys, span, step_keys) = (keys.clone(), turn, keys.clone());
-        let list = col().key("rows").w_full().transition(rune::Transition::none()).growth(rune::GrowthSpec { spring: fold, edge })
+        // The settle commit prepends the earlier rows without a height spring, scoped to this
+        // list (never a transaction-wide instant, which would snap a drip on the same poll).
+        let grow = if open && !rising_tail && s.ends().recall.marks(&session).tail_growth_instant(key, s.clock()) {
+            rune::Spring::NONE
+        } else {
+            fold
+        };
+        let list = col().key("rows").w_full().transition(rune::Transition::none()).growth(rune::GrowthSpec { spring: grow, edge })
             .virtual_rows(count, 36.0, move |_: &S, j| row_keys[j].clone().into(), move |s: &S, j| {
                 // Rows build after the group's row returns, maybe beside another timeline's.
                 crate::style::set_sticky_top(top);
@@ -249,6 +257,14 @@ pub fn group<S: TimelineHost>(
             })
             .virtual_rows_version(version)
             .virtual_overscan(0.5, 0.25);
+        let list = if let Some((sight_session, sight_group, sight_keys)) = sight {
+            list.on_visible_rows_detail(move |s: &mut S, visible: rune::VisibleRows| {
+                s.ends().recall.marks(&sight_session).set_tail_visible(&sight_session, &sight_group, &sight_keys, &visible);
+                false
+            })
+        } else {
+            list
+        };
         // The rail only collapses open groups: while shutting it goes inert without changing its
         // `rail` -> `rail-line` node tree, so closing never morphs the 14 pt hover strip into a
         // 1 pt filled bar (`nested-rail.ts`, #460).

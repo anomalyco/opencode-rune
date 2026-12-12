@@ -165,7 +165,9 @@ impl RowSpec {
         } else { Vec::new() };
         let (md_el, max_w, pl) = super::markdown_view_top(s, p, &t.session, &self.key, shown_body, reveal, streaming, Some(message), prompt, body_scan, &media_skip, stream_key);
         let md_el = if trim_bottom > 0.0 { md_el.mb(-trim_bottom) } else { md_el };
-        let row = self.wrap_text(s, max_w, pl, streaming, col().w_full().pt(if shown_body.trim().is_empty() { 0.0 } else { pt }).child(md_el));
+        // Only the turn's last text part owns Copy's handoff; earlier text rows skip the scan.
+        let landing = footer.then(|| crate::working::row_owner(s, &t.session, &self.key, message, part)).flatten();
+        let row = self.wrap_text(s, max_w, pl, streaming, landing, col().w_full().pt(if shown_body.trim().is_empty() { 0.0 } else { pt }).child(md_el));
         match reply_hover(t, mi, part, live, footer) {
             Some(group) => row.hover_group_shared(group).hover_motion(crate::style::INSTANT, crate::style::INSTANT),
             None => row,

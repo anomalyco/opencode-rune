@@ -30,6 +30,20 @@ const ROWS_MAX: usize = 2 * ROWS_KEPT;
 /// Each row's drawn rect, and when it was last built or shown (`touched`).
 type RowMarks = FxHashMap<String, RowMark>;
 
+/// The step a staged tall-group rise last showed, and the rise it belongs to.
+struct TailSight {
+    session: String,
+    group: String,
+    skip: usize,
+    generation: u64,
+    /// The first overlapping step, then the first wholly visible below sticky chrome.
+    pair: [Option<String>; 2],
+}
+
+/// How long a settle's no-growth prepend stays scoped to its group: long enough to cover the
+/// commit that builds the full list, short enough never to snap a later change.
+const TAIL_GROWTH_SECS: f64 = 0.10;
+
 struct RowMark {
     id: u64,
     // Never replaced or zeroed: reading anchors always see the last presented rect.
@@ -46,9 +60,16 @@ pub struct Marks {
     stack: Live<[f32; 4]>,
     header_h: Cell<f32>,
     at_top: Cell<bool>,
-    /// First rendered step key of an `OpeningTail` group, used as a `keep_on_screen` fallback
-    /// if the reader detaches from the bottom before the staged rise settles.
-    tail_anchors: RefCell<FxHashMap<String, String>>,
+    /// The step a staged `OpeningTail` group shows under the sticky chrome, recorded from the
+    /// rows the frame actually draws, so settling holds a visible step (never the first planned
+    /// key, which may sit above the header or be unmounted).
+    tail_sight: RefCell<Option<TailSight>>,
+    /// Bumped whenever a group's staged rise starts afresh (a new skip or session), so a sight
+    /// from an earlier rise can never settle the current one.
+    tail_generation: Cell<u64>,
+    /// The group whose prepended prefix lands without height growth, and when that window ends:
+    /// scoped to the group's own reconciliation instead of a transaction-wide `instant()`.
+    tail_growth: RefCell<Option<(String, f64)>>,
     /// Each row's drawn rect, and when it was last built or shown (`touched`), so the rows a
     /// virtual list still mounts above and below the viewport keep theirs.
     rows: RefCell<RowMarks>,
@@ -146,7 +167,9 @@ impl Recall {
             stack: Live::new([0.0; 4]),
             header_h: Cell::new(0.0),
             at_top: Cell::new(false),
-            tail_anchors: RefCell::default(),
+            tail_sight: RefCell::default(),
+            tail_generation: Cell::new(0),
+            tail_growth: RefCell::default(),
             rows: RefCell::default(),
             touched: Cell::new(0),
             resting_gen: Rc::new(Cell::new(0)),
@@ -299,22 +322,104 @@ impl Marks {
         vh > 0.0 && sh > 0.0 && (sy + sh) + reserve <= (vy + vh) + overscan_vp * vh
     }
 
-    /// Records the first mounted step key for staged tall-group `group_key`.
-    pub fn set_tail_anchor(&self, group_key: &str, step_key: &str) {
-        let mut anchors = self.tail_anchors.borrow_mut();
-        if let Some(cur) = anchors.get_mut(group_key) {
-            if cur != step_key {
-                cur.clear();
-                cur.push_str(step_key);
-            }
+    /// Records that staged tall-group `group` is rising over `keys`, keeping an existing
+    /// selection for the same rise. The first two keys are a fallback until the frame reports
+    /// what it actually shows.
+    pub fn set_tail_group(&self, session: &str, group: &str, skip: usize, keys: &[String]) {
+        if session.is_empty() || group.is_empty() || keys.is_empty() {
+            return;
+        }
+        let mut sight = self.tail_sight.borrow_mut();
+        let same = sight.as_ref().is_some_and(|s| s.session == session && s.group == group && s.skip == skip);
+        if same {
+            return;
+        }
+        let generation = self.tail_generation.get().wrapping_add(1);
+        self.tail_generation.set(generation);
+        *sight = Some(TailSight {
+            session: session.to_owned(),
+            group: group.to_owned(),
+            skip,
+            generation,
+            pair: [keys.first().cloned(), keys.get(1).cloned()],
+        });
+    }
+
+    /// Records the steps the last frame actually showed inside the sticky viewport: the first
+    /// wholly visible row below the header is preferred, then the first overlapping row.
+    pub fn set_tail_visible(&self, session: &str, group: &str, keys: &[String], visible: &rune::VisibleRows) {
+        if keys.is_empty() {
+            return;
+        }
+        let mut sight = self.tail_sight.borrow_mut();
+        let Some(sight) = sight.as_mut().filter(|s| s.session == session && s.group == group) else {
+            return;
+        };
+        let last = keys.len() - 1;
+        let overlap = visible.overlapping.start.min(last);
+        let full = visible.fully_visible.start.min(last);
+        let first = if !visible.fully_visible.is_empty() {
+            Some(keys[full].clone())
+        } else if !visible.overlapping.is_empty() {
+            Some(keys[overlap].clone())
         } else {
-            anchors.insert(group_key.to_owned(), step_key.to_owned());
+            None
+        };
+        let second = if last > 0 {
+            let next = if !visible.overlapping.is_empty() { (overlap + 1).min(last) } else { full };
+            Some(keys[next].clone())
+        } else {
+            None
+        };
+        if let Some(first) = first {
+            sight.pair = [Some(first.clone()), second.filter(|k| k != &first)];
         }
     }
 
-    /// Takes the recorded step anchor for staged tall-group `group_key`.
-    pub fn take_tail_anchor(&self, group_key: &str) -> Option<String> {
-        self.tail_anchors.borrow_mut().remove(group_key)
+    /// Takes the visible step pair recorded for `group` on `session`, or a surviving second
+    /// key, so `SettleTail` holds a step the reader can still see.
+    pub fn take_tail_anchor(&self, session: &str, group: &str) -> Option<String> {
+        let current = self.tail_generation.get();
+        let sight = self.tail_sight.borrow_mut().take();
+        let sight = sight.filter(|s| s.session == session && s.group == group && s.generation == current)?;
+        sight.pair.into_iter().flatten().next()
+    }
+
+    /// Drops a staged rise's saved sight (a reversal, refold or switch), so it can never hold a
+    /// row for a later settle.
+    pub fn clear_tail_anchor(&self, group: &str) {
+        let mut sight = self.tail_sight.borrow_mut();
+        if sight.as_ref().is_some_and(|s| s.group == group) {
+            *sight = None;
+        }
+    }
+
+    /// Marks `group` as settling `now`: its prepended prefix lands without height growth until
+    /// the window closes, scoped to the group's own list and row.
+    pub fn arm_tail_growth(&self, group: &str, now: f64) {
+        *self.tail_growth.borrow_mut() = Some((group.to_owned(), now + TAIL_GROWTH_SECS));
+    }
+
+    /// Whether `group`'s prepended prefix is landing right now and must take no height spring.
+    pub fn tail_growth_instant(&self, group: &str, now: f64) -> bool {
+        self.tail_growth.borrow().as_ref().is_some_and(|(g, until)| g == group && now < *until)
+    }
+
+    /// The settled target rect of row `key`, for a settling row to write from its own layout
+    /// watch even while it is unshaped.
+    pub fn target(&self, key: &str) -> Option<Live<[f32; 4]>> {
+        self.rows.borrow().get(key).map(|mark| mark.target.clone())
+    }
+
+    /// Whether `key`'s drawn rect has reached its laid-out target: a growth track still in flight
+    /// has not, so a settling handoff can acknowledge an already-resting row at once.
+    pub fn at_rest(&self, key: &str) -> bool {
+        let rows = self.rows.borrow();
+        rows.get(key).is_some_and(|mark| {
+            let [_, _, w, h] = mark.drawn.get();
+            let [_, _, tw, th] = mark.target.get();
+            h > 0.0 && w > 0.0 && (h - th).abs() < 0.001 && (w - tw).abs() < 0.001
+        })
     }
 
     /// The height row `key` drew last frame, once it has drawn: live in an event handler,

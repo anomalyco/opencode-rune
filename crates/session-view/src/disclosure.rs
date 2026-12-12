@@ -670,6 +670,10 @@ pub fn flip_fold<S: TimelineHost>(s: &mut S, key: &str) -> bool {
 pub fn press_fold<S: TimelineHost>(s: &mut S, tx: &mut Tx, key: &str, row: &str, header: &str, hint: f32) -> bool {
     let open = s.expanded().contains(key);
     let staged_tail = open && s.expanded().opening_tail_skip(key).is_some_and(|skip| skip > 0);
+    if staged_tail && let Some(id) = s.active_session_id() {
+        // A reversed or refolded rise must never settle a stale visible step later.
+        s.ends().recall.marks(id).clear_tail_anchor(key);
+    }
     let held = !staged_tail && sticky_header(row, header);
     if springing(s) && !(open && !held && !staged_tail && sweeps_end(s, row, hint)) {
         let opening = flip_fold(s, key);
@@ -765,13 +769,16 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
             Effect::SettleTail(group_key) => {
                 // Prepend the earlier rows offscreen above the sticky header with no height spring:
                 // while pinned, stick-bottom advances the offset by the exact prepended height;
-                // if the reader scrolled up mid-rise, anchor the first visible tail item in place.
-                tx.instant();
-                if let Some(id) = active.as_deref()
-                    && let Some(anchor) = s.ends().recall.marks(id).take_tail_anchor(&group_key)
-                    && detached
-                {
-                    tx.keep_on_screen(anchor);
+                // if the reader scrolled up mid-rise, hold the step they can actually see.
+                if let Some(id) = active.as_deref() {
+                    // Scope the no-growth to this group's own list and row. A transaction-wide
+                    // `instant()` here would snap every animation on the same poll, such as a drip.
+                    let marks = s.ends().recall.marks(id);
+                    marks.arm_tail_growth(&group_key, now);
+                    let anchor = marks.take_tail_anchor(id, &group_key);
+                    if detached && let Some(anchor) = anchor {
+                        tx.keep_on_screen(anchor);
+                    }
                 }
             }
         }
