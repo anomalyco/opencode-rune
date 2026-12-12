@@ -196,6 +196,7 @@ pub(super) fn header_with_context(
     let inputs = (
         (p.theme, p.generation, p.dark),
         opencode_i18n::locale().id(),
+        rune::text::font_epoch(),
         (c.sidebar_header(), c.lights_end.to_bits(), s.narrow()),
         session_view::style::touch_controls(),
         opencode_kit::model::project_sandboxes_version(),
@@ -365,6 +366,7 @@ fn header_actions_ctx(s: &App, reserve_side: bool, inset_end: f32, has_status: b
     (
         opencode_i18n::locale().id(),
         session_view::scroller::device_scale().to_bits(),
+        rune::text::font_epoch(),
         c.sidebar_header(),
         c.lights_end.to_bits(),
         s.narrow(),
@@ -405,7 +407,15 @@ fn fit(
     let widths_key = {
         use std::hash::{Hash, Hasher};
         let mut h = rustc_hash::FxHasher::default();
-        (&*info.title, is_subagent, subagent_running, proj, worktree, opencode_ui::readability::stamp())
+        (
+            &*info.title,
+            is_subagent,
+            subagent_running,
+            proj,
+            worktree,
+            opencode_ui::readability::stamp(),
+            rune::text::font_epoch(),
+        )
             .hash(&mut h);
         h.finish()
     };

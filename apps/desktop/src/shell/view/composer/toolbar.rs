@@ -51,6 +51,36 @@ thread_local! {
     static PENDING_META: RefCell<Option<PendingToolbarMeta>> = const { RefCell::new(None) };
 }
 
+/// Caches whether `catalog.models` contains any duplicate `provider:id` keys (including colon
+/// collisions like `("a:b", "c")` vs `("a", "b:c")`) per `(Tracked::id, Tracked::version)` so
+/// `has_effort` uses O(log N) exact-pair lookup when keys are unique and preserves exact
+/// first-match linear scan semantics whenever duplicate keys exist.
+fn catalog_has_duplicate_keys(s: &App, models: &[opencode_kit::model::Model]) -> bool {
+    const CAP: usize = 4;
+    thread_local! {
+        static CACHE: RefCell<std::collections::VecDeque<(u64, u64, bool)>> =
+            const { RefCell::new(std::collections::VecDeque::new()) };
+    }
+    let cid = rune::Tracked::id(&s.composer_ext.pickers.catalog);
+    let ver = rune::Tracked::version(&s.composer_ext.pickers.catalog);
+    CACHE.with_borrow_mut(|entries| {
+        if let Some((_, _, has_dups)) = entries.iter().find(|(id, v, _)| *id == cid && *v == ver) {
+            return *has_dups;
+        }
+        let mut seen = rustc_hash::FxHashSet::with_capacity_and_hasher(models.len(), Default::default());
+        let has_dups = models.iter().any(|m| !seen.insert(m.key.as_ref()));
+        if let Some(pos) = entries.iter().position(|(id, _, _)| *id == cid) {
+            entries[pos] = (cid, ver, has_dups);
+        } else {
+            if entries.len() >= CAP {
+                entries.pop_front();
+            }
+            entries.push_back((cid, ver, has_dups));
+        }
+        has_dups
+    })
+}
+
 impl ToolbarModelMeta {
     fn resolve(s: &App) -> Self {
         let selected = s.selection();
@@ -58,26 +88,30 @@ impl ToolbarModelMeta {
         let show_agent = s.picker_show_agent();
         let (has_effort, badge_stamp) = if presets {
             (false, None)
-        } else if selected.model.id.is_empty() {
-            // Preserve the tracked `catalog` subscription that `s.has_effort()` previously made.
-            let _ = &*s.composer_ext.pickers.catalog;
-            (false, None)
         } else {
             let catalog = &*s.composer_ext.pickers.catalog;
-            super::super::header::plugins::with_colon_key(
-                &selected.model.provider,
-                &selected.model.id,
-                |key| match catalog.models.find_key(key) {
-                    Some(model) => {
-                        let has_effort = !model.variants.is_empty();
+            let provider = selected.model.provider.as_str();
+            let model_id = selected.model.id.as_str();
+            let has_dups = catalog_has_duplicate_keys(s, &catalog.models);
+            super::super::header::plugins::with_colon_key(provider, model_id, |key| {
+                let by_key = catalog.models.find_key(key);
+                let exact_model = if has_dups {
+                    catalog.models.iter().find(|m| m.id() == model_id && m.provider() == provider)
+                } else {
+                    by_key.filter(|m| m.id() == model_id && m.provider() == provider)
+                };
+                let has_effort = exact_model.is_some_and(|m| !m.variants.is_empty());
+                let badge_stamp = (!model_id.is_empty())
+                    .then(|| {
+                        let model = by_key?;
                         let left = (!model.free())
                             .then(|| s.model_budget_left(key).map(f64::to_bits))
                             .flatten();
-                        (has_effort, Some((model.free(), left)))
-                    }
-                    None => (false, None),
-                },
-            )
+                        Some((model.free(), left))
+                    })
+                    .flatten();
+                (has_effort, badge_stamp)
+            })
         };
         Self {
             selected,

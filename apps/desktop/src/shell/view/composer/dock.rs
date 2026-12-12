@@ -113,7 +113,7 @@ fn pending_requests_stamp(s: &App) -> u64 {
 /// Compact untracked badge stamp `(free, budget_left_bits)` for `(provider, model_id)` via
 /// binary-search `SharedModels::find_key` and stack-buffered `with_colon_key`, avoiding per-frame
 /// linear catalog scans and translated badge `String` formatting.
-pub(in crate::shell::view) fn model_badge_stamp_for(
+fn model_badge_stamp_for(
     s: &App,
     provider: &str,
     model_id: &str,

@@ -68,12 +68,12 @@ struct ChromeKey {
 }
 
 struct ChromeEntry {
-    id: String, key: ChromeKey, transcript_ver: Option<(u64, u64)>, has_info: bool, checked_idle: bool, stamp: u64,
+    id: String, key: ChromeKey, transcript_ver: Option<(u64, u64)>, reads: rune::Reads, stamp: u64,
 }
 
 /// Narrow structural session stamp covering `timeline-area`, `timeline-fade`, `composer-dock`, and
 /// non-cost `session-header` chrome for `id` (excluding `SessionInfo.cost`/usage). Memoized per
-/// `(id, ChromeKey)` so streaming ticks return in O(1) while preserving `Tracked` subscriptions.
+/// `(id, ChromeKey)` so streaming ticks return in O(1) while replaying exact `Tracked` reads.
 pub(crate) fn session_chrome_stamp(s: &App, id: &str) -> u64 {
     use rune::Tracked;
     use std::hash::{Hash, Hasher};
@@ -100,43 +100,42 @@ pub(crate) fn session_chrome_stamp(s: &App, id: &str) -> u64 {
         entries.iter().find(|e| e.id == id && e.key == key).and_then(|e| {
             e.transcript_ver
                 .is_none_or(|t| t == (Tracked::id(&s.transcripts), s.own_transcript_version(id)))
-                .then_some((e.stamp, e.has_info, e.checked_idle))
+                .then(|| { e.reads.read(); e.stamp })
         })
     });
-    if let Some((stamp, has_info, checked_idle)) = hit {
-        let _ = (&*s.stops, &*s.running, &*s.queue.starts, s.kernel.slots.get(&crate::session_menu::MENUS), crate::servers::runtime::active(s));
-        if has_info { let _ = (&*s.projects, s.kernel.slots.get(&crate::new_worktree::NEW_WORKTREE)); }
-        if checked_idle { let _ = (&*s.inboxes, &*s.source, &*s.unsent); }
+    if let Some(stamp) = hit {
         return stamp;
     }
-    let mut h = std::hash::DefaultHasher::new();
-    let info = s.session_untracked(id);
-    let (busy, executing) = (s.session_busy(id), s.session_executing(id));
-    let dir = s.queue.starts.directory(id).or_else(|| info.map(|i| i.directory.as_str()));
-    let generating = s.kernel.slots.get(&crate::session_menu::MENUS).generating(crate::servers::runtime::active(s), id);
-    (id, info.is_some(), dir, busy, executing, generating).hash(&mut h);
-    let mut subagent_needs_t = false;
-    if let Some(i) = info {
-        let model = i.model.as_deref();
-        let proj_id = crate::plugin_host::services::session::session_project_id(s, i);
-        let subagent_dock = i.parent.is_some().then(|| {
-            subagent_needs_t = model.is_none_or(|m| m.id.is_empty());
-            (s.subtree_running(&i.id), i.outcome_str(), i.busy, i.idle, i.created, i.updated, subagent_needs_t.then(|| s.own_transcript_version(&i.id)))
-        });
-        (&*i.title, i.parent.as_deref(), i.project.as_str(), proj_id, i.revert(), i.archived(), i.agent.as_str(), model.map(|m| (m.provider.as_str(), m.id.as_str(), m.variant.as_str())), subagent_dock).hash(&mut h);
-        super::super::header::hash_ancestors(s, i, &mut h);
-    }
-    let stamp = h.finish();
+    let ((stamp, subagent_needs_t), reads) = rune::tracked_reads(|| {
+        let mut h = std::hash::DefaultHasher::new();
+        let info = s.session_untracked(id);
+        let (busy, executing) = (s.session_busy(id), s.session_executing(id));
+        let dir = s.queue.starts.directory(id).or_else(|| info.map(|i| i.directory.as_str()));
+        let generating = s.kernel.slots.get(&crate::session_menu::MENUS).generating(crate::servers::runtime::active(s), id);
+        (id, info.is_some(), dir, busy, executing, generating).hash(&mut h);
+        let mut subagent_needs_t = false;
+        if let Some(i) = info {
+            let model = i.model.as_deref();
+            let proj_id = crate::plugin_host::services::session::session_project_id(s, i);
+            let subagent_dock = i.parent.is_some().then(|| {
+                subagent_needs_t = model.is_none_or(|m| m.id.is_empty());
+                (s.subtree_running(&i.id), i.outcome_str(), i.busy, i.idle, i.created, i.updated, subagent_needs_t.then(|| s.own_transcript_version(&i.id)))
+            });
+            (&*i.title, i.parent.as_deref(), i.project.as_str(), proj_id, i.revert(), i.archived(), i.agent.as_str(), model.map(|m| (m.provider.as_str(), m.id.as_str(), m.variant.as_str())), subagent_dock).hash(&mut h);
+            super::super::header::hash_ancestors(s, i, &mut h);
+        }
+        (h.finish(), subagent_needs_t)
+    });
     let stops = Tracked::untracked(&s.stops);
-    let checked_idle = !stops.pending(id) && !Tracked::untracked(&s.running).contains(id);
-    let transcript_ver = ((checked_idle && !stops.has(id)) || subagent_needs_t).then(|| (Tracked::id(&s.transcripts), s.own_transcript_version(id)));
+    let idle_t = !stops.pending(id) && !stops.has(id) && !Tracked::untracked(&s.running).contains(id);
+    let transcript_ver = (idle_t || subagent_needs_t).then(|| (Tracked::id(&s.transcripts), s.own_transcript_version(id)));
     CACHE.with_borrow_mut(|entries| {
         if let Some(pos) = entries.iter().position(|e| e.id == id) {
             let e = &mut entries[pos];
-            e.key = key; e.transcript_ver = transcript_ver; e.has_info = info.is_some(); e.checked_idle = checked_idle; e.stamp = stamp;
+            e.key = key; e.transcript_ver = transcript_ver; e.reads = reads; e.stamp = stamp;
         } else {
             if entries.len() >= CAP { entries.pop_front(); }
-            entries.push_back(ChromeEntry { id: id.to_owned(), key, transcript_ver, has_info: info.is_some(), checked_idle, stamp });
+            entries.push_back(ChromeEntry { id: id.to_owned(), key, transcript_ver, reads, stamp });
         }
     });
     stamp

@@ -210,7 +210,27 @@ pub(super) struct TabMeta<'a> {
     pub marked: bool,
     pub routed: bool,
     pub on_shelf: bool,
-    pub editing_rename: bool,
+}
+
+fn compute_tab_meta<'a>(
+    s: &'a App,
+    t: &'a crate::tabs::Tab,
+    uid: &str,
+    ctx: StripCtx<'a>,
+) -> TabMeta<'a> {
+    let draft = t.is_draft();
+    let face = tab_face(s, t);
+    let tgt = target(s, t);
+    let multi = ctx.sel_on && super::sidebar::selection::is_selected(s, &format!("tab:{uid}"));
+    let marked = ctx.menu_on == Some(&tgt) || multi;
+    let mark = status(s, t);
+    let muted = !draft
+        && crate::session_menu::preferences::muted(&t.server, &t.id)
+        && mark != Some(TabItemStatus::Busy);
+    let routed =
+        !draft && ctx.routed_session.is_some_and(|(server, root)| *server == t.server && root == t.id);
+    let on_shelf = routed && s.inbox_on_shelf(&t.server, &t.id);
+    TabMeta { face, target: tgt, mark, muted, marked, routed, on_shelf }
 }
 
 /// Checks whether a cross-window drag is hovering over `tab_drag` without cloning an idle
@@ -427,30 +447,19 @@ fn strip(
         touch_controls: session_view::style::touch_controls(),
         hover_none: session_view::style::hover_none(),
     };
-    let mut any_editing = false;
-    let metas: Vec<TabMeta<'_>> = tabs
-        .iter()
-        .zip(nav_ids.iter())
-        .map(|(t, uid)| {
-            let draft = t.is_draft();
-            let face = tab_face(s, t);
-            let tgt = target(s, t);
-            let editing_rename = menus.renames(&tgt);
-            any_editing |= editing_rename;
-            let multi = sel_on && super::sidebar::selection::is_selected(s, &format!("tab:{uid}"));
-            let marked = ctx.menu_on == Some(&tgt) || multi;
-            let mark = status(s, t);
-            let muted = !draft
-                && crate::session_menu::preferences::muted(&t.server, &t.id)
-                && mark != Some(TabItemStatus::Busy);
-            let routed =
-                !draft && ctx.routed_session.is_some_and(|(server, root)| *server == t.server && root == t.id);
-            let on_shelf = routed && s.inbox_on_shelf(&t.server, &t.id);
-            TabMeta { face, target: tgt, mark, muted, marked, routed, on_shelf, editing_rename }
-        })
-        .collect();
-    let can_memo_strip = !dragging_any && !any_editing && sections.breaks.is_empty();
-    let strip_ver = can_memo_strip.then(|| {
+    let can_memo_strip = !dragging_any
+        && sections.breaks.is_empty()
+        && !tabs.iter().any(|t| menus.renames(&target(s, t)));
+    // Only precompute `TabMeta` across all tabs when strip memoization runs (where `strip_memo_ver`
+    // already visits every tab); when dragging, renaming, or grouped, keep offscreen metadata lazy
+    // per visible tab inside `lazy_tabs`.
+    let metas: Option<Vec<TabMeta<'_>>> = can_memo_strip.then(|| {
+        tabs.iter()
+            .zip(nav_ids.iter())
+            .map(|(t, uid)| compute_tab_meta(s, t, uid, ctx))
+            .collect()
+    });
+    let strip_ver = metas.as_deref().map(|all| {
         strip_memo_ver(
             s,
             key,
@@ -461,7 +470,7 @@ fn strip(
             indices,
             &tabs,
             &nav_ids,
-            &metas,
+            all,
             shortcuts.as_deref(),
             &sections.bare,
             &sections.labels,
@@ -472,12 +481,18 @@ fn strip(
         )
     });
     let build = move || {
-        let slots = metas
+        let slots = tabs
             .iter()
             .zip(nav_ids.iter())
-            .map(|(m, uid)| {
-                let keep = banded
-                    && (menus.on.as_ref() == Some(&m.target) || m.editing_rename || previewed == Some(uid.as_str()));
+            .enumerate()
+            .map(|(idx, (t, uid))| {
+                let keep = banded && match metas.as_deref() {
+                    Some(all) => menus.on.as_ref() == Some(&all[idx].target) || previewed == Some(uid.as_str()),
+                    None => {
+                        let tgt = target(s, t);
+                        menus.on.as_ref() == Some(&tgt) || menus.renames(&tgt) || previewed == Some(uid.as_str())
+                    }
+                };
                 TabSlot { id: uid.as_str().into(), pinned: false, two_line: false, keep }
             })
             .collect();
@@ -492,12 +507,20 @@ fn strip(
                 let label = vertical
                     .then(|| labels.get(index).and_then(Option::as_deref).filter(|l| !l.is_empty()).map(str::to_owned))
                     .flatten();
+                let computed;
+                let meta = match metas.as_deref() {
+                    Some(all) => &all[index],
+                    None => {
+                        computed = compute_tab_meta(s, tabs[index], &nav_ids_for_tabs[index], ctx);
+                        &computed
+                    }
+                };
                 slot::item(
                     s,
                     p,
                     key,
                     tabs[index],
-                    &metas[index],
+                    meta,
                     nav_ids_for_tabs[index].clone(),
                     index,
                     order_for_tabs[index],
