@@ -585,4 +585,3 @@ pub(crate) fn menu(app: &mut App, href: &str, press: PointerPress, tx: &mut Tx) 
     });
     true
 }
-

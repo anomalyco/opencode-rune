@@ -86,6 +86,24 @@ pub enum ReplyMediaLoad {
     Failed,
 }
 
+impl crate::images::MediaStore {
+    /// Completes an asynchronous transcript media load for `(kind, key, token, href)`; discards
+    /// stale completions if the slot was closed, switched away from, or superseded.
+    pub fn finish_reply_media_load(
+        &mut self,
+        kind: ClipKind,
+        key: &ClipKey,
+        token: u64,
+        href: String,
+        source: Option<String>,
+    ) -> bool {
+        match kind {
+            ClipKind::Video => self.videos.finish_loading(key, token, href, source),
+            ClipKind::Audio => self.audio.finish_loading(key, token, href, source),
+        }
+    }
+}
+
 enum ClipSlot<C> {
     Loading { href: String, token: u64 },
     Starting { href: String, source: String },
