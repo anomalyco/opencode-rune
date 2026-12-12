@@ -8,7 +8,9 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
-use opencode_code_view::diff::view::{DiffRowRenderer, row_base_height, row_count, row_key_into};
+use opencode_code_view::diff::view::{
+    DiffRowRenderer, MAX_WHOLE_ROWS, row_base_height, row_count, row_key_into,
+};
 use opencode_code_view::notes::{LineNotes, LineRange};
 use opencode_code_view::{CodeLook, DiffDocState, DiffViewer, LINE_H};
 use opencode_ui::palette::Pal;
@@ -462,6 +464,9 @@ fn make_row_renderer<H: ReviewHost + 'static>(
     viewer.into_row_renderer(p, look, format!("nr:d:{encoded}:"))
 }
 
+const DEFAULT_UNWRAPPED_VIEWPORT_H: f32 = 640.0;
+const MIN_UNWRAPPED_VIEWPORT_H: f32 = 240.0;
+
 fn list_unwrapped<H: ReviewHost + 'static>(
     s: &H,
     p: &Pal,
@@ -469,6 +474,11 @@ fn list_unwrapped<H: ReviewHost + 'static>(
     sr: &SessionReview,
     notes: Option<Rc<dyn LineNotes<H>>>,
 ) -> El {
+    let scroll_key = format!("narrow-review-scroll-{id}");
+    let viewport_h = rune::memo::layout_with(&scroll_key, |r| r[3].round() as i32)
+        .filter(|&h| h > 0)
+        .map_or(DEFAULT_UNWRAPPED_VIEWPORT_H, |h| h as f32)
+        .max(MIN_UNWRAPPED_VIEWPORT_H);
     let touch = opencode_ui::style::touch_controls();
     let n = sr.meta.len();
     let mut order: Vec<usize> = (0..n).collect();
@@ -481,13 +491,14 @@ fn list_unwrapped<H: ReviewHost + 'static>(
             .w_full()
             .child(trigger::<H>(p, id, m, open, i + 1 == n && !open, false, touch));
         let item = if open {
-            item.child(summary::<H>(p, m, touch)).child(unwrapped_diff(s, p, id, &m.path, i + 1 == n, notes.clone()))
+            item.child(summary::<H>(p, m, touch))
+                .child(unwrapped_diff(s, p, id, &m.path, i + 1 == n, viewport_h, notes.clone()))
         } else {
             item
         };
         list.child(item)
     });
-    list_container(p, format!("narrow-review-scroll-{id}"), items)
+    list_container(p, scroll_key, items)
 }
 
 fn unwrapped_diff_container(p: &Pal, last: bool, body: Option<El>) -> El {
@@ -499,20 +510,22 @@ fn unwrapped_diff_container(p: &Pal, last: bool, body: Option<El>) -> El {
         .children(body)
 }
 
-/// An unwrapped file's unified diff, scrolling sideways at the height of its rows one under
-/// another (`Settings › Wrap lines` off).
+/// An unwrapped file's unified diff, scrolling sideways inside a viewport-bounded virtualized
+/// box (`Settings › Wrap lines` off) so large diffs never expand to full row height eagerly.
 fn unwrapped_diff<H: ReviewHost + 'static>(
     s: &H,
     p: &Pal,
     id: &str,
     path: &str,
     last: bool,
+    viewport_h: f32,
     notes: Option<Rc<dyn LineNotes<H>>>,
 ) -> El {
     let (get_sid, get_path, mut_sid, mut_path) =
         (id.to_owned(), path.to_owned(), id.to_owned(), path.to_owned());
     let doc = s.review().sessions.get(id).and_then(|sr| sr.narrow.diff(path));
     let body = doc.map(|d| {
+        let eager_whole = d.wrap() && d.row_count() <= MAX_WHOLE_ROWS;
         let mut viewer = DiffViewer::new(
             format!("narrow-review-diff-{}", path.replace(['/', '\\', ':'], "_")),
             move |s: &H| {
@@ -532,12 +545,22 @@ fn unwrapped_diff<H: ReviewHost + 'static>(
             },
         )
         .sticky_headers(false)
-        .whole(true);
+        .whole(eager_whole);
         if let Some(notes) = notes {
             viewer = viewer.notes(notes);
         }
         let view = viewer.build(s, p);
-        if d.wrap() { view } else { view.h(d.rows_height()) }
+        if eager_whole {
+            view
+        } else {
+            let max_fit_rows = (viewport_h / LINE_H).ceil() as usize + 2;
+            let h = if d.row_count() <= max_fit_rows {
+                d.rows_height().min(viewport_h)
+            } else {
+                viewport_h
+            };
+            view.h(h)
+        }
     });
     unwrapped_diff_container(p, last, body)
 }

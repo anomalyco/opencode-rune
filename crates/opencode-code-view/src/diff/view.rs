@@ -27,6 +27,10 @@ const NAME_TY: TextStyle = TextStyle::new(13.0, 530.0).lh(16.0).tracking(-0.04).
 const PATH_TY: TextStyle = TextStyle::new(13.0, 440.0).lh(16.0).tracking(-0.04).features("'tnum' 1, 'lnum' 1");
 const COUNT_TY: TextStyle = TextStyle::new(11.0, 440.0).lh(11.0).tracking(0.05);
 
+/// Maximum rows allowed for eager non-virtualized `whole(true)` layout; larger diffs stay
+/// virtualized against a bounded scroll viewport so 5,000-line diffs never mount eagerly.
+pub const MAX_WHOLE_ROWS: usize = 256;
+
 /// Default per-file header chrome (`session-review-v2-file-header`, 33 tall with its bottom rule).
 pub fn default_file_header(p: &Pal, path: &str, status: FileStatus, adds: usize, dels: usize) -> El {
     let (letter, color) = match status { FileStatus::Added => ("A", p.diff.add_text), FileStatus::Deleted => ("D", p.diff.del_text), _ => ("M", p.info) };
@@ -78,7 +82,7 @@ impl<S: 'static> DiffViewer<S> {
             .syntax_theme(p.syntax.syntax(SyntaxTheme::from_kit(&k), p.diff_add, p.diff_del))
             .code_font(TextStyle::new(13.0, 440.0).mono().lh(LINE_H))
             .fold_row(FoldRow::LineInfo).labels(diff_label)
-            .sticky_headers(sticky_cap).whole(self.whole && wrap)
+            .sticky_headers(sticky_cap).whole(self.whole && wrap && st.row_count() <= MAX_WHOLE_ROWS)
             .header_height(if hide_hdr { 0.0 } else { HEADER_H })
             .scroll_bar_styled(crate::scroll_bar(p))
             .marks(move |s: &S, f, at| (mg)(s).find_marks(f, at));

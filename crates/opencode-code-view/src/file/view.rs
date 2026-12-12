@@ -16,6 +16,10 @@ use crate::notes::{Handoff, LineNotes, LineRange};
 use crate::{CodeLook, EDGE_FADE, LINE_H, TraceHooks, expand_tabs};
 
 const INSTANT: Anim = Anim::INSTANT;
+/// Hard UTF-8 byte ceiling shaped per visual line in `code_col_base` so multi-megabyte minified
+/// single-line files never allocate ~80 MB in the text shaper. Full raw lines stay untouched in
+/// `CodeDocState`'s `SourceLines` for copy, line selection, and Find.
+const MAX_SHAPED_LINE_BYTES: usize = 4096;
 
 type Get<S> = Rc<dyn Fn(&S) -> &CodeDocState>;
 type GetMut<S> = Rc<dyn Fn(&mut S) -> &mut CodeDocState>;
@@ -227,7 +231,8 @@ fn non_text_view(st: &CodeDocState, look: &CodeLook, p: &Pal, root_key: &str) ->
 }
 
 fn content_width(look: &CodeLook, st: &CodeDocState) -> f32 {
-    look.number_w(st.digits()) + (st.columns() + 2) as f32 * look.adv
+    let cols = st.columns().min(MAX_SHAPED_LINE_BYTES as u32 * crate::TAB + 1);
+    look.number_w(st.digits()) + (cols + 2) as f32 * look.adv
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -329,14 +334,43 @@ fn gutter_base(l: &CodeLook, st: &CodeDocState, n: u32, fill: Color, num_color: 
 
 fn code_col_base(l: &CodeLook, st: &CodeDocState, n: u32) -> El {
     let raw = st.line(n).unwrap_or("");
+    let truncated = raw.len() > MAX_SHAPED_LINE_BYTES;
+    let shaped = if truncated {
+        &raw[..raw.floor_char_boundary(MAX_SHAPED_LINE_BYTES)]
+    } else {
+        raw
+    };
+    let cap = shaped.len();
     let line_matches = st.line_matches(n);
-    let hl = st.highlights(n);
+    let mut hl = st.highlights(n);
+    if truncated {
+        hl.retain_mut(|(r, _)| {
+            if r.start >= cap {
+                return false;
+            }
+            if r.end > cap {
+                r.end = cap;
+            }
+            r.start < r.end
+        });
+    }
     let src_key = StackKey::source_file(n);
-    let mut code_txt = if line_matches.is_empty()
-        && let Some(cspans) = l.color_spans(raw.len(), &hl, &[], None)
+    let has_visible_matches = if truncated {
+        line_matches.iter().any(|(r, _)| r.start < cap && r.start < r.end)
+    } else {
+        !line_matches.is_empty()
+    };
+    let mut code_txt = if !has_visible_matches
+        && let Some(cspans) = l.color_spans(cap, &hl, &[], None)
     {
-        let (shown, cspans) = crate::expand_tabs_color_cow(raw, cspans);
-        if cspans.is_empty() {
+        let (shown, mut cspans) = crate::expand_tabs_color_cow(shaped, cspans);
+        if truncated {
+            let mut shown = shown.into_owned();
+            let ell_start = shown.len() as u32;
+            shown.push('…');
+            cspans.push(rune::ColorSpan::new(ell_start, shown.len() as u32, l.faint));
+            text(shown).color_spans_shared(Rc::from(cspans))
+        } else if cspans.is_empty() {
             text(shown)
         } else {
             text(shown).color_spans_shared(Rc::from(cspans))
@@ -344,12 +378,20 @@ fn code_col_base(l: &CodeLook, st: &CodeDocState, n: u32) -> El {
     } else {
         let match_bgs: Vec<(Range<usize>, Color)> = line_matches
             .iter()
-            .map(|(r, active)| {
-                (r.clone(), if *active { l.active_match_bg } else { l.match_bg })
+            .filter_map(|(r, active)| {
+                let end = if truncated { r.end.min(cap) } else { r.end };
+                (r.start < end).then(|| {
+                    (r.start..end, if *active { l.active_match_bg } else { l.match_bg })
+                })
             })
             .collect();
-        let spans = l.spans(raw.len(), &hl, &match_bgs, None);
-        let (shown, spans) = expand_tabs(raw, spans);
+        let spans = l.spans(cap, &hl, &match_bgs, None);
+        let (mut shown, mut spans) = expand_tabs(shaped, spans);
+        if truncated {
+            let ell_start = shown.len();
+            shown.push('…');
+            spans.push(rune::Span { color: Some(l.faint), ..rune::Span::new(ell_start, shown.len()) });
+        }
         rich(shown, spans)
     };
     code_txt = code_txt

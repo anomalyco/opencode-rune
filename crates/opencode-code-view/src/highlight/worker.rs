@@ -5,6 +5,8 @@ use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::OnceLock;
 
+#[cfg(not(target_arch = "wasm32"))]
+use rune_kit::syntax::SessionPhase;
 use rune_kit::syntax::{StepBudget, SyntaxSession};
 
 use super::pool::{ensure_thread_rest_hook, try_commit_off_ui, try_with_pool_off_ui, with_pool_lock};
@@ -15,7 +17,7 @@ use super::queue::{
 #[cfg(target_arch = "wasm32")]
 use super::queue::finish_wasm_slice;
 #[cfg(not(target_arch = "wasm32"))]
-use super::queue::{mark_worker_unavailable, reset_worker_idle};
+use super::queue::{mark_worker_unavailable, queue_has_capacity, reset_worker_idle};
 use super::{HighlightChunk, SessionKey, SessionLease, diff_byte_range, sanitize_bare_cr};
 use crate::CHUNK_LINES;
 
@@ -30,6 +32,128 @@ const PREWARM_STEP_BUDGET: StepBudget = StepBudget::new(8_192, 2 * 1024 * 1024);
 /// Worker step slice executed outside `POOL` so UI `try_lock` calls never contend.
 #[cfg(not(target_arch = "wasm32"))]
 const WORKER_STEP_BUDGET: StepBudget = StepBudget::new(512, 256 * 1024);
+/// Largest session drained in the background to `SessionPhase::Ready` so `freeze_if_ready()`
+/// compacts its `256–512 KiB` live `Wasm` linear-memory arena into a flat `CompactDoc`.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_BG_FREEZE_BYTES: usize = 2 * 1024 * 1024;
+/// Per-slice line stride for low-priority (`seq = 0`) background freeze-drain jobs so every
+/// slice stays short and any viewport scroll preempts on the next pop.
+#[cfg(not(target_arch = "wasm32"))]
+const BG_DRAIN_LINES: usize = 512;
+/// Bounded inline tail-finish byte cap on `wasm32` (where no worker thread exists and `QUEUE`
+/// only runs while `any_pending_docs()` is true).
+#[cfg(target_arch = "wasm32")]
+const WASM_TAIL_FREEZE_MAX_BYTES: usize = 64 * 1024;
+
+fn next_bg_drain_end(session: &SyntaxSession) -> Option<usize> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if session.is_compact()
+            || session.is_evicted()
+            || session.is_faulted()
+            || session.byte_len() > MAX_BG_FREEZE_BYTES
+        {
+            return None;
+        }
+        match session.phase() {
+            SessionPhase::Pending { next_line, .. } => {
+                let total = session.line_count();
+                (next_line < total).then(|| next_line.saturating_add(BG_DRAIN_LINES).min(total))
+            }
+            SessionPhase::Ready | SessionPhase::Evicted | SessionPhase::Faulted => None,
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = session;
+        None
+    }
+}
+
+fn requeue_bg_drain_if_ready(
+    job: &StepRequest,
+    can_drain: bool,
+    made_progress: bool,
+    was_viewport_job: bool,
+    target: usize,
+    next_drain: Option<usize>,
+) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if can_drain
+            && queue_has_capacity()
+            && let Some(drain_end) = next_drain
+            && (made_progress || (was_viewport_job && drain_end > target))
+        {
+            requeue(StepRequest {
+                key: job.key,
+                lang: job.lang,
+                content_id: job.content_id,
+                base_line: job.base_line,
+                source: None,
+                target_end: drain_end,
+                seq: 0,
+            });
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (job, can_drain, made_progress, was_viewport_job, target, next_drain);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn try_wasm_tail_freeze(session: &mut SyntaxSession) {
+    if session.is_pending()
+        && !session.is_faulted()
+        && !session.is_evicted()
+        && session.byte_len() <= WASM_TAIL_FREEZE_MAX_BYTES
+    {
+        let tail = session.step(0..session.line_count(), UI_STEP_BUDGET);
+        if !tail.pending {
+            let _ = session.freeze_if_ready();
+        }
+    }
+}
+
+fn finish_settled_session(session: &mut SyntaxSession) -> Option<usize> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if !session.is_pending() {
+            let _ = session.freeze_if_ready();
+            return None;
+        }
+        next_bg_drain_end(session)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        try_wasm_tail_freeze(session);
+        if !session.is_pending() {
+            let _ = session.freeze_if_ready();
+        }
+        None
+    }
+}
+
+fn enqueue_bg_drain(
+    key: SessionKey,
+    lang: &'static str,
+    content_id: u64,
+    base_line: u32,
+    target_end: usize,
+) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let req = StepRequest { key, lang, content_id, base_line, source: None, target_end, seq: 0 };
+        if enqueue_recovery_raw(req) {
+            dispatch_kick();
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (key, lang, content_id, base_line, target_end);
+    }
+}
 
 fn dispatch_kick() {
     #[cfg(not(target_arch = "wasm32"))]
@@ -162,9 +286,11 @@ fn step_one_job(mut job: StepRequest, guard: ActiveGuard, budget: StepBudget) ->
         }
         Checkout::Missing => {
             // Session was LRU-evicted after its queued source was released; signal UI so
-            // visible pending chunks can re-supply their `Arc<str>` without stranding.
+            // visible pending chunks can re-supply their `Arc<str>` without stranding, while
+            // silent background freeze-drain jobs exit quietly when no docs are pending.
             let Some(src) = job.source.take() else {
-                return !guard.is_cancelled();
+                let notify = job.seq > 0 || super::any_pending_docs();
+                return notify && !guard.is_cancelled();
             };
             SyntaxSession::new(Some(job.lang), &sanitize_bare_cr(&src))
         }
@@ -178,6 +304,11 @@ fn step_one_job(mut job: StepRequest, guard: ActiveGuard, budget: StepBudget) ->
     if !res.pending {
         let _ = session.freeze_if_ready();
     }
+    #[cfg(target_arch = "wasm32")]
+    if res.viewport_ready && res.pending {
+        try_wasm_tail_freeze(&mut session);
+    }
+    let next_drain = next_bg_drain_end(&session);
 
     if guard.is_cancelled() {
         return false;
@@ -198,10 +329,24 @@ fn step_one_job(mut job: StepRequest, guard: ActiveGuard, budget: StepBudget) ->
         || !res.pending
         || res.settled_lines.as_ref().is_some_and(|r| r.end > chunk_lo);
     let made_progress = res.lines_processed > 0 || res.bytes_processed > 0;
+    let was_viewport_job = job.seq > 0;
     if !res.viewport_ready && res.pending && made_progress {
         requeue(job);
+    } else {
+        requeue_bg_drain_if_ready(
+            &job,
+            res.viewport_ready && res.pending,
+            made_progress,
+            was_viewport_job,
+            target,
+            next_drain,
+        );
     }
-    touched_viewport
+    if was_viewport_job {
+        touched_viewport
+    } else {
+        touched_viewport && super::any_pending_docs()
+    }
 }
 
 /// Runs one incremental `SyntaxSession::step()` slice on `wasm32` (where no worker thread exists)
@@ -265,17 +410,23 @@ pub(crate) fn ui_chunk<S: SourceText>(query: ChunkQuery<'_>, build_source: impl 
             && state.peek(query.key).is_some_and(|s| !s.is_evicted());
         is_live.then(|| {
             state
-                .with_session(query.key, dropped, |s| query.extract(s))
-                .unwrap_or_else(|| HighlightChunk::empty(count, false))
+                .with_session(query.key, dropped, |s| {
+                    let chunk = query.extract(s);
+                    let drain = (!chunk.is_pending()).then(|| finish_settled_session(s)).flatten();
+                    (chunk, drain)
+                })
+                .unwrap_or_else(|| (HighlightChunk::empty(count, false), None))
         })
     }) else {
         enqueue_step(query.step(Some(build_source().into_arc_str())));
         return fallback();
     };
 
-    if let Some(chunk) = hit {
+    if let Some((chunk, drain)) = hit {
         if chunk.is_pending() {
             enqueue_step(query.step(None));
+        } else if let Some(drain_end) = drain {
+            enqueue_bg_drain(query.key, query.lang, query.content_id, query.base_line, drain_end);
         }
         return chunk;
     }
@@ -287,12 +438,12 @@ pub(crate) fn ui_chunk<S: SourceText>(query: ChunkQuery<'_>, build_source: impl 
     }
     let mut session = SyntaxSession::new(Some(query.lang), &sanitize_bare_cr(&src));
     let chunk = query.extract(&mut session);
-    if !chunk.is_pending() {
-        let _ = session.freeze_if_ready();
-    }
+    let drain = (!chunk.is_pending()).then(|| finish_settled_session(&mut session)).flatten();
     try_commit_off_ui(query.key, query.lang, query.content_id, query.base_line, session);
     if chunk.is_pending() {
         enqueue_step(query.step(Some(src)));
+    } else if let Some(drain_end) = drain {
+        enqueue_bg_drain(query.key, query.lang, query.content_id, query.base_line, drain_end);
     }
     chunk
 }
@@ -410,7 +561,7 @@ pub(crate) fn prewarm_file_chunks(req: FilePrewarm<'_>) -> (Vec<(u32, Arc<Highli
 
     step_viewport(&mut session, vp_start, vp_end, PREWARM_STEP_BUDGET);
     let chunks = extract_chunks(&mut session, 1, req.chunk_indices, req.total_lines);
-    let _ = session.freeze_if_ready();
+    let drain = finish_settled_session(&mut session);
 
     if existing_newer || guard.is_cancelled() {
         return (chunks, None);
@@ -424,6 +575,10 @@ pub(crate) fn prewarm_file_chunks(req: FilePrewarm<'_>) -> (Vec<(u32, Arc<Highli
     if held && guard.is_cancelled() {
         with_pool_lock(|_, _| {});
         return (chunks, None);
+    }
+    drop(guard);
+    if held && let Some(drain_end) = drain {
+        enqueue_bg_drain(key, req.lang, req.new_content_id, 1, drain_end);
     }
     (chunks, held.then(|| SessionLease::new(key, req.new_content_id)))
 }
@@ -477,14 +632,19 @@ pub(crate) fn prewarm_diff_chunk<S: SourceText>(
     });
     step_viewport(&mut session, first.saturating_sub(base_line) as usize, target_end, PREWARM_STEP_BUDGET);
     let chunk = HighlightChunk::from_session_offset(&mut session, base_line, first, last);
-    let _ = session.freeze_if_ready();
+    let drain = finish_settled_session(&mut session);
 
     if !existing_newer && !guard.is_cancelled() {
-        with_pool_lock(|state, dropped| {
-            state.commit_session(key, lang, content_id, base_line, session, dropped);
+        let committed = with_pool_lock(|state, dropped| {
+            state.commit_session(key, lang, content_id, base_line, session, dropped)
         });
         if guard.is_cancelled() {
             with_pool_lock(|_, _| {});
+        } else if committed {
+            drop(guard);
+            if let Some(drain_end) = drain {
+                enqueue_bg_drain(key, lang, content_id, base_line, drain_end);
+            }
         }
     }
     chunk
