@@ -149,7 +149,7 @@ pub enum History {
 }
 
 pub enum HistoryEvent<'a> {
-    /// The latest page painted, leaving `cursor` above it (`None`: already at the session start).
+    /// An authoritative latest page painted, leaving `cursor` above it (`None`: already at the session start).
     Latest { key: Key, cursor: Option<&'a str>, oldest: Option<Oldest>, now: Instant },
     /// The reader stands near the top.
     NearTop { now: Instant },
