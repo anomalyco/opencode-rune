@@ -137,15 +137,41 @@ pub(crate) fn run_persistent_worker(
     }
 }
 
-/// Maximum time spent dialing resolved TCP addresses and completing the TLS/WebSocket handshake.
+/// Total deadline covering resolved TCP dial attempts and the TLS/WebSocket handshake.
 #[cfg(not(target_arch = "wasm32"))]
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Floor per candidate address when splitting the shared dial deadline across multiple DNS records.
+#[cfg(not(target_arch = "wasm32"))]
+const MIN_ADDR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Interleaves IPv4 and IPv6 candidates while preserving the OS's preferred first address family
+/// so a blackholed family cannot exhaust the dial budget before the other family is attempted.
+#[cfg(not(target_arch = "wasm32"))]
+fn interleave_addrs(addrs: Vec<std::net::SocketAddr>) -> Vec<std::net::SocketAddr> {
+    let first_v4 = addrs.first().is_some_and(std::net::SocketAddr::is_ipv4);
+    let (primary, secondary): (Vec<_>, Vec<_>) = addrs.into_iter().partition(|a| a.is_ipv4() == first_v4);
+    let (mut a, mut b) = (primary.into_iter(), secondary.into_iter());
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    loop {
+        match (a.next(), b.next()) {
+            (Some(x), Some(y)) => {
+                out.push(x);
+                out.push(y);
+            }
+            (Some(x), None) => out.push(x),
+            (None, Some(y)) => out.push(y),
+            (None, None) => break,
+        }
+    }
+    out
+}
+
 /// Opens the attachment's WebSocket as `tungstenite::connect` does, a `wss://` server's
 /// certificate checked as the operating system checks it (`net_trust`); a `ws://` one builds no
-/// TLS configuration. Bounds TCP dial across resolved addresses (shared total deadline) and the
-/// TLS/WebSocket handshake to [`CONNECT_TIMEOUT`], then clears socket timeouts before switching
-/// to non-blocking mode for [`SocketWait::watch`].
+/// TLS configuration. Bounds dual-stack TCP dial and the TLS/WebSocket handshake under one shared
+/// [`CONNECT_TIMEOUT`] deadline, then clears socket timeouts before switching to non-blocking mode
+/// for [`SocketWait::watch`].
 #[cfg(not(target_arch = "wasm32"))]
 fn connect(url: &str) -> tungstenite::Result<Socket> {
     use std::net::ToSocketAddrs as _;
@@ -156,7 +182,7 @@ fn connect(url: &str) -> tungstenite::Result<Socket> {
     let host = host.trim_start_matches('[').trim_end_matches(']').to_owned();
     let tls = uri.scheme_str() == Some("wss");
     let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
-    let addrs: Vec<_> = (host.as_str(), port).to_socket_addrs()?.collect();
+    let addrs = interleave_addrs((host.as_str(), port).to_socket_addrs()?.collect());
     if addrs.is_empty() {
         return Err(tungstenite::Error::Io(std::io::Error::new(
             ErrorKind::AddrNotAvailable,
@@ -164,15 +190,19 @@ fn connect(url: &str) -> tungstenite::Result<Socket> {
         )));
     }
     let deadline = Instant::now() + CONNECT_TIMEOUT;
+    let total = addrs.len();
     let mut last_err = None;
     let mut dialed = None;
-    for addr in addrs {
+    for (idx, addr) in addrs.into_iter().enumerate() {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             last_err = Some(std::io::Error::new(ErrorKind::TimedOut, "terminal connect timed out"));
             break;
         }
-        match TcpStream::connect_timeout(&addr, remaining.min(CONNECT_TIMEOUT)) {
+        let remaining_addrs = (total - idx) as u32;
+        let slice = remaining.checked_div(remaining_addrs).unwrap_or(remaining);
+        let attempt_timeout = slice.max(MIN_ADDR_TIMEOUT).min(remaining);
+        match TcpStream::connect_timeout(&addr, attempt_timeout) {
             Ok(stream) => {
                 dialed = Some(stream);
                 break;
@@ -188,19 +218,16 @@ fn connect(url: &str) -> tungstenite::Result<Socket> {
             })));
         }
     };
-    tcp_stream.set_read_timeout(Some(CONNECT_TIMEOUT))?;
-    tcp_stream.set_write_timeout(Some(CONNECT_TIMEOUT))?;
-    let socket = match tungstenite::client_tls_with_config(
-        request,
-        tcp_stream,
-        None,
-        tls.then(net_trust::rustls_client_config).flatten().map(tungstenite::Connector::Rustls),
-    ) {
+    let handshake_remaining = deadline.saturating_duration_since(Instant::now());
+    if handshake_remaining.is_zero() {
+        return Err(tungstenite::Error::Io(std::io::Error::new(ErrorKind::TimedOut, "terminal handshake timed out")));
+    }
+    tcp_stream.set_read_timeout(Some(handshake_remaining))?;
+    tcp_stream.set_write_timeout(Some(handshake_remaining))?;
+    let socket = match tungstenite::client_tls_with_config(request, tcp_stream, None, tls.then(net_trust::rustls_client_config).flatten().map(tungstenite::Connector::Rustls)) {
         Ok((socket, _)) => socket,
         Err(tungstenite::HandshakeError::Failure(e)) => return Err(e),
-        Err(tungstenite::HandshakeError::Interrupted(_)) => {
-            return Err(tungstenite::Error::Io(ErrorKind::WouldBlock.into()));
-        }
+        Err(tungstenite::HandshakeError::Interrupted(_)) => return Err(tungstenite::Error::Io(ErrorKind::WouldBlock.into())),
     };
     let raw = tcp(&socket);
     raw.set_read_timeout(None)?;

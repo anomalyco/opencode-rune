@@ -148,7 +148,6 @@ impl WatchedSocket<'_> {
         stream.set_read_timeout(Some(CLOSE_TIMEOUT)).ok();
         stream.set_nonblocking(false).ok();
         self.socket.close(None).ok();
-        self.socket.flush().ok();
     }
 }
 

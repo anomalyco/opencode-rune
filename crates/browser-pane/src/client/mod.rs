@@ -357,7 +357,7 @@ pub struct BrowserHost {
     /// The last laid-out page size, so a new tab opens at it instead of 800 × 600 and a resize.
     pub(crate) last_viewport: ((f32, f32), f32),
     #[cfg(feature = "engine")]
-    pub(crate) mux_binding: Arc<Mutex<Option<crate::transport::MuxBinding>>>,
+    pub(crate) mux_binding: Arc<Mutex<crate::transport::MuxBindingSlot>>,
     /// The engine download job, background or asked for: the process's one, which every
     /// window's host shares.
     #[cfg(feature = "engine")]
@@ -453,7 +453,7 @@ impl BrowserHost {
             display_fps: std::sync::atomic::AtomicU32::new(0),
             last_viewport: ((800.0, 600.0), 2.0),
             #[cfg(feature = "engine")]
-            mux_binding: Arc::new(Mutex::new(None)),
+            mux_binding: Arc::new(Mutex::new(crate::transport::MuxBindingSlot::Empty)),
             #[cfg(feature = "engine")]
             prefetch: crate::prefetch::Prefetch::global(),
             #[cfg(feature = "engine")]
@@ -682,7 +682,7 @@ impl BrowserHost {
         self.preview_chunk_budget.reset_all();
         #[cfg(feature = "engine")]
         {
-            let binding = self.mux_binding.lock().unwrap_or_else(PoisonError::into_inner).take();
+            let binding = self.mux_binding.lock().unwrap_or_else(PoisonError::into_inner).take_bound();
             let fallback_sock = self.engine_socket().ok();
             let profile = crate::profile::for_spawn(self.profile_dir.as_deref());
             crate::transport::shutdown_host(binding, effect, fallback_sock, profile.as_deref());
@@ -738,10 +738,12 @@ impl BrowserHost {
 #[cfg(feature = "engine")]
 impl Drop for BrowserHost {
     fn drop(&mut self) {
-        let binding = self.mux_binding.lock().unwrap_or_else(PoisonError::into_inner).take();
+        // Always advance the connection generation before closing the mux slot so any concurrent
+        // connect worker either fails `EngineEvent::Attach` or rejects binding publication.
+        self.lock_shared().step(EngineEvent::Shutdown);
+        self.preview_chunk_budget.reset_all();
+        let binding = self.mux_binding.lock().unwrap_or_else(PoisonError::into_inner).close_and_take();
         if let Some(binding) = binding {
-            self.lock_shared().step(EngineEvent::Shutdown);
-            self.preview_chunk_budget.reset_all();
             binding.detach_shutdown();
         }
     }

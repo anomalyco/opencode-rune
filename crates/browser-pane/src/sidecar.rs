@@ -75,7 +75,7 @@ impl BrowserHost {
         // One that stopped answering is ended: its pages open again in a new one.
         let end_hung = self.shared.lock().unwrap_or_else(PoisonError::into_inner).step(EngineEvent::EndHung);
         if let EngineEffect::EndHung { kill_sidecar, sock, outbox } = end_hung {
-            let binding = self.mux_binding.lock().unwrap_or_else(PoisonError::into_inner).take();
+            let binding = self.mux_binding.lock().unwrap_or_else(PoisonError::into_inner).take_bound();
             if let Some(binding) = binding {
                 binding.end_hung();
             } else {
@@ -134,7 +134,7 @@ impl BrowserHost {
                 if prepared.load(Ordering::Relaxed) == call && opened.load(Ordering::Relaxed) == tabs {
                     let effect = shared.lock().unwrap_or_else(PoisonError::into_inner).step(EngineEvent::Unprepare);
                     if let EngineEffect::Shutdown { outbox: Some(tx), sock: active_sock, .. } = effect {
-                        let binding = mux_binding.lock().unwrap_or_else(PoisonError::into_inner).take();
+                        let binding = mux_binding.lock().unwrap_or_else(PoisonError::into_inner).take_bound();
                         rune::marks::mark("browser.engine.unprepared");
                         if let Some(binding) = binding {
                             binding.detach_unprepare();
@@ -250,7 +250,7 @@ impl BrowserHost {
             if !link.current() {
                 return;
             }
-            if try_attach_existing(&link) {
+            if try_attach_existing(&link, start == Start::FreshForPage, &connect_guard) {
                 crate::engine_log::log(
                     link.profile.as_deref(),
                     &format!("gen={generation} attach-mux sock={}", sock.display()),

@@ -12,7 +12,7 @@ mod paint;
 mod proc;
 
 pub(crate) use cpu_slots::SharedCpuSlots;
-pub(crate) use mux::{MuxBinding, try_attach_existing};
+pub(crate) use mux::{MuxBinding, MuxBindingSlot, try_attach_existing};
 pub(crate) use os_proc::SidecarId;
 pub(crate) use paint::{PaintEvent, paint_event};
 pub(crate) use proc::{kill_sidecar, spawn_and_attach, wait_exit_or_kill};
@@ -164,7 +164,7 @@ pub(crate) struct Link {
     /// Logical `(socket_path, profile_dir)` key for in-process sidecar multiplexing.
     pub mux_key: MuxKey,
     /// Host's live mux binding slot, populated on attach so `shutdown_sidecar` / `Drop` detach cleanly.
-    pub mux_binding: Arc<Mutex<Option<MuxBinding>>>,
+    pub mux_binding: Arc<Mutex<MuxBindingSlot>>,
     /// Session created by `wire_stream` for this connect attempt (read by `answers` and `proc` watcher).
     pub mux_slot: Arc<Mutex<Option<Arc<mux::MuxSession>>>>,
     /// Its socket, removed once it's gone, so the next connect starts a new engine instead of
@@ -467,7 +467,7 @@ pub(crate) fn wire_stream(
     ));
 
     let session = mux::MuxSession::new(
-        link, raw_tx, tx_done.clone(), sidecar, shared_surfaces, cpu_slots.clone(),
+        link, origin, raw_tx, tx_done.clone(), sidecar, shared_surfaces, cpu_slots.clone(),
         #[cfg(target_os = "linux")]
         pools.clone(),
     );
@@ -678,7 +678,7 @@ pub(crate) fn wire_stream(
                 }
             }
         }
-        session.on_rx_exit(#[cfg(target_os = "linux")] &pools, &cpu_slots);
+        session.on_rx_exit();
         cpu_slots.clear_all();
         answers.end();
         #[cfg(target_os = "macos")]
