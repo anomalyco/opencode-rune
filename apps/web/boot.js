@@ -1217,13 +1217,70 @@ if (offlineRetryBtn) {
   offlineRetryBtn.onclick = () => dispatchOffline({ type: 'retry' });
 }
 
+const OPTIMISTIC_SKIP_KEY = 'opencode-rune.optimistic-skip';
+const optimisticSkipActive = () => { try { return sessionStorage.getItem(OPTIMISTIC_SKIP_KEY) === '1'; } catch { return false; } };
+const markOptimisticSkip = () => { try { sessionStorage.setItem(OPTIMISTIC_SKIP_KEY, '1'); } catch {} };
+const clearOptimisticSkip = () => { try { sessionStorage.removeItem(OPTIMISTIC_SKIP_KEY); } catch {} };
+const hasCachedProfileState = () => {
+  try {
+    return localStorage.getItem('opencode.global.dat:rune.settings') !== null
+      || localStorage.getItem('opencode.global.dat:settings.v3') !== null
+      || localStorage.getItem('opencode.global.dat:layout') !== null;
+  } catch {
+    return false;
+  }
+};
+// Explicit optimistic-boot verification state machine:
+// `{ kind: 'idle' } | { kind: 'pending', at, given } | { kind: 'startedOptimistic', at, given } | { kind: 'verified' } | { kind: 'rejected' }`.
+let bootGate = { kind: 'idle' };
+let bootSeq = 0;
+
+function stepBootGate(state, event) {
+  switch (event.type) {
+    case 'beginOptimistic':
+      return { state: { kind: 'pending', at: event.at, given: event.given }, action: 'none' };
+    case 'startApp':
+      if (state.kind === 'rejected') return { state, action: 'abortBoot' };
+      if (state.kind === 'pending') {
+        return { state: { kind: 'startedOptimistic', at: state.at, given: state.given }, action: 'startApp' };
+      }
+      return { state: { kind: 'verified' }, action: 'startApp' };
+    case 'verifyOk':
+      return { state: { kind: 'verified' }, action: 'clearSkip' };
+    case 'reject':
+      if (state.kind === 'startedOptimistic') {
+        return { state: { kind: 'rejected' }, action: 'reloadForAuth' };
+      }
+      return { state: { kind: 'rejected' }, action: 'abortBoot' };
+    case 'reset':
+      return { state: { kind: 'idle' }, action: 'none' };
+    default:
+      return { state, action: 'none' };
+  }
+}
+
+function dispatchBootGate(event) {
+  const { state, action } = stepBootGate(bootGate, event);
+  bootGate = state;
+  if (action === 'clearSkip') clearOptimisticSkip();
+  return action;
+}
+
 async function boot() {
+  const seq = ++bootSeq;
   stage(isPlayground ? 'playground' : 'signedin', isPlayground ? 'preview' : signIn);
   setStatus({ kind: 'loading' });
   let drawn = false;
   let compiled = false;
   let currentLoad = null;
   const onDrawn = () => { drawn = true; };
+  const abortPendingBoot = () => {
+    document.removeEventListener('runepresent', onDrawn);
+    if (noFrameTimer !== null) {
+      clearTimeout(noFrameTimer);
+      noFrameTimer = null;
+    }
+  };
   document.addEventListener('runepresent', onDrawn, { once: true });
   if (noFrameTimer !== null) {
     clearTimeout(noFrameTimer);
@@ -1231,9 +1288,9 @@ async function boot() {
   }
   if (!isPlayground) {
     noFrameTimer = setTimeout(() => { if (!drawn) unstarted('no-frame-45s', status?.textContent ?? ''); }, 45000);
-    // Only prefetch when `knock()` validated a 200 OK `/api/info`: never leave speculative
-    // `window.opencodeStarted` entries on an unreachable server.
-    if (serverVerified) {
+    // Keep pre-started Tier-0 reads when `knock()` validated 200 OK or is in flight for an
+    // optimistic returning-user boot; discard speculative reads on an unreachable server.
+    if (serverVerified || bootGate.kind === 'pending') {
       try { startFirstReads(); } catch {}
     } else {
       clearFirstReads();
@@ -1260,12 +1317,24 @@ async function boot() {
     }
     currentLoad = wasmLoad;
     const { app } = await currentLoad.ready;
+    if (seq !== bootSeq || bootGate.kind === 'rejected') {
+      abortPendingBoot();
+      return;
+    }
     compiled = true;
     autoRetriedOffline = false;
     modulePoisoned = false;
     clearOfflineReloadGuard();
     stage('compiled');
     await localeLoadPromise;
+    if (seq !== bootSeq || bootGate.kind === 'rejected') {
+      abortPendingBoot();
+      return;
+    }
+    if (dispatchBootGate({ type: 'startApp' }) === 'abortBoot') {
+      abortPendingBoot();
+      return;
+    }
     // Terminate any remaining warming workers before Frame 0 begins so background V8 workers
     // never compete with `app.start()` for CPU or linear memory.
     stopWarming();
@@ -1281,6 +1350,7 @@ async function boot() {
       }
       stopWarming();
       clearWasmMismatchReloadGuard();
+      if (bootGate.kind === 'verified' || bootGate.kind === 'idle') clearOptimisticSkip();
       dispatchOffline({ type: 'clear' });
       offlineBox?.remove();
       setStatus({ kind: 'done' });
@@ -1325,11 +1395,8 @@ async function boot() {
     releaseFirstReads();
     password = null;
   } catch (error) {
-    document.removeEventListener('runepresent', onDrawn);
-    if (noFrameTimer !== null) {
-      clearTimeout(noFrameTimer);
-      noFrameTimer = null;
-    }
+    abortPendingBoot();
+    if (seq !== bootSeq || bootGate.kind === 'rejected') return;
     stopWarming();
     clearFirstReads();
     const failedLoad = currentLoad;
@@ -1436,12 +1503,15 @@ function cookieKept() {
   try { return JSON.parse(readCookie(COOKIE) ?? '{}') ?? {}; } catch { return {}; }
 }
 const setCookie = kept => writeCookie(COOKIE, Object.keys(kept).length ? JSON.stringify(kept) : null);
-async function keptPassword(server, { allowSilent = false } = {}) {
+function readKeptSync(server) {
   const page = readJson(SIGNIN_KEY, {});
   // A Home Screen app's first open: nothing in its own storage, the cookie copied from Safari.
-  const kept = (page[server] ?? cookieKept()[server] ?? null)?.trim() || null;
+  return (page[server] ?? cookieKept()[server] ?? null)?.trim() || null;
+}
+async function keptPassword(server, { allowSilent = false } = {}) {
+  const kept = readKeptSync(server);
   if (kept) {
-    writeJson(SIGNIN_KEY, { ...page, [server]: kept });
+    writeJson(SIGNIN_KEY, { ...readJson(SIGNIN_KEY, {}), [server]: kept });
     setCookie({ ...cookieKept(), [server]: kept });
     return kept;
   }
@@ -1696,6 +1766,7 @@ window.opencodeSignOut = async () => {
 };
 // Remembered only once it answered, so a mistyped address never becomes the next start.
 function connect(next, answered) {
+  dispatchBootGate({ type: 'reset' });
   server = next;
   serverVerified = !!answered;
   if (isSameOrigin(next)) hostedByServer = true;
@@ -1808,24 +1879,116 @@ async function ask(at, error, why) {
 // here starts at once; one that turns the credential down asks for its password first (and a
 // kept one it turned down is forgotten). A server that doesn't answer starts too: the app says
 // it can't reach it, and keeps trying.
+function canOptimisticBoot(at, { fromUrl, keptSync }) {
+  return !isPlayground
+    && !fromUrl
+    && !!at
+    && !isBlockedHttp(at)
+    && at === remembered()
+    && hasCachedProfileState()
+    && (keptSync !== null || !authHinted(at))
+    && !optimisticSkipActive();
+}
 async function open(at, { fromRemembered = false } = {}) {
-  const { result, given, kept, nextPassword } = await knockWithStoredAuth(at, { recoverOnUnreachable: true });
+  const fromUrl = password?.trim() || null;
+  const keptSync = fromUrl ? null : readKeptSync(at);
+  const optimistic = canOptimisticBoot(at, { fromUrl, keptSync });
+  const knockPromise = knockWithStoredAuth(at, { recoverOnUnreachable: true });
+  if (optimistic) {
+    // Returning user with a previously verified server, cached profile state, and synchronous
+    // auth: overlap `boot()` with `/api/info` so warm-cache visits paint Frame 0 without waiting
+    // on a network RTT, while preserving 100% of 401/redirect/wrong-server checks in the background.
+    server = at;
+    serverVerified = false;
+    if (isSameOrigin(at)) hostedByServer = true;
+    password = keptSync;
+    signIn = keptSync ? 'kept' : 'none';
+    params.set('server', at);
+    history.replaceState(null, '', `${location.pathname}?${params}${location.hash}`);
+    dispatchBootGate({ type: 'beginOptimistic', at, given: keptSync });
+    boot();
+  }
+  const { result, given, kept, nextPassword } = await knockPromise;
   if (isSameOrigin(at) && (result.answer === 'ok' || result.answer === 'password')) hostedByServer = true;
   if (result.answer === 'password') {
+    const action = optimistic ? dispatchBootGate({ type: 'reject' }) : 'abortBoot';
     if (given) report('open', at, given, kept ? 'kept' : 'address');
     if (kept) await forget(at);
+    if (action === 'reloadForAuth') {
+      markOptimisticSkip();
+      location.reload();
+      return;
+    }
     ask(at, given ? () => refused(at, given) : () => say('rune.web.connect.needsPassword'), given ? (kept ? 'kept password refused' : 'password in the address refused') : 'needs a password');
     return;
   }
   // An address that isn't an OpenCode server, or that this page may not call, never starts the app.
   if (result.answer === 'notServer' || result.answer === 'insecure') {
+    const action = optimistic ? dispatchBootGate({ type: 'reject' }) : 'abortBoot';
+    if (action === 'reloadForAuth') {
+      markOptimisticSkip();
+      location.reload();
+      return;
+    }
     ask(at, () => problem(result.answer), result.answer);
     return;
   }
   // When a stale cross-origin server came from `remembered()` (not an explicit `?server=`),
   // probe same-origin before falling into offline retry so a page hosted by a live server recovers.
   if (fromRemembered && result.answer === 'unreachable' && !isSameOrigin(at)) {
-    if (await probeSameOrigin({ fallback: false })) return;
+    if (optimistic && bootGate.kind === 'startedOptimistic') {
+      const origin = location.origin;
+      if (origin && origin !== 'null') {
+        const probe = await knockWithStoredAuth(origin);
+        if (probe.result.answer === 'ok') {
+          try { localStorage.setItem(SERVER_KEY, origin); } catch {}
+          writeCookie(SERVER_COOKIE, origin);
+          params.set('server', origin);
+          history.replaceState(null, '', `${location.pathname}?${params}${location.hash}`);
+          markOptimisticSkip();
+          location.reload();
+          return;
+        }
+        if (probe.result.answer === 'password') {
+          params.delete('server');
+          const q = params.toString();
+          history.replaceState(null, '', location.pathname + (q ? `?${q}` : '') + location.hash);
+          markOptimisticSkip();
+          location.reload();
+          return;
+        }
+      }
+    } else {
+      if (optimistic) dispatchBootGate({ type: 'reject' });
+      if (await probeSameOrigin({ fallback: false })) return;
+      if (optimistic) {
+        password = nextPassword;
+        signIn = kept && password === kept ? 'kept' : password ? 'offer' : 'none';
+        connect(at, false);
+        return;
+      }
+    }
+  }
+  if (optimistic) {
+    const authChanged = authOf(nextPassword) !== authOf(given);
+    if (authChanged && bootGate.kind === 'startedOptimistic') {
+      if (kept && !nextPassword) await forget(at);
+      markOptimisticSkip();
+      location.reload();
+      return;
+    }
+    password = nextPassword;
+    signIn = kept && password === kept ? 'kept' : password ? 'offer' : 'none';
+    if (result.answer === 'ok') {
+      serverVerified = true;
+      try { localStorage.setItem(SERVER_KEY, at); } catch {}
+      writeCookie(SERVER_COOKIE, at);
+      if (authChanged) {
+        try { startFirstReads(at, nextPassword); } catch {}
+      }
+    }
+    dispatchBootGate({ type: 'verifyOk' });
+    return;
   }
   password = nextPassword;
   signIn = kept && password === kept ? 'kept' : password ? 'offer' : 'none';
