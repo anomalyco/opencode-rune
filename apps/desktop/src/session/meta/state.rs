@@ -108,6 +108,10 @@ impl States {
         self.0.get(server)?.get(id)?.parent.as_deref()
     }
 
+    pub fn ids(&self, server: &str) -> impl Iterator<Item = &String> {
+        self.0.get(server).into_iter().flatten().map(|(id, _)| id)
+    }
+
     fn apply(&mut self, server: &str, id: &str, parent: Option<&str>, event: ResolutionEvent) -> Effects<ResolutionEffect> {
         let (next, effects) = Resolution::step(self.get(server, id), event);
         match next {
@@ -223,11 +227,56 @@ pub fn prune_stub(s: &mut App, id: &str) -> bool {
 }
 
 pub fn is_missing(s: &App, id: &str) -> bool {
-    rune::Tracked::untracked(&s.services.session_states).get(&server(s), id) == Some(Resolution::NotFound)
+    let srv = s.checkout.active_untracked().as_str();
+    rune::Tracked::untracked(&s.services.session_states).get(srv, id) == Some(Resolution::NotFound)
 }
 
 pub fn known_parent_here<'a>(s: &'a App, id: &str) -> Option<&'a str> {
-    rune::Tracked::untracked(&s.services.session_states).parent(&server(s), id)
+    let srv = s.checkout.active_untracked().as_str();
+    rune::Tracked::untracked(&s.services.session_states).parent(srv, id)
+}
+
+pub(crate) fn ancestors_here<'a>(s: &'a App, id: &'a str) -> impl Iterator<Item = &'a str> {
+    let mut seen = [""; 33];
+    let mut len = 0usize;
+    let mut next = Some(id);
+    std::iter::from_fn(move || {
+        let cur = next.take()?;
+        seen[len] = cur;
+        len += 1;
+        if len < seen.len() {
+            let parent = match s.session_untracked(cur) {
+                Some(info) => info.parent.as_deref(),
+                None => known_parent_here(s, cur),
+            };
+            next = parent.filter(|p| !p.is_empty() && !seen[..len].contains(p));
+        }
+        Some(cur)
+    })
+}
+
+fn off_checkout_ancestors(s: &App, srv: &ServerKey, id: &str) -> Vec<String> {
+    let states = rune::Tracked::untracked(&s.services.session_states);
+    let walk = |sessions: &[opencode_kit::model::SessionInfo]| {
+        let mut chain = Vec::with_capacity(4);
+        let mut cur = id;
+        chain.push(cur.to_owned());
+        while chain.len() < 33 {
+            let parent = match sessions.iter().find(|x| x.id == cur) {
+                Some(info) => info.parent.as_deref(),
+                None => states.parent(srv.as_str(), cur),
+            };
+            let Some(p) = parent.filter(|p| !p.is_empty() && !chain.iter().any(|seen| seen == p)) else {
+                break;
+            };
+            chain.push(p.to_owned());
+            cur = p;
+        }
+        chain
+    };
+    crate::servers::runtime::peer(srv)
+        .and_then(|peer| peer.with_data(|sessions, _, _| walk(sessions)))
+        .unwrap_or_else(|| walk(&[]))
 }
 
 pub fn note_parent(s: &mut App, id: &str, parent: &str) {
@@ -237,18 +286,14 @@ pub fn note_parent(s: &mut App, id: &str, parent: &str) {
     }
 }
 
-pub fn tab_root_of<'a>(s: &'a App, srv: &ServerKey, id: &'a str) -> &'a str {
+pub fn tab_root_of<'a>(s: &'a App, srv: &ServerKey, id: &'a str) -> std::borrow::Cow<'a, str> {
     if srv == crate::servers::runtime::active(s) {
-        return crate::launch::saved::page_tab::root_of(s, id);
+        return std::borrow::Cow::Borrowed(crate::launch::saved::page_tab::root_of(s, id));
     }
-    let root = s.root_of(id);
-    if root == id
-        && s.session_untracked(id).is_none()
-        && let Some(p) = rune::Tracked::untracked(&s.services.session_states).parent(srv.as_str(), id)
-    {
-        return s.root_of(p);
+    match off_checkout_ancestors(s, srv, id).pop() {
+        Some(root) if root != id => std::borrow::Cow::Owned(root),
+        _ => std::borrow::Cow::Borrowed(id),
     }
-    root
 }
 
 fn direct_parent(s: &App, srv: &str, id: &str) -> Option<String> {
@@ -421,22 +466,16 @@ pub fn return_target(s: &App, srv: &ServerKey, id: &str) -> Option<String> {
     }
     let states = rune::Tracked::untracked(&s.services.session_states);
     let is_gone = |cand: &str| states.get(srv.as_str(), cand) == Some(Resolution::NotFound);
-    let first_parent = s
-        .session_untracked(id)
-        .and_then(|x| x.parent.as_deref())
-        .or_else(|| states.parent(srv.as_str(), id))
-        .filter(|p| *p != id);
-    if let Some(first) = first_parent {
-        let chain = std::iter::successors(Some(first), |cur| {
-            s.session_untracked(cur)
-                .and_then(|x| x.parent.as_deref())
-                .or_else(|| states.parent(srv.as_str(), cur))
-                .filter(|p| p != cur && *p != id)
-        })
-        .take(32);
-        for anc in chain {
+    if srv == crate::servers::runtime::active(s) {
+        for anc in s.ancestors(id).skip(1) {
             if !is_gone(anc) {
                 return Some(anc.to_owned());
+            }
+        }
+    } else {
+        for anc in off_checkout_ancestors(s, srv, id).into_iter().skip(1) {
+            if !is_gone(&anc) {
+                return Some(anc);
             }
         }
     }
@@ -462,7 +501,8 @@ pub fn try_return_to_parent(s: &mut App, tx: &mut Tx) -> bool {
 }
 
 /// Dismisses an unavailable or missing child session view by cleaning up any unconfirmed stub and
-/// `NotFound` state/history for `child`, then navigating back to `parent` without closing the tab.
+/// navigation history for `child` (preserving `Resolution::NotFound` in `session_states` until tab
+/// close so dead child links stay suppressed), then navigating back to `parent`.
 pub fn return_to_parent(s: &mut App, child: &str, parent: &str, tx: &mut Tx) {
     tx.instant();
     let srv = match (*s.route).clone() {
@@ -472,10 +512,12 @@ pub fn return_to_parent(s: &mut App, child: &str, parent: &str, tx: &mut Tx) {
         }
         _ => server(s),
     };
-    let not_found = s.services.session_states.get(&srv, child) == Some(Resolution::NotFound);
+    let not_found = rune::Tracked::untracked(&s.services.session_states).get(&srv, child) == Some(Resolution::NotFound);
     let pruned = prune_stub(s, child);
-    if not_found || pruned {
+    if pruned && !not_found {
         s.services.session_states.forget(&srv, child);
+    }
+    if not_found || pruned {
         s.forget_history(|_, hid| hid == child);
     }
     s.open(parent, tx);

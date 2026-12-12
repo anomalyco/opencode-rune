@@ -482,7 +482,7 @@ pub fn subagent_with<S: TimelineHost>(
     if s.timeline_tiles() {
         return subagent_tile(s, p, session, e, call, stagger);
     }
-    subagent_classic(s, p, session, e)
+    subagent_classic(s, p, session, e, call)
 }
 
 fn subagent_call_flags(
@@ -540,7 +540,8 @@ fn subagent_tile<S: TimelineHost>(
             (_, _, _, _, true) => SubagentStage::Done,
             _ => SubagentStage::Started,
         };
-        (stage, run.ms.filter(|&ms| ms >= 0).map(|ms| (ms, running || waiting)), run.error.filter(|_| failed))
+        let err = run.error.filter(|_| failed).and_then(|err| events::clean_error(Some(&err)));
+        (stage, run.ms.filter(|&ms| ms >= 0).map(|ms| (ms, running || waiting)), err)
     } else {
         let stage = if e.failed { SubagentStage::Failed }
             else if e.verb == Verb::Stopped { SubagentStage::Stopped }
@@ -614,23 +615,41 @@ fn open_subagent_press<S: TimelineHost>(parent: &str, child: String, title: Stri
     }
 }
 
-fn subagent_classic<S: TimelineHost>(s: &S, p: &Pal, session: &str, e: &Event) -> El {
+fn subagent_classic<S: TimelineHost>(
+    s: &S,
+    p: &Pal,
+    session: &str,
+    e: &Event,
+    call: Option<(&str, &opencode_kit::model::ToolStatus)>,
+) -> El {
     let animate = s.smooth_timeline() && !s.reduced_motion();
     let m = Mark::of(e);
     let name = events::agent_name(e.agent.as_deref()).unwrap_or_default();
     let status = events::subagent_status(e);
     let ink = state_ink(p, m);
     let title = e.title.clone().unwrap_or_default();
-    let child = s.resolve_subagent(session, e.subagent_target()).map(str::to_owned).filter(|_| s.can_open_subagent());
-    let said = subagent_said(status, &name, &title, e.error.as_deref());
+    let resolved = s.resolve_subagent(session, e.subagent_target()).map(str::to_owned);
+    let err = e.error.clone().or_else(|| {
+        let (call_id, tool_status) = call?;
+        if e.verb == Verb::Stopped {
+            return None;
+        }
+        let run = s.subagent_run(session, call_id, resolved.as_deref(), tool_status);
+        (e.failed || run.state == crate::subagent_card::State::Failed)
+            .then_some(run.error)
+            .flatten()
+            .and_then(|err| events::clean_error(Some(&err)))
+    });
+    let child = resolved.filter(|_| s.can_open_subagent());
+    let said = subagent_said(status, &name, &title, err.as_deref());
     let word = text(status).key(m.word_key()).font(UI_MED).color(ink);
     let word = if animate { word.transition_motion(Spring::new(WORD_IN, 0.0), Spring::new(GLYPH_OUT, 0.0)) } else { word.transition(Transition::none()) };
     let badge = row().key("status").gap(6.0).center_y().child(el().key("bar").size(3.0, 10.0).radius(1.5).fill(ink)).child(word);
     let shown_title = crate::tools::plain::one_line(&title);
     let mut line = row().key("subagent").h(28.0).gap(8.0).center_y().shrink().min_w(0.0).transition(Transition::none()).label(said);
     if animate { line = line.animate_layout().animated_changes().motion(SLIDE); }
-    if let Some(err) = &e.error {
-        line = line.help(err.clone());
+    if let Some(err) = err {
+        line = line.help(err);
     }
     let line = line
         .child(badge)

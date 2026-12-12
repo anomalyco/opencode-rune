@@ -397,9 +397,11 @@ pub(crate) fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             if s.start_lookup_missing(&id, tx) {
                 return true;
             }
-            // A restored or `--session` route verified via `Request::Lookup` returned 404: fall back to Home.
+            // A restored or `--session` route verified via `Request::Lookup` returned 404: fall back
+            // to Home only when no open tab owns `id` or its parent family.
             let here = crate::servers::runtime::active(s);
-            let has_tab = s.tabs.iter().any(|t| !t.is_draft() && t.server == *here && t.id == id);
+            let root = crate::session_state::tab_root_of(s, here, &id);
+            let has_tab = s.tabs.iter().any(|t| !t.is_draft() && t.server == *here && t.id == *root);
             if s.route == Route::here(id.clone()) && !has_tab {
                 if Tracked::untracked(&s.launch).cold_transcripts.contains_key(&id) {
                     s.launch.cold_transcripts.remove(&id);
@@ -408,6 +410,9 @@ pub(crate) fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
                 return true;
             }
             if has_tab || s.services.session_states.get(here.as_str(), &id).is_some() {
+                if Tracked::untracked(&s.launch).cold_transcripts.contains_key(&id) {
+                    s.launch.cold_transcripts.remove(&id);
+                }
                 return crate::session_state::missing(s, &id, tx);
             }
             return false;

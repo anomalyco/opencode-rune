@@ -25,13 +25,11 @@ pub enum Verb {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum EventSession {
     /// Confirmed by the server (`metadata.sessionID` or a finished notice's `childID`), or
-    /// carried on a non-error follow-up call.
+    /// carried on a non-failed follow-up call.
     Confirmed(String),
-    /// Unconfirmed `input.sessionID` on a `ToolStatus::Error` call without `metadata.sessionID`.
+    /// Unconfirmed session ID (`input.sessionID` or an embedded `ses_...` in `error`) on a
+    /// failed call without `metadata.sessionID`.
     Unconfirmed(String),
-    /// A `ToolStatus::Error` call with neither `metadata.sessionID` nor `input.sessionID`:
-    /// no child session was created, so title-prefix fallback must not guess a sibling.
-    Rejected,
 }
 
 /// Borrowed view of how a subagent event resolves its child session against its parent.
@@ -72,7 +70,7 @@ impl Event {
     pub fn confirmed_session(&self) -> Option<&str> {
         match &self.session {
             Some(EventSession::Confirmed(id)) => Some(id),
-            Some(EventSession::Unconfirmed(_) | EventSession::Rejected) | None => None,
+            Some(EventSession::Unconfirmed(_)) | None => None,
         }
     }
 
@@ -80,17 +78,50 @@ impl Event {
         match &self.session {
             Some(EventSession::Confirmed(id)) => SubagentTarget::Confirmed(id),
             Some(EventSession::Unconfirmed(id)) => SubagentTarget::Unconfirmed(id),
-            Some(EventSession::Rejected) => SubagentTarget::None,
             None if self.failed => SubagentTarget::None,
             None => SubagentTarget::ByTitle(self.title.as_deref().unwrap_or("")),
         }
     }
 }
 
-fn clean_error(raw: Option<&str>) -> Option<String> {
-    let trimmed = raw?.trim();
-    let body = trimmed.strip_prefix("Error:").unwrap_or(trimmed).trim();
-    (!body.is_empty()).then(|| body.to_owned())
+const MAX_ERROR_CHARS: usize = 240;
+
+pub(super) fn clean_error(raw: Option<&str>) -> Option<String> {
+    let cleaned = crate::tools::plain::clean(raw?);
+    let trimmed = cleaned.trim();
+    let body = trimmed.strip_prefix("Error:").unwrap_or(trimmed);
+    body.lines().find_map(sanitize_error_line)
+}
+
+fn sanitize_error_line(line: &str) -> Option<String> {
+    let mut out = String::with_capacity(line.len().min(MAX_ERROR_CHARS + 4));
+    let mut chars = 0usize;
+    let mut pending_space = false;
+    for c in line.chars() {
+        if c.is_whitespace() || matches!(c, '\u{1c}'..='\u{1f}') {
+            pending_space = !out.is_empty();
+        } else if !c.is_control() {
+            if chars >= MAX_ERROR_CHARS {
+                out.pop();
+                let trimmed_len = out.trim_end().len();
+                out.truncate(trimmed_len);
+                out.push('…');
+                return Some(out);
+            }
+            if pending_space {
+                if chars + 1 >= MAX_ERROR_CHARS {
+                    out.push('…');
+                    return Some(out);
+                }
+                out.push(' ');
+                chars += 1;
+                pending_space = false;
+            }
+            out.push(c);
+            chars += 1;
+        }
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// What a subagent or background shell call says happened (`toolEvent`), without expanding raw
@@ -109,11 +140,14 @@ pub fn tool_event_summary(
     let running = *status == ToolStatus::Running;
     let errored = *status == ToolStatus::Error;
     let non_empty = |s: Option<&str>| s.filter(|x| !x.is_empty()).map(str::to_owned);
-    let subagent_session = || match (non_empty(summary.meta_session_id()), non_empty(summary.input_session_id())) {
+    let subagent_session = |failed: bool| match (non_empty(summary.meta_session_id()), non_empty(summary.input_session_id())) {
         (Some(id), _) => Some(EventSession::Confirmed(id)),
-        (None, Some(id)) if errored => Some(EventSession::Unconfirmed(id)),
+        (None, Some(id)) if failed => Some(EventSession::Unconfirmed(id)),
         (None, Some(id)) => Some(EventSession::Confirmed(id)),
-        (None, None) if errored => Some(EventSession::Rejected),
+        (None, None) if failed => summary
+            .error()
+            .and_then(|err| opencode_kit::mention::find_session_ids(err).into_iter().next())
+            .map(|(_, id)| EventSession::Unconfirmed(id.to_owned())),
         (None, None) => None,
     };
     let item = |verb, failed: bool| Event {
@@ -124,7 +158,7 @@ pub fn tool_event_summary(
         title: non_empty(if subagent { summary.input.description() } else { summary.input.command() })
             .or_else(|| subagent.then(|| summary.title(name)).filter(|t| !t.is_empty())),
         agent: if subagent { summary.agent_non_empty().map(str::to_owned) } else { None },
-        session: if subagent { subagent_session() } else { None },
+        session: if subagent { subagent_session(failed) } else { None },
         error: failed.then(|| clean_error(summary.error())).flatten(),
         shell: if subagent { None } else { non_empty(summary.shell_id()) },
         count: summary.repeat_count(),
