@@ -484,7 +484,7 @@ pub fn button(s: &App, p: &Pal, key: &'static str, rel: &str) -> Option<El> {
     let chev = if open { chev } else { chev.help(opencode_i18n::t!("plugin.file.open.menu")) };
     let chev = opencode_ui::focus::split_half(chev, p, 6.0, true);
     // Outer corners are rounded directly on `main` ([6, 0, 0, 6]) and `chev` ([0, 6, 6, 0]) via
-    // `split_half` (RTL-aware), avoiding a container `clip_rounded` offscreen `Kind::Layer`.
+    // `split_half` (mirrored automatically by Rune in RTL), avoiding a container `clip_rounded` layer.
     Some(
         row()
             .key(key)

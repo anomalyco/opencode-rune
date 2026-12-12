@@ -155,7 +155,7 @@ pub(super) fn open_in_button<H: FilesHost + PopupHost + 'static>(
         .child(icon(&ic::CHEVRON_DOWN, 14.0).color(p.icon));
     let chev = opencode_ui::focus::split_half(chev, p, 6.0, true);
     // Outer corners are rounded directly on `main` ([6, 0, 0, 6]) and `chev` ([0, 6, 6, 0]) via
-    // `split_half` (RTL-aware), avoiding a container `clip_rounded` offscreen `Kind::Layer`.
+    // `split_half` (mirrored automatically by Rune in RTL), avoiding a container `clip_rounded` layer.
     Some(
         row()
             .key(key)

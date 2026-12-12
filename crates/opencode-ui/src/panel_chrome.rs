@@ -45,11 +45,12 @@ fn sidebar_toggle_shell(p: &Pal, key: &'static str, open: bool, disabled: bool, 
     // `session-review-v2-sidebar-toggle`: 8 from the inline start, or from the inline end with
     // the sidebar on the end edge (`data-sidebar-side="end"`).
     let b = if end { el().pin(None, Some(9.5), Some(8.0), None) } else { el().absolute(8.0, 9.5) };
-    // A disabled IconButton draws at half opacity, its expanded fill too. Multiplying 0.5 into
-    // `fill` and `icon` ink directly avoids isolating the button into an offscreen `Kind::Layer`.
-    let alpha = if disabled { 0.5 } else { 1.0 };
-    let fill = if open { p.layer2.alpha(p.layer2.a * alpha) } else { Color::TRANSPARENT };
-    let ink = p.icon.alpha(p.icon.a * alpha);
+    // Unselected disabled toggles (`fill.a == 0.0`) multiply 0.5 directly into the icon ink so
+    // they stay in the main pass with zero `Kind::Layer`. Locked-open disabled toggles (`fill.a > 0.0`)
+    // keep container `.opacity(0.5)` so overlapping icon + fill composite with exact parity.
+    let fill = if open { p.layer2 } else { Color::TRANSPARENT };
+    let direct_alpha = disabled && fill.a == 0.0;
+    let ink = if direct_alpha { p.icon.alpha(p.icon.a * 0.5) } else { p.icon };
     let b = b
         .key(key)
         .size(36.0, 28.0)
@@ -62,7 +63,7 @@ fn sidebar_toggle_shell(p: &Pal, key: &'static str, open: bool, disabled: bool, 
         .help_keys(crate::keymap::Bind::TreeToggle.keycaps())
         .child(icon(&FILETREE, 16.0).color(ink));
     if disabled {
-        return b.inert();
+        return if direct_alpha { b.inert() } else { b.opacity(0.5).inert() };
     }
     b
         .hover(if open { p.layer2 } else { p.hover })

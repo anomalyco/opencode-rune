@@ -301,11 +301,15 @@ impl<'a> Drum<'a> {
             .width_leads()
             .animated_changes()
             .clip_fade_linear(0.0, pad_y, edge_x, pad_y)
-            .clip_fade_while_moving()
             .child(strip);
 
         if self.shrink {
             slot = slot.shrink().min_w(0.0);
+        } else {
+            // Non-shrinkable vertical drums never overflow horizontally at rest; gate soft fade
+            // ramps on active face motion so resting drums stay on a hard clip without a layer,
+            // while shrinkable headings keep horizontal fade active at rest.
+            slot = slot.clip_fade_while_moving();
         }
         slot
     }

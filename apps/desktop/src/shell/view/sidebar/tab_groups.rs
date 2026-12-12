@@ -164,10 +164,10 @@ pub(super) fn list(s: &App, p: &Pal) -> El {
                     s.preview_pointer_moved([p.window_x, p.window_y], tx);
                 })
                 .on_scroll_offset(move |at| {
-                    let top = if at.max[1] > 0.0 { (at.offset[1] / FADE).clamp(0.0, 1.0) } else { 0.0 };
-                    let bot = if at.max[1] > 0.0 { ((at.max[1] - at.offset[1]) / FADE).clamp(0.0, 1.0) } else { 0.0 };
-                    top_cb.set(top);
-                    bot_cb.set(bot);
+                    let top_dist = if at.max[1] > 0.0 { at.offset[1] } else { 0.0 };
+                    let bot_dist = if at.max[1] > 0.0 { at.max[1] - at.offset[1] } else { 0.0 };
+                    top_cb.set(fade_height_frac(top_dist));
+                    bot_cb.set(fade_height_frac(bot_dist));
                 })
                 .chain_scroll_offset(crate::view::tab_preview::watch_scroll(s, crate::view::tab_preview::ScrollSurface::TabGroups));
             let scroll = session_view::scroller::scroller("tab-groups-scroll").build::<App>(p, viewport, sections);
@@ -177,16 +177,18 @@ pub(super) fn list(s: &App, p: &Pal) -> El {
                 .key("tab-groups-fade-top")
                 .pin(Some(0.0), Some(0.0), Some(gutter), None)
                 .h(FADE)
+                .origin(0.5, 0.0)
                 .linear_gradient(std::f32::consts::PI, [(0.0, p.bg_deep), (1.0, clear)])
-                .live_opacity(&top_fade)
+                .live_h_frac(&top_fade)
                 .inert()
                 .a11y_hidden();
             let bot_scrim = el()
                 .key("tab-groups-fade-bottom")
                 .pin(Some(0.0), None, Some(gutter), Some(0.0))
                 .h(FADE)
+                .origin(0.5, 1.0)
                 .linear_gradient(0.0, [(0.0, p.bg_deep), (1.0, clear)])
-                .live_opacity(&bot_fade)
+                .live_h_frac(&bot_fade)
                 .inert()
                 .a11y_hidden();
             col()
@@ -346,7 +348,14 @@ fn header(s: &App, p: &Pal, g: &Group) -> El {
     head
 }
 
-/// Bounded per-window `Live<f32>` pair driving top/bottom edge scrim opacity from `on_scroll_offset`.
+/// Height fraction (`0.0..=1.0`) matching `ScrollFade::feather`'s partial-scroll height ramp;
+/// omits the scrim completely when `dist <= 0.5 pt`.
+#[inline]
+fn fade_height_frac(dist: f32) -> f32 {
+    if dist <= 0.5 { 0.0 } else { (dist / FADE).clamp(0.0, 1.0) }
+}
+
+/// Bounded per-window `Live<f32>` pair driving top/bottom edge scrim height fraction.
 fn scroll_fades(key: u64) -> [rune::Live<f32>; 2] {
     const CAP: usize = 32;
     thread_local! {

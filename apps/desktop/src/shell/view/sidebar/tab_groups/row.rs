@@ -16,6 +16,26 @@ const ROW_CHROME_W: f32 = 8.0 + 16.0 + 8.0 + 8.0;
 /// dual-node crossfade.
 const TITLE_FIT_SLACK: f32 = 2.0;
 
+/// Returns `true` when `title` is guaranteed to align to the UI's inline-start edge under
+/// `Direction::Auto` (same-direction text with no strong opposite-direction characters).
+fn title_matches_ui_dir(title: &str) -> bool {
+    if opencode_i18n::direction() == opencode_i18n::Direction::Rtl {
+        return false;
+    }
+    !title.chars().any(|c| {
+        matches!(
+            c,
+            '\u{0590}'..='\u{08FF}'
+                | '\u{200F}'
+                | '\u{202B}'
+                | '\u{202E}'
+                | '\u{2067}'
+                | '\u{FB1D}'..='\u{FDFF}'
+                | '\u{FE70}'..='\u{FEFF}'
+        )
+    })
+}
+
 pub(super) fn tab_row(
     s: &App,
     p: &Pal,
@@ -82,13 +102,20 @@ pub(super) fn tab_row(
                 - ROW_CHROME_W)
                 .max(0.0);
             let clear_w = available_title_w - END_CLEAR - TITLE_FIT_SLACK;
-            if !active && clear_w > 0.0 && rune::text::measure(&face.title, &[], UI, None).0 <= clear_w {
+            // Reserving `.pr(END_CLEAR)` alongside the same-direction check guarantees that neither
+            // live narrow sidebar drags nor opposite-direction titles can ever collide with `×`.
+            if !active
+                && clear_w > 0.0
+                && title_matches_ui_dir(&face.title)
+                && rune::text::measure(&face.title, &[], UI, None).0 <= clear_w
+            {
                 row()
                     .key("title")
                     .grow(1.0)
                     .shrink()
                     .min_w(0.0)
                     .h(28.0)
+                    .pr(END_CLEAR)
                     .center_y()
                     .child(make_title().truncate_fade_width(TITLE_FADE / UI.size))
             } else {

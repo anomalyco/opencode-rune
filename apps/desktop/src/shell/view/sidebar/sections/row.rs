@@ -20,6 +20,26 @@ const TITLE_FADE: f32 = 16.0;
 const ROW_CHROME_W: f32 = 8.0 + 16.0 + 8.0 + 8.0;
 /// Conservative slack so shaped titles near the hover close boundary always keep the dual-node pair.
 const TITLE_FIT_SLACK: f32 = 2.0;
+
+/// Returns `true` when `title` is guaranteed to align to the UI's inline-start edge under
+/// `Direction::Auto` (same-direction text with no strong opposite-direction characters).
+fn title_matches_ui_dir(title: &str) -> bool {
+    if opencode_i18n::direction() == opencode_i18n::Direction::Rtl {
+        return false;
+    }
+    !title.chars().any(|c| {
+        matches!(
+            c,
+            '\u{0590}'..='\u{08FF}'
+                | '\u{200F}'
+                | '\u{202B}'
+                | '\u{202E}'
+                | '\u{2067}'
+                | '\u{FB1D}'..='\u{FDFF}'
+                | '\u{FE70}'..='\u{FEFF}'
+        )
+    })
+}
 const BADGE_FONT: TextStyle = TextStyle::new(11.0, 560.0).lh(14.0).features("\"tnum\"");
 
 /// `what` centred in the slot, out of flow: the button that shares the slot can't push it aside.
@@ -93,13 +113,17 @@ fn build_pill(
             row().key("title").grow(1.0).shrink().min_w(0.0).h_full().center_y().child(make_label().truncate_fade_width(TITLE_FADE / font.size))
         }
         None => {
-            // Non-active, status-free rows whose title conservatively cannot reach the hover close
-            // button emit a single text node instead of duplicated `rest` + `emph` `group_opacity`
-            // crossfade layers.
+            // Non-active, status-free, same-direction rows whose title conservatively cannot reach
+            // the hover close slot emit a single text node instead of duplicated `rest` + `emph`
+            // `group_opacity` crossfade layers. Reserving `.pr(END_CLEAR)` on the wrapper ensures
+            // even a live narrow sidebar drag can never push text into the `×` button.
             let available_title_w = (*s.sidebar_w - super::super::INSET_START - super::super::INSET_END - ROW_CHROME_W).max(0.0);
             let clear_w = available_title_w - END_CLEAR - TITLE_FIT_SLACK;
-            if clear_w > 0.0 && rune::text::measure(&face.title, &[], font, None).0 <= clear_w {
-                row().key("title").grow(1.0).shrink().min_w(0.0).h_full().center_y()
+            if clear_w > 0.0
+                && title_matches_ui_dir(&face.title)
+                && rune::text::measure(&face.title, &[], font, None).0 <= clear_w
+            {
+                row().key("title").grow(1.0).shrink().min_w(0.0).h_full().pr(END_CLEAR).center_y()
                     .child(make_label().truncate_fade_width(TITLE_FADE / font.size))
             } else {
                 let rest = row().key("rest").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center_y()

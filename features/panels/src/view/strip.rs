@@ -181,10 +181,10 @@ pub(super) fn tab_bar<H: PanelsHost + 'static>(
         .scroll_margin(FADE)
         .on_scroll_offset(move |pos| {
             at[slot].x.set(pos.offset[0]);
-            let start = if pos.max[0] > 0.0 { (pos.offset[0] / FADE).clamp(0.0, 1.0) } else { 0.0 };
-            let end = if pos.max[0] > 0.0 { ((pos.max[0] - pos.offset[0]) / FADE).clamp(0.0, 1.0) } else { 0.0 };
-            start_cb.set(start);
-            end_cb.set(end);
+            let start_dist = if pos.max[0] > 0.0 { pos.offset[0] } else { 0.0 };
+            let end_dist = if pos.max[0] > 0.0 { pos.max[0] - pos.offset[0] } else { 0.0 };
+            start_cb.set(fade_width_frac(start_dist));
+            end_cb.set(fade_width_frac(end_dist));
         })
         // A notch of an upright wheel moves the strip 50 sideways, down to the right
         // (`tab-strip-scroll.ts`); a sideways one scrolls it as any horizontal viewport.
@@ -192,27 +192,27 @@ pub(super) fn tab_bar<H: PanelsHost + 'static>(
         .child(list);
     // Stationary edge-pinned gradient scrims over `p.bg_base` replace `ScrollFade::feather` so
     // the horizontal tab strip stays in the main render pass with zero offscreen `Kind::Layer`.
+    // Rune mirrors `linear_gradient` automatically in RTL (`el/direction.rs:mirror_visual`), while
+    // `origin.x` is physical so `live_w_frac` scales inward from each edge in both LTR and RTL.
     let rtl = opencode_i18n::direction() == opencode_i18n::Direction::Rtl;
-    let (start_angle, end_angle) = if rtl {
-        (-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2)
-    } else {
-        (std::f32::consts::FRAC_PI_2, -std::f32::consts::FRAC_PI_2)
-    };
+    let (start_ox, end_ox) = if rtl { (1.0, 0.0) } else { (0.0, 1.0) };
     let clear = p.bg_base.alpha(0.0);
     let start_scrim = el()
         .key(format!("side-tab-fade-start-{slug}"))
         .pin(Some(0.0), Some(0.0), None, Some(0.0))
         .w(FADE)
-        .linear_gradient(start_angle, [(0.0, p.bg_base), (1.0, clear)])
-        .live_opacity(&start_fade)
+        .origin(start_ox, 0.5)
+        .linear_gradient(std::f32::consts::FRAC_PI_2, [(0.0, p.bg_base), (1.0, clear)])
+        .live_w_frac(&start_fade)
         .inert()
         .a11y_hidden();
     let end_scrim = el()
         .key(format!("side-tab-fade-end-{slug}"))
         .pin(None, Some(0.0), Some(0.0), Some(0.0))
         .w(FADE)
-        .linear_gradient(end_angle, [(0.0, p.bg_base), (1.0, clear)])
-        .live_opacity(&end_fade)
+        .origin(end_ox, 0.5)
+        .linear_gradient(-std::f32::consts::FRAC_PI_2, [(0.0, p.bg_base), (1.0, clear)])
+        .live_w_frac(&end_fade)
         .inert()
         .a11y_hidden();
     let viewport_frame = row()
@@ -453,7 +453,14 @@ fn on_open_tab_menu(host: &mut dyn PanelsHost, key: &str, ev: PointerPress, tx: 
     host.side_mut().menu = SideMenu::Tab { key: key.to_owned(), x: ev.x, y: ev.y };
 }
 
-/// Bounded per-(window, pane) `Live<f32>` pair driving inline-start/end scrim opacity from scroll.
+/// Width fraction (`0.0..=1.0`) matching `ScrollFade::feather`'s partial-scroll width ramp;
+/// omits the scrim completely when `dist <= 0.5 pt`.
+#[inline]
+fn fade_width_frac(dist: f32) -> f32 {
+    if dist <= 0.5 { 0.0 } else { (dist / FADE).clamp(0.0, 1.0) }
+}
+
+/// Bounded per-(window, pane) `Live<f32>` pair driving inline-start/end scrim width fraction.
 fn strip_fades(key: (usize, usize)) -> [Live<f32>; 2] {
     const CAP: usize = 32;
     thread_local! {
