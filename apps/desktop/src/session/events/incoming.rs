@@ -92,7 +92,11 @@ fn message(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
     match m {
         Incoming::Reconnected => {
             tx.animated();
-            crate::connect::picker_reads::refresh(s);
+            // Match official `case "server.connected"` (`packages/client/src/solid/data.ts:706-745`):
+            // keep transient SSE reconnects lean by only fetching catalogs that are empty/unloaded
+            // or previously failed, rather than unconditionally re-fetching populated
+            // `/api/{provider,config,model,agent,integration}` catalogs.
+            crate::connect::picker_reads::ensure_active(s, &crate::connect::PickerList::ALL, true, tx);
             s.windows_forgotten();
             crate::location_missing::reconnected(s, tx);
             let active_server = crate::servers::runtime::active(s).clone();

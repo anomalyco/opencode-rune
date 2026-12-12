@@ -25,6 +25,30 @@ impl Entry {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+fn canonical_server_url(url: &str) -> Option<String> {
+    opencode_kit::servers::key::normalize_server_url(url)
+        .or_else(|| {
+            let trimmed = url.trim().trim_end_matches('/');
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        })
+        .map(|u| match u.split_once("://") {
+            Some((scheme, rest)) => match rest.find('/') {
+                Some(slash) => format!("{scheme}://{}{}", rest[..slash].to_ascii_lowercase(), &rest[slash..]),
+                None => format!("{scheme}://{}", rest.to_ascii_lowercase()),
+            },
+            None => u,
+        })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn same_server_url(a: &str, b: &str) -> bool {
+    if let (Some(la), Some(lb)) = (opencode_kit::servers::loopback_origin(a), opencode_kit::servers::loopback_origin(b)) {
+        return la == lb;
+    }
+    canonical_server_url(a).is_some_and(|ca| canonical_server_url(b).as_deref() == Some(ca.as_str()))
+}
+
 /// The registry in Desktop's order (`resolveServerList`): the app's own server first, then the
 /// servers added by address, then the plugins'. A run without a server (a fixture, a story) lists
 /// only its own.
@@ -35,8 +59,14 @@ pub fn list(s: &App) -> Vec<Entry> {
         return vec![Entry { conn: ServerConn::Sidecar { http: own_http, display_name: None, label: None }, name: String::new() }];
     }
     let mut out = Vec::new();
+    #[cfg(target_arch = "wasm32")]
+    let mut own_url: Option<String> = None;
     if !crate::servers::local_server_disabled() {
         let own_base = own.as_ref().map(|o| o.base.clone()).unwrap_or_else(|| s.server_base().to_owned());
+        #[cfg(target_arch = "wasm32")]
+        {
+            own_url = Some(own_base.clone());
+        }
         let mut own_http = HttpBase::new(&own_base);
         if let Some(auth) = own.as_ref().and_then(|o| o.auth_header()) {
             own_http = own_http.with_password(auth);
@@ -45,7 +75,17 @@ pub fn list(s: &App) -> Vec<Entry> {
     }
     for x in crate::servers::list() {
         let name = x.label();
-        out.push(Entry { conn: x.into_conn(), name });
+        let conn = x.into_conn();
+        // On `wasm32`, skip saved `servers.json` entries whose canonical URL already matches the
+        // page's primary `Sidecar` (`--server <url>`), avoiding duplicate health slots and dual
+        // `/api/event` SSE streams to the same server.
+        #[cfg(target_arch = "wasm32")]
+        if let (Some(own_base), Some(http)) = (own_url.as_deref(), conn.http())
+            && same_server_url(own_base, &http.url)
+        {
+            continue;
+        }
+        out.push(Entry { conn, name });
     }
     for c in crate::plugin_host::contributed_servers(s).into_iter().filter(|c| !c.by_address() && c.rec.listed) {
         let status = match c.rec.state {
