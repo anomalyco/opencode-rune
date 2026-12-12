@@ -14,6 +14,7 @@ use rune::machine::Attempt;
 use rune::{TextEdit, Tx};
 use opencode_ui::prompt_history::Entry;
 
+pub mod delivery;
 pub mod drag;
 pub mod edit;
 pub mod machine;
@@ -22,6 +23,7 @@ pub mod run;
 pub mod transfer;
 pub mod view;
 
+pub use delivery::{TimelineEnds, delivered_ends};
 pub use edit::{ConfirmedEdit, base_rows, composer_draft, confirm_edit, edit_queued, editing, key, leave_edit, leave_edits, leave_removed_queue, park_edit, resume_edit, rows};
 pub use restore::{Removed, RestoreTask, execute_restore, unwithdraw};
 pub use run::{QueueJob, QueueReply, RewriteTask, Run, Runs, apply_reply, execute_rewrite};

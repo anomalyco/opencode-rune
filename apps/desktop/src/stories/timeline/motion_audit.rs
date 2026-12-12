@@ -49,6 +49,7 @@ pub const VARIANTS: &[(&str, usize)] = &[
     ("User sends & queue", 24), ("User sends & queue, plain", 25),
     ("Big prompts & Pending", 26),
     ("Large transcript transitions", 28),
+    ("Queue delivery", 30), ("Queue delivery, plain", 31),
 ];
 
 type Ev = (f64, &'static str, Value);
@@ -480,6 +481,9 @@ fn open(s: &mut App, tx: &mut Play<App>) {
     if v == 26 {
         return open_big_prompts_gauntlet(s, tx, id);
     }
+    if v / 2 == 15 {
+        return open_queue_delivery(s, tx, id);
+    }
     s.running.insert(id.clone());
     let base_ms = *s.now_ms as f64 + 300.0;
     let events = match v / 2 {
@@ -625,6 +629,63 @@ fn open_big_prompts_gauntlet(s: &mut App, tx: &mut Play<App>, id: String) {
         evs.push((0.3, "session.execution.succeeded", json!({})));
         let at = *s.clock;
         schedule_evs(s, &id, at, evs);
+    });
+}
+
+/// Three queued prompts delivered one after another out of the open tray — A and C into their
+/// bubbles, B (files alone) into a `ui-{id}` row — then a fourth whose echo lands before its
+/// delivery event: every flight starts from the tray row that is drawn and lands on the row the
+/// projection actually mounts, and the echoed one never replays.
+const QD: [&str; 4] = ["msg_zzzzqd_a", "msg_zzzzqd_b", "msg_zzzzqd_c", "msg_zzzzqd_d"];
+const QD_TEXT: [&str; 4] = [
+    "Then write up what changed in the PR description",
+    "",
+    "And run the full suite before the PR",
+    "One more quick check of the logs",
+];
+const QD_CSV: &str = "YSxiCjEsMgo=";
+
+fn open_queue_delivery(s: &mut App, tx: &mut Play<App>, id: String) {
+    s.fixture_run.fixture["reply"] = json!([]);
+    s.running.insert(id.clone());
+    let live = id;
+    tx.after(0.15, move |s, _| {
+        let mut evs: Vec<Ev> = Vec::new();
+        begin(&mut evs, M[0], 0.0);
+        let t = words(&mut evs, M[0], "Patch is in; taking the queued asks next.", 0.05, 0.035);
+        evs.push((0.6, "session.inbox.enqueued", json!({ "inboxID": QD[0], "item": { "type": "user", "delivery": "queue", "payload": { "text": QD_TEXT[0] } } })));
+        evs.push((0.66, "session.inbox.enqueued", json!({ "inboxID": QD[1], "item": { "type": "user", "delivery": "queue", "payload": { "text": "", "files": [{ "type": "file", "mime": "text/csv", "name": "results.csv", "data": QD_CSV }] } } })));
+        evs.push((0.72, "session.inbox.enqueued", json!({ "inboxID": QD[2], "item": { "type": "user", "delivery": "queue", "payload": { "text": QD_TEXT[2] } } })));
+        done(&mut evs, M[0], t + 0.2);
+        // A: words out of the open tray into its bubble.
+        let d1 = t + 0.45;
+        deliver(&mut evs, QD[0], d1);
+        evs.push((d1 + 0.02, "session.prompted", json!({ "messageID": QD[0], "text": QD_TEXT[0] })));
+        evs.push((d1 + 0.05, "session.execution.started", json!({ "assistantMessageID": M[1] })));
+        begin(&mut evs, M[1], d1 + 0.1);
+        let t2 = words(&mut evs, M[1], "Here is the description: the backoff resets only after a healthy minute.", d1 + 0.15, 0.03);
+        done(&mut evs, M[1], t2 + 0.2);
+        // B: files alone, so it mounts `ui-{id}` and never a bubble.
+        let d2 = t2 + 0.45;
+        deliver(&mut evs, QD[1], d2);
+        evs.push((d2 + 0.05, "session.execution.started", json!({ "assistantMessageID": M[2] })));
+        begin(&mut evs, M[2], d2 + 0.1);
+        let t3 = words(&mut evs, M[2], "Read the results; the suite is green.", d2 + 0.15, 0.03);
+        done(&mut evs, M[2], t3 + 0.2);
+        // C: back into a bubble.
+        let d3 = t3 + 0.45;
+        deliver(&mut evs, QD[2], d3);
+        evs.push((d3 + 0.02, "session.prompted", json!({ "messageID": QD[2], "text": QD_TEXT[2] })));
+        evs.push((d3 + 0.05, "session.execution.started", json!({ "assistantMessageID": M[3] })));
+        begin(&mut evs, M[3], d3 + 0.1);
+        let t4 = words(&mut evs, M[3], "Running the full suite now.", d3 + 0.15, 0.03);
+        // D: its echo lands first, so the delivery event must not fly it again.
+        evs.push((d3 + 0.3, "session.inbox.enqueued", json!({ "inboxID": QD[3], "item": { "type": "user", "delivery": "queue", "payload": { "text": QD_TEXT[3] } } })));
+        evs.push((d3 + 0.5, "session.prompted", json!({ "messageID": QD[3], "text": QD_TEXT[3] })));
+        evs.push((d3 + 0.6, "session.inbox.delivered", json!({ "inboxID": QD[3] })));
+        done(&mut evs, M[3], t4 + 0.2);
+        let at = *s.clock;
+        schedule_evs(s, &live, at, evs);
     });
 }
 

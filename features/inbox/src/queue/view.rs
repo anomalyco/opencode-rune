@@ -63,14 +63,10 @@ pub struct Row {
 impl Row {
     /// Timeline destination key when this queued row promotes to a pending/delivered steer:
     /// attachment-only rows (with zero comments of any kind, including `PromptComment::File`)
-    /// mount `ui-{id}/attachments` without a `u-{id}/bubble` text bubble (`span.rs`).
+    /// mount `ui-{id}/attachments` without a `u-{id}/bubble` text bubble (`span.rs`,
+    /// `delivery.rs`).
     pub fn steer_target_key(&self) -> String {
-        let has_comments = self.comments > 0 || !model::user_comments(&self.id).is_empty();
-        if self.text.is_empty() && self.preview.is_none() && self.quotes == 0 && !has_comments && self.files > 0 {
-            format!("ui-{}/attachments", self.id)
-        } else {
-            format!("u-{}/bubble", self.id)
-        }
+        self.timeline_ends().map_or_else(|| format!("u-{}/bubble", self.id), |ends| ends.face)
     }
 }
 
