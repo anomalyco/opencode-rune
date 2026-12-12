@@ -104,9 +104,11 @@ pub fn side_region<H: PanelsHost + 'static>(
     let scale = cx.env().scale;
     let chrome = host.panel_chrome();
     let slot_w = if col_open { w + 8.0 } else { 0.0 };
-    let region_w = cx.layout_with("side-region", |r| r[2]);
-    let shown = col_open || region_w.is_some_and(|rw| rw > 0.5);
-    let sliding = !col_open || region_w.is_some_and(|rw| rw + 0.5 < slot_w);
+    // Project layout reads to discrete booleans so `view()` only rebuilds on threshold
+    // crossings (at most twice per toggle) instead of every `SIDE_SPRING` animation frame.
+    let shown = col_open || cx.layout_with("side-region", |r| r[2] > 0.5).unwrap_or(false);
+    let sliding = !col_open
+        || cx.layout_with("side-region", move |r| r[2] + 0.5 < slot_w).unwrap_or(false);
 
     let side = host.side();
     let resizing_w = side.chat_resize.dragging() || host.sidebar_resizing();
@@ -466,6 +468,20 @@ fn region_body<H: PanelsHost + 'static>(
             split_h
         };
         body = body.child(split_handle::<H>(col_h, split_h, anchor_h));
+    }
+
+    if !clip_rounded {
+        // Mask the 4 outer corner wedges against `p.bg_deep` inside `side-body`'s axis-aligned
+        // `clip_soft(0.0)` so full-bleed browser/office/PDF surfaces never paint square corners
+        // outside `card_frame`'s `CARD_RADIUS` while sliding, without opening an off-screen pass
+        // or touching `card_frame`'s outer raised shadow.
+        body = body.child(
+            el().key("side-corners")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .corners([CARD_RADIUS; 4])
+                .outline(CARD_RADIUS, 0.0, p.bg_deep)
+                .a11y_hidden(),
+        );
     }
 
     if flying { body } else { body.instant_changes() }

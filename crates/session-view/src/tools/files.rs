@@ -641,9 +641,11 @@ fn file_item<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, group: &str, item: &Item,
     out = out.child(header);
     if open {
         let corner = if shape.last && end { RADIUS } else { 0.0 };
+        let inner = (corner - 1.0).max(0.0);
         let diffs = item.patch_diffs(chained);
         let has_patches = !diffs.is_empty();
         let diff_count = diffs.len();
+        let fallback_msg = item.last_lazy_file_msg();
         let plain_add = kind == Kind::Add;
         let mut views = col()
             .key("views")
@@ -652,39 +654,38 @@ fn file_item<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, group: &str, item: &Item,
                 let mut sh = std::collections::hash_map::DefaultHasher::new();
                 (s.timeline_frame(), cx.session, &k, di).hash(&mut sh);
                 let gap_prefix = super::diff::diff_gap_prefix(cx.session, &k, di);
-                super::diff::view::<S>(s, p, fd, plain_add, &gap_prefix, sh.finish())
+                let row_r = if fallback_msg.is_none() && di + 1 == diff_count { inner } else { 0.0 };
+                super::diff::view::<S>(s, p, fd, plain_add, &gap_prefix, sh.finish(), row_r)
             }));
-        if let Some(msg) = item.last_lazy_file_msg() {
+        if let Some(msg) = fallback_msg {
             let fb_kind = if has_patches { Kind::Update } else { kind };
             let mut sh = std::collections::hash_map::DefaultHasher::new();
             (s.timeline_frame(), cx.session, &k, diff_count).hash(&mut sh);
             let fb_prefix = super::diff::fallback_gap_prefix(cx.session, &k);
-            views = views.child(super::fallback::view(s, p, cx.session, msg, item.path, fb_kind, (&fb_prefix, sh.finish())));
+            views = views.child(super::fallback::view(s, p, cx.session, msg, item.path, fb_kind, (&fb_prefix, sh.finish()), inner));
         }
         // Flush under the row, 1 pt up so the border overlaps the header's bottom edge cleanly.
-        // No reveal transition: official mounts the diff directly (`patch.tsx:157-167`).
         let body = col().key("body").w_full().child(readable(p, views));
         out = out.child(stacked_section(p, "content", p.layer1, corner, body).transition(rune::Transition::none()));
     }
     if let Some(errors) = errors {
-        // An intentional Rune extra: Desktop lists a file's errors under a lone edit or write but
-        // never in a group's file card. Here they close the file's part of the card, 1 pt up so a
-        // uniform 1 pt border overlaps the row or change above and keeps rounded bottom corners.
         let err_r = if shape.last { RADIUS } else { 0.0 };
+        let err_inner = (err_r - 1.0).max(0.0);
+        let errors = if err_inner > 0.0 { errors.corners([0.0, 0.0, err_inner, err_inner]) } else { errors };
         out = out.child(stacked_section(p, "errors", p.bg_base, err_r, errors));
     }
     out
 }
 
-// Axis-aligned `clip_soft(0.0)` keeps multi-hundred-line diffs off `clip_corners` (which collides
-// with timeline `ScrollFade` into dozens of off-screen passes), while the pinned leaf overlay
-// paints the crisp rounded bottom border and masks outer corner wedges in `p.bg_base`.
+// Axis-aligned `clip_soft(0.0)` keeps multi-hundred-line diffs off ancestor `clip_corners`, while
+// bottom-most leaf rows round themselves to `corner - 1` so the outer corner area stays transparent
+// over highlighted timeline rows (`row_build.rs:119`).
 fn stacked_section(p: &Pal, key: &'static str, fill: rune::Color, corner: f32, body: El) -> El {
     let mut out = col().key(key).w_full().mt(-1.0).fill(fill).corners([0.0, 0.0, corner, corner]).clip_soft(0.0);
     if corner > 0.0 {
         out = out.padding(1.0).child(body.clip_soft(0.0)).child(
-            el().key("corners").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .corners([0.0, 0.0, corner, corner]).border(1.0, p.border).outline(corner, 0.0, p.bg_base).a11y_hidden(),
+            el().key("border").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .corners([0.0, 0.0, corner, corner]).border(1.0, p.border).a11y_hidden(),
         );
     } else {
         out = out.border(1.0, p.border).border_layout().child(body.clip_soft(0.0));
