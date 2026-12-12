@@ -60,6 +60,9 @@ struct Member {
     /// Whether this window's plugins (or fixture recorder) currently listen for
     /// `session.tool.progress` metadata; updated on `join`, `leave`, and `heard`.
     wants_tool_progress_meta: bool,
+    /// Whether this window's plugins (or fixture recorder) currently listen for lossless
+    /// `session.tool.{called,success,failed}` wire payloads; updated on `join`, `leave`, and `heard`.
+    wants_tool_event_data: bool,
 }
 
 /// The server's event stream, while windows hold it (`ServerPeer`'s lifecycle: it opens with
@@ -411,7 +414,13 @@ fn sync_rpc_home(vault: &mut Vault, peer: &ServerPeer) {
     let _ = (vault, peer);
 }
 
-fn push_member(peer: &ServerPeer, token: u64, wake: Option<rune::Waker>, wants_tool_progress_meta: bool) {
+fn push_member(
+    peer: &ServerPeer,
+    token: u64,
+    wake: Option<rune::Waker>,
+    wants_tool_progress_meta: bool,
+    wants_tool_event_data: bool,
+) {
     if let Some(w) = &wake { peer.wakers.lock().unwrap_or_else(|e| e.into_inner()).push((token, w.clone())); }
     peer.members.borrow_mut().push(Member {
         token,
@@ -419,6 +428,7 @@ fn push_member(peer: &ServerPeer, token: u64, wake: Option<rune::Waker>, wants_t
         heard: VecDeque::new(),
         view: View::Current,
         wants_tool_progress_meta,
+        wants_tool_event_data,
     });
 }
 
@@ -459,7 +469,7 @@ pub fn unstash(s: &mut App) { swap_local(s); }
 /// its from the start (a torn-out tab's window, a server the window gets a half of).
 pub fn member(peer: Rc<ServerPeer>, wake: Option<rune::Waker>) -> Link {
     let token = next_token();
-    push_member(&peer, token, wake, true);
+    push_member(&peer, token, wake, true, true);
     Link { peer: Some(peer), token, edit: Edit::Clean, ..Default::default() }
 }
 
@@ -486,8 +496,10 @@ pub fn leave(s: &mut App) {
     let Some(peer) = s.store.peer.clone() else { return };
     let token = s.store.token;
     let wants_meta = s.wants_tool_progress_meta();
+    let wants_tool_data = s.wants_tool_event_data();
     if let Some(m) = peer.members.borrow_mut().iter_mut().find(|m| m.token == token) {
         m.wants_tool_progress_meta = wants_meta;
+        m.wants_tool_event_data = wants_tool_data;
     }
     let mut vault = peer.vault.borrow_mut();
     match vault.at {
@@ -567,7 +579,7 @@ pub fn join(s: &mut App, wake: Option<rune::Waker>) {
             peer
         }
     };
-    push_member(&peer, token, wake, s.wants_tool_progress_meta());
+    push_member(&peer, token, wake, s.wants_tool_progress_meta(), s.wants_tool_event_data());
     **s.store = Link { peer: Some(peer), token, edit: Edit::Dirty, ..Default::default() };
 }
 

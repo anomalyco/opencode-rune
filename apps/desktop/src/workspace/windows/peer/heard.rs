@@ -38,19 +38,23 @@ pub fn heard(
     }
     let max_react = max_react.max(1);
     let wants_meta = s.wants_tool_progress_meta();
-    let (already_queued, keep_meta) = {
+    let wants_tool_data = s.wants_tool_event_data();
+    let (already_queued, keep_meta, keep_tool_data) = {
         let mut members = peer.members.borrow_mut();
         let mut queued = 0usize;
         let mut any_meta = wants_meta;
+        let mut any_tool_data = wants_tool_data;
         for m in members.iter_mut() {
             if m.token == token {
                 m.wants_tool_progress_meta = wants_meta;
+                m.wants_tool_event_data = wants_tool_data;
                 queued = m.heard.len();
             } else {
                 any_meta |= m.wants_tool_progress_meta;
+                any_tool_data |= m.wants_tool_event_data;
             }
         }
-        (queued, any_meta)
+        (queued, any_meta, any_tool_data)
     };
     let mut more = false;
 
@@ -115,7 +119,7 @@ pub fn heard(
                 item
             };
             let Some(m) = next else { break };
-            applied.push(Rc::new(s.apply_shared_for_peer(m, keep_meta)));
+            applied.push(Rc::new(s.apply_shared_for_peer(m, keep_meta, keep_tool_data)));
         }
     } else if !peer.stream.pending.borrow().is_empty() {
         more = true;

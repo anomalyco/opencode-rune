@@ -328,7 +328,7 @@ fn take_span_plan(s: &mut App, scheduler: &LifecycleScheduler<App>) -> SpanPlan 
     let mut entries = Vec::with_capacity(count);
     for phase in Phase::ALL {
         for (stage, name) in scheduler.resolved_systems(phase) {
-            let entry = if matches!(name, "plugin_host.poll" | "servers.runtime") {
+            let entry = if matches!(name, "plugin_host.poll" | "servers.runtime" | "servers.background") {
                 SystemSpanPlan::Umbrella { stage, name }
             } else {
                 SystemSpanPlan::Regular {
@@ -624,7 +624,7 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     fn is_skipped(plan: Option<&SkipPlan>, idx: usize, mask: u32) -> bool {
         plan.and_then(|sp| sp.flags.get(idx)).is_some_and(|&f| (f & mask) != 0)
     }
-    incoming::reset_stream_slice(s);
+    incoming::begin_frame_slice(s, now);
     let skip_plan = (skip_mask != 0).then(|| take_skip_plan(s, &scheduler));
     let (app_changed, perf_changed) = if let Some(ref spans) = crate::shell::perf::active_span_handle(s) {
         let span_plan = take_span_plan(s, &scheduler);
@@ -658,7 +658,6 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         };
         (app_changed, run_poll_tail(s, tx, app_changed))
     };
-    incoming::reset_stream_slice(s);
     if let Some(sp) = skip_plan { ensure_tick_frame(s).skip_plan.set(Some(sp)); }
     drop(poll_mode_guard);
     finish_poll_cadence(s, now, decision.mode, skip_mask, pre, app_changed, tx);

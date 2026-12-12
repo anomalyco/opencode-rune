@@ -371,11 +371,11 @@ pub(in crate::client) struct BorrowedToolEvent<'a> {
     pub assistant_message_id: Cow<'a, str>,
     pub id: Cow<'a, str>,
     pub name: Option<Cow<'a, str>>,
+    pub raw_data: &'a str,
     pub raw_input: Option<&'a str>,
     pub raw_metadata: Option<&'a str>,
     pub raw_content: Option<&'a str>,
     pub raw_error: Option<&'a str>,
-    pub executed: Option<bool>,
 }
 
 /// Outcome of the zero-DOM fast parser for hot SSE payloads.

@@ -8,7 +8,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use opencode_kit::client::{Incoming, PreparedToolEvent, Request};
+use opencode_kit::client::{Incoming, Request};
 use opencode_kit::model::Transcript;
 use rune::Tx;
 use serde_json::Value;
@@ -24,7 +24,7 @@ pub mod stream;
 mod tool_progress;
 
 pub(crate) use edits::TranscriptEdits;
-pub(crate) use tool_progress::{RawToolProgress, rc_heard_bytes};
+pub(crate) use tool_progress::{RawPreparedTool, RawToolProgress, rc_heard_bytes};
 
 /// A stream message after `apply_shared`, for each window's `react`.
 pub enum Heard {
@@ -64,9 +64,9 @@ pub struct StreamEvent {
     pub data: Arc<Value>,
     /// Deferred raw `session.tool.progress` payload materialized lazily only on windows that listen.
     pub raw_progress: Option<Box<RawToolProgress>>,
-    /// Deferred worker-prepared `session.tool.{called,success,failed}` payload materialized lazily
-    /// only on windows where a plugin or fixture recorder listens.
-    pub prepared_tool: Option<Arc<PreparedToolEvent>>,
+    /// Deferred lossless `session.tool.{called,success,failed}` wire payload materialized lazily
+    /// only on windows where a running/dormant plugin or fixture recorder listens.
+    pub prepared_tool: Option<Box<RawPreparedTool>>,
     pub done: Done,
     /// The notification and the sound the event calls for, which one window posts or plays.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -172,19 +172,26 @@ impl App {
     /// A stream message into the server's copy for this window alone (fixtures, direct replies).
     pub(crate) fn apply_shared(&mut self, m: Incoming) -> Heard {
         let keep_meta = self.wants_tool_progress_meta();
-        self.apply_shared_for_peer(m, keep_meta)
+        let keep_tool_data = self.wants_tool_event_data();
+        self.apply_shared_for_peer(m, keep_meta, keep_tool_data)
     }
 
     /// A stream message into the server's copy, once (`windows::peer::heard`), keeping raw
-    /// `session.tool.progress` metadata when `keep_tool_progress_meta` is true for any peer window.
-    pub(crate) fn apply_shared_for_peer(&mut self, m: Incoming, keep_tool_progress_meta: bool) -> Heard {
+    /// `session.tool.progress` metadata when `keep_tool_progress_meta` is true and lossless tool
+    /// event wire data when `keep_tool_event_data` is true for any peer window.
+    pub(crate) fn apply_shared_for_peer(
+        &mut self,
+        m: Incoming,
+        keep_tool_progress_meta: bool,
+        keep_tool_event_data: bool,
+    ) -> Heard {
         match m {
             Incoming::ToolProgress { session_id, assistant_message_id, id, location, raw_metadata } => {
                 self.apply_tool_progress_shared(
                     session_id, assistant_message_id, id, location, raw_metadata, keep_tool_progress_meta,
                 )
             }
-            Incoming::ToolEvent(ev) => self.apply_tool_event_shared(ev),
+            Incoming::ToolEvent(ev) => self.apply_tool_event_shared(ev, keep_tool_event_data),
             Incoming::Event { ty, mut data } => {
                 let done = self.apply_event_shared(&ty, &data);
                 if ty == "session.tool.progress" {

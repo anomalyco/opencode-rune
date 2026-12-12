@@ -43,6 +43,9 @@ pub struct PreparedToolEvent {
     pub assistant_message_id: String,
     pub id: String,
     pub location: Option<EventLocation>,
+    /// Lossless original wire JSON `"data"` slice preserved for lazy materialization when a
+    /// running/dormant plugin or fixture recorder subscribes; dropped immediately when unused.
+    pub raw_data: Option<Arc<str>>,
     pub payload: model::PreparedToolPayload,
 }
 
@@ -86,33 +89,17 @@ impl PreparedToolEvent {
         Value::Object(map)
     }
 
-    /// Lazily materializes the complete JSON `data` payload only when a plugin/fixture listens.
-    pub fn materialize_full_data(&self) -> Value {
-        let mut map = serde_json::Map::with_capacity(8);
-        map.insert("sessionID".to_owned(), Value::String(self.session_id.clone()));
-        map.insert(
-            "assistantMessageID".to_owned(),
-            Value::String(self.assistant_message_id.clone()),
-        );
-        map.insert("id".to_owned(), Value::String(self.id.clone()));
-        if let Some(name) = self.payload.wire_name() {
-            map.insert("name".to_owned(), Value::String(name.to_owned()));
+    /// Lazily materializes the exact lossless wire JSON `data` object (plus `eventLocation`)
+    /// from `raw_data` only when a subscribing plugin or fixture recorder listens.
+    pub fn materialize_full_data(&self) -> Option<Value> {
+        let raw = self.raw_data.as_deref()?;
+        let mut val = crate::json::from_str::<Value>(raw).ok()?;
+        if let Some(loc) = &self.location
+            && let Some(obj) = val.as_object_mut()
+        {
+            obj.insert("eventLocation".to_owned(), loc.to_value());
         }
-        if let Some(loc) = &self.location {
-            map.insert("eventLocation".to_owned(), loc.to_value());
-        }
-        match &self.payload {
-            model::PreparedToolPayload::Called(called) => {
-                map.insert("input".to_owned(), called.materialize_input_value());
-                if let Some(ex) = called.executed {
-                    map.insert("executed".to_owned(), Value::Bool(ex));
-                }
-            }
-            model::PreparedToolPayload::Finished(finish) => {
-                finish.materialize_fields(&mut map);
-            }
-        }
-        Value::Object(map)
+        Some(val)
     }
 
     /// Deduplicated heap bytes owned by `arc` across queues and multi-window `Heard` buffers.
@@ -120,11 +107,19 @@ impl PreparedToolEvent {
         if !seen.insert(Arc::as_ptr(arc) as usize) {
             return 0;
         }
+        let raw_bytes = arc.raw_data.as_ref().map_or(0, |r| {
+            if seen.insert(Arc::as_ptr(r).cast::<()>() as usize) {
+                r.len()
+            } else {
+                0
+            }
+        });
         std::mem::size_of::<Self>()
             .saturating_add(arc.session_id.capacity())
             .saturating_add(arc.assistant_message_id.capacity())
             .saturating_add(arc.id.capacity())
             .saturating_add(arc.location.as_ref().map_or(0, EventLocation::heap_bytes))
+            .saturating_add(raw_bytes)
             .saturating_add(arc.payload.heap_bytes())
     }
 }

@@ -517,6 +517,9 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
         crate::stop::poll(s, now, tx);
         false
     });
+    // Active server drains first in `tick.stream`; parked servers share remaining frame slice in round-robin order.
+    b.schedule(stage::INGEST_STREAM, "servers.background", |s, _, tx| crate::servers::runtime::poll_background(s, tx))
+        .after("tick.stream");
     // Known: `tick.submit` commits staged reverts and mutates `composer`/`inboxes`/`transcripts`/`route`.
     b.schedule(stage::INGEST_STREAM, "tick.submit", |s, _, tx| crate::tick::poll_submit(s, tx)).after("history.jump");
     // Known: reads the idle marks `tick.stream` brings and the `route` `tick.submit` may change.

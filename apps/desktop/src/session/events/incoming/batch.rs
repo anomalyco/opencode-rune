@@ -1,7 +1,7 @@
 //! Bounded per-frame stream drain (`poll`, `poll_background`) with explicit [`DrainPhase`] and
 //! frame-shared [`StreamSliceState`] machines so bursts of inbox replies and peer stream events
-//! share one tight `800 µs` budget across the active server and all parked servers without
-//! starving either lane or multiplying budgets per server.
+//! share one tight `800 µs` budget across the active server, all parked servers, and same-frame
+//! multi-polls (`pollCount = 2` on input frames) without starving any lane or server.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -18,25 +18,27 @@ const MAX_REPLIES: usize = 12;
 const MAX_HEARD: usize = 16;
 const STREAM_SLICE: Duration = Duration::from_micros(800);
 
-/// Explicit frame-shared stream-drain slice state across the active server (`tick.stream`) and
-/// all parked `.per_server(...)` drains within a single `tick::poll` pass.
+/// Explicit frame-shared stream-drain slice state across the active server (`tick.stream`),
+/// all parked `.per_server(...)` drains (`servers.background`), and same-frame multi-polls
+/// (distinguished by `frame_clock_bits = now.to_bits()`).
 #[derive(Clone, Copy, Default)]
 enum StreamSliceState {
-    /// Outside `tick::poll` or before any server has drained in this frame.
+    /// Outside `tick::poll` or before any frame has begun.
     #[default]
     Idle,
-    /// Active within the current frame, tracking cumulative stream-drain time (`spent`, excluding
-    /// unrelated stages between `INGEST_SERVERS` and `INGEST_STREAM`) and total items applied
-    /// (`items_applied`) so the window guarantees `>= 1` item of forward progress per frame while
-    /// bounding total multi-server drain time to one `STREAM_SLICE`.
+    /// Active within the current frame (`frame_clock_bits`), tracking cumulative stream-drain time
+    /// (`spent`, excluding unrelated scheduler stages) and total items applied (`items_applied`)
+    /// so the window guarantees `>= 1` item of forward progress per frame while sharing one
+    /// `800 µs` soft slice budget across servers and same-frame re-polls.
     Active {
+        frame_clock_bits: u64,
         spent: Duration,
         items_applied: usize,
     },
 }
 
 enum StreamSliceEvent {
-    Reset,
+    BeginFrame { frame_clock_bits: u64 },
     Enter { now: rune::time::Instant },
     Leave { elapsed: Duration, items_applied: usize },
 }
@@ -51,16 +53,34 @@ enum StreamSliceEffect {
 
 fn step_stream_slice(state: &mut StreamSliceState, event: StreamSliceEvent) -> StreamSliceEffect {
     match event {
-        StreamSliceEvent::Reset => {
-            *state = StreamSliceState::Idle;
+        StreamSliceEvent::BeginFrame { frame_clock_bits } => {
+            let same_frame = matches!(
+                *state,
+                StreamSliceState::Active { frame_clock_bits: prev, .. } if prev == frame_clock_bits
+            );
+            if !same_frame {
+                *state = StreamSliceState::Active {
+                    frame_clock_bits,
+                    spent: Duration::ZERO,
+                    items_applied: 0,
+                };
+            }
             StreamSliceEffect::None
         }
         StreamSliceEvent::Enter { now } => {
-            let (spent, items_applied) = match *state {
-                StreamSliceState::Idle => (Duration::ZERO, 0),
-                StreamSliceState::Active { spent, items_applied } => (spent, items_applied),
+            let (frame_clock_bits, spent, items_applied) = match *state {
+                StreamSliceState::Idle => (0, Duration::ZERO, 0),
+                StreamSliceState::Active {
+                    frame_clock_bits,
+                    spent,
+                    items_applied,
+                } => (frame_clock_bits, spent, items_applied),
             };
-            *state = StreamSliceState::Active { spent, items_applied };
+            *state = StreamSliceState::Active {
+                frame_clock_bits,
+                spent,
+                items_applied,
+            };
             let remaining = STREAM_SLICE.saturating_sub(spent);
             StreamSliceEffect::Budget {
                 deadline: now + remaining,
@@ -71,11 +91,16 @@ fn step_stream_slice(state: &mut StreamSliceState, event: StreamSliceEvent) -> S
             elapsed,
             items_applied,
         } => {
-            let prev_spent = match *state {
-                StreamSliceState::Idle => Duration::ZERO,
-                StreamSliceState::Active { spent, .. } => spent,
+            let (frame_clock_bits, prev_spent) = match *state {
+                StreamSliceState::Idle => (0, Duration::ZERO),
+                StreamSliceState::Active {
+                    frame_clock_bits,
+                    spent,
+                    ..
+                } => (frame_clock_bits, spent),
             };
             *state = StreamSliceState::Active {
+                frame_clock_bits,
                 spent: prev_spent.saturating_add(elapsed),
                 items_applied,
             };
@@ -160,14 +185,38 @@ struct StreamBacklog {
 
 static STREAM_BACKLOG: opencode_kernel::Slot<StreamBacklog> = opencode_kernel::Slot::new();
 
-/// Resets the frame-shared [`StreamSliceState`] at `tick::poll` entry and exit so every frame
-/// starts with a fresh `800 µs` budget shared across the active server and all parked servers.
-pub(crate) fn reset_stream_slice(s: &mut App) {
-    if let Some(slot) = s.kernel.slots.try_untracked(&STREAM_BACKLOG) {
-        let mut state = slot.slice.get();
-        let _ = step_stream_slice(&mut state, StreamSliceEvent::Reset);
-        slot.slice.set(state);
+/// Advances the frame-shared [`StreamSliceState`] at `tick::poll` entry: resets only when `now`
+/// advances to a new frame (`now.to_bits()` changes), preserving the remaining `800 µs` slice
+/// across same-frame multi-polls (`pollCount = 2` on input frames).
+pub(crate) fn begin_frame_slice(s: &mut App, now: f64) {
+    let slot = s.kernel.slots.get_or_default_untracked(&STREAM_BACKLOG);
+    let mut state = slot.slice.get();
+    let _ = step_stream_slice(
+        &mut state,
+        StreamSliceEvent::BeginFrame {
+            frame_clock_bits: now.to_bits(),
+        },
+    );
+    slot.slice.set(state);
+}
+
+/// True when the current frame's shared `800 µs` stream slice has already applied at least 1 item
+/// and exhausted its budget (used by parked-server round-robin cursor fairness).
+pub(crate) fn stream_slice_exhausted(s: &App) -> bool {
+    let bounded = !crate::headless() || crate::harness_writes();
+    if !bounded {
+        return false;
     }
+    s.kernel
+        .slots
+        .try_untracked(&STREAM_BACKLOG)
+        .is_some_and(|slot| {
+            matches!(
+                slot.slice.get(),
+                StreamSliceState::Active { spent, items_applied, .. }
+                    if items_applied >= 1 && spent >= STREAM_SLICE
+            )
+        })
 }
 
 pub(crate) fn has_backlog(s: &App, key: &ServerKey) -> bool {

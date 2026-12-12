@@ -1,7 +1,8 @@
 //! Worker-side prepared tool SSE payloads (`session.tool.called`, `session.tool.success`,
 //! `session.tool.failed`): streaming `content` / `error` parsing, `wire_scan` summary extraction,
-//! dead-member splicing, and `ColdStr` compression (`zstd -1` native / `flate2` `wasm32`) run on
-//! the SSE worker thread so the UI thread installs [`ToolPayload`] in O(1).
+//! dead-member splicing, and `ColdStr` compression (`zstd -1` native / `flate2` `wasm32`) run off
+//! the UI poll loop so the UI thread installs [`ToolPayload`] without `json_or_null`
+//! re-serialization or UI-thread compression.
 
 use std::fmt;
 use std::sync::Arc;
@@ -16,7 +17,7 @@ use crate::model::{Attachment, parse_attachment};
 use crate::model::parse::lenient::{Atom, KeyStr, drain_seq, hash64};
 
 /// Worker-prepared `session.tool.called` payload: `input` already scanned and `ColdStr`-compressed
-/// off the UI thread so `Transcript::apply_tool_event_prepared` installs it in O(1).
+/// off the UI poll loop so `Transcript::apply_tool_event_prepared` installs it without re-encoding.
 pub struct PreparedToolCalled {
     /// Tool name carried on the wire event (absent when `session.tool.input.started` named it).
     pub wire_name: Option<Box<str>>,
@@ -24,11 +25,11 @@ pub struct PreparedToolCalled {
     pub(crate) scanned_name: Option<Box<str>>,
     pub(crate) input_scan: InputScanResult,
     pub(crate) input_cold: ColdStr,
-    pub executed: Option<bool>,
 }
 
 /// Worker-prepared `session.tool.success` / `session.tool.failed` payload: `content`, `error`,
-/// and `metadata` already scanned, spliced, and `ColdStr`-compressed off the UI thread.
+/// and `metadata` already scanned, spliced (when `tool_name` is known), and `ColdStr`-compressed
+/// off the UI poll loop.
 pub struct PreparedToolFinish {
     pub ok: bool,
     /// Tool name carried on the wire event (if present).
@@ -43,16 +44,10 @@ pub struct PreparedToolFinish {
     /// (preserves `files::watch::tool_may_mutate_files` parity after dead-member splicing).
     pub mutates_files_meta: bool,
     /// Pre-built settled `ToolPayload` (with placeholder `input` and `ran = None`;
-    /// `ToolPayload::apply_prepared_finish` rebinds `input` and `ran` in O(1) on the UI thread).
+    /// `ToolPayload::apply_prepared_finish` rebinds `input` and `ran` on the UI thread).
     pub(crate) prepared: ToolPayload,
     /// Parsed file attachments from `content[]`.
     pub files: Vec<Attachment>,
-    /// Raw `error` JSON slice preserved for lazy plugin/fixture `Value` materialization.
-    pub(crate) raw_error: Option<Box<str>>,
-    /// Optional raw `input` JSON slice (only when wire `success`/`failed` carried `input`),
-    /// preserved compressed for lazy plugin/fixture `Value` materialization.
-    pub(crate) raw_input: Option<ColdStr>,
-    pub executed: Option<bool>,
 }
 
 /// Worker-prepared tool lifecycle SSE payload (`session.tool.called`, `session.tool.success`,
@@ -89,12 +84,11 @@ impl PreparedToolPayload {
 }
 
 impl PreparedToolCalled {
-    /// Scans `raw_input` and compresses it via `ColdStr::compress_raw_json` on the SSE worker.
+    /// Scans `raw_input` and compresses it via `ColdStr::compress_raw_json` off the UI poll loop.
     pub fn build(
         wire_name: Option<Box<str>>,
         known_name: Option<&str>,
         raw_input: Option<&str>,
-        executed: Option<bool>,
     ) -> Self {
         let clean = crate::json::sanitize_str(raw_input.unwrap_or("null"));
         let scan_name = known_name.unwrap_or("");
@@ -105,7 +99,6 @@ impl PreparedToolCalled {
             scanned_name: known_name.map(Box::from),
             input_scan,
             input_cold,
-            executed,
         }
     }
 
@@ -142,12 +135,6 @@ impl PreparedToolCalled {
         }
     }
 
-    /// Lazily decompresses and parses `input` for plugins/fixtures that explicitly listen.
-    pub fn materialize_input_value(&self) -> Value {
-        let raw = self.input_cold.as_cow();
-        crate::json::from_str(&raw).unwrap_or(Value::Null)
-    }
-
     pub fn heap_bytes(&self) -> usize {
         self.wire_name
             .as_deref()
@@ -159,18 +146,16 @@ impl PreparedToolCalled {
 }
 
 impl PreparedToolFinish {
-    /// Parses `content` / `error`, scans and splices `metadata`, and compresses all settled
-    /// `ColdStr` fields on the SSE worker thread.
-    #[allow(clippy::too_many_arguments)]
+    /// Parses `content` / `error`, scans and splices `metadata` (skipping tool-specific dead-member
+    /// splicing when `known_name` is `None` so reconnect fallbacks stay lossless), and compresses
+    /// all settled `ColdStr` fields off the UI poll loop.
     pub fn build(
         ok: bool,
         wire_name: Option<Box<str>>,
         known_name: Option<&str>,
-        raw_input: Option<&str>,
         raw_meta: Option<&str>,
         raw_content: Option<&str>,
         raw_error: Option<&str>,
-        executed: Option<bool>,
     ) -> Self {
         let (content_out, files) = raw_content
             .map(parse_tool_content_raw)
@@ -180,12 +165,13 @@ impl PreparedToolFinish {
         let meta_obj = raw_meta.filter(|m| m.trim_start().starts_with('{'));
         let has_wire_meta = meta_obj.is_some();
         let scan_name = known_name.unwrap_or("");
-        // Pass `has_code = true` so `scan_output_facts` always computes `clean_output_lines` on
-        // the worker thread while uncompressed text is hot in cache; `rebind_from_running` clears
-        // it in O(1) if the real tool's `input.has_code` and metadata do not need line counts.
-        let placeholder_input = InputScanResult {
-            has_code: true,
-            ..InputScanResult::default()
+        // Set `has_code = true` so `scan_output_facts` always computes `clean_output_lines` while
+        // uncompressed text is hot in cache; `rebind_from_running` clears it if unneeded.
+        #[allow(clippy::field_reassign_with_default)]
+        let placeholder_input = {
+            let mut res = InputScanResult::default();
+            res.has_code = true;
+            res
         };
         let (prepared, mutates_files_meta) = if let Some(rm) = meta_obj {
             let clean_meta = crate::json::sanitize_str(rm);
@@ -219,12 +205,6 @@ impl PreparedToolFinish {
             );
             (ToolPayload(Arc::new(inner)), false)
         };
-        let raw_input_cold = raw_input.map(|ri| ColdStr::compress_raw_json(&crate::json::sanitize_str(ri)));
-        let raw_error_box = if !ok {
-            raw_error.map(|re| crate::json::sanitize_str(re).into_owned().into_boxed_str())
-        } else {
-            None
-        };
         Self {
             ok,
             wire_name,
@@ -234,53 +214,6 @@ impl PreparedToolFinish {
             mutates_files_meta,
             prepared,
             files,
-            raw_error: raw_error_box,
-            raw_input: raw_input_cold,
-            executed,
-        }
-    }
-
-    /// Lazily populates full wire fields into `map` when a listening plugin requires the complete
-    /// `session.tool.success` / `session.tool.failed` JSON payload.
-    pub fn materialize_fields(&self, map: &mut Map<String, Value>) {
-        if let Some(ri) = &self.raw_input {
-            let raw = ri.as_cow();
-            if let Ok(v) = crate::json::from_str::<Value>(&raw) {
-                map.insert("input".to_owned(), v);
-            }
-        }
-        if self.has_wire_meta {
-            let raw = self.prepared.0.metadata.as_cow();
-            if let Ok(v) = crate::json::from_str::<Value>(&raw) {
-                map.insert("metadata".to_owned(), v);
-            }
-        }
-        if self.has_wire_content || !self.files.is_empty() {
-            let mut items = Vec::with_capacity(
-                usize::from(self.has_wire_content) + self.files.len(),
-            );
-            if let Some(out) = self.prepared.0.tail.content_output() {
-                let mut obj = Map::with_capacity(2);
-                obj.insert("type".to_owned(), Value::String("text".to_owned()));
-                obj.insert("text".to_owned(), Value::String(out.as_cow().into_owned()));
-                items.push(Value::Object(obj));
-            }
-            for f in &self.files {
-                let mut obj = Map::with_capacity(3);
-                obj.insert("type".to_owned(), Value::String("file".to_owned()));
-                obj.insert("mime".to_owned(), Value::String(f.mime.clone()));
-                obj.insert("name".to_owned(), Value::String(f.name.clone()));
-                items.push(Value::Object(obj));
-            }
-            map.insert("content".to_owned(), Value::Array(items));
-        }
-        if let Some(re) = self.raw_error.as_deref()
-            && let Ok(v) = crate::json::from_str::<Value>(re)
-        {
-            map.insert("error".to_owned(), v);
-        }
-        if let Some(ex) = self.executed {
-            map.insert("executed".to_owned(), Value::Bool(ex));
         }
     }
 
@@ -301,14 +234,12 @@ impl PreparedToolFinish {
             .saturating_add(self.scanned_name.as_deref().map_or(0, str::len))
             .saturating_add(self.prepared.heap_bytes())
             .saturating_add(files_bytes)
-            .saturating_add(self.raw_error.as_deref().map_or(0, str::len))
-            .saturating_add(self.raw_input.as_ref().map_or(0, ColdStr::resident_bytes))
     }
 }
 
 impl ToolPayload {
-    /// Installs a worker-prepared `session.tool.called` payload for a new `Part::Tool` in O(1),
-    /// reusing pre-scanned `input_scan` and worker-compressed `input_cold` with zero UI-thread
+    /// Installs a worker-prepared `session.tool.called` payload for a new `Part::Tool`, reusing
+    /// pre-scanned `input_scan` and worker-compressed `input_cold` with zero UI-thread
     /// `json_or_null` re-serialization or zstd/deflate compression.
     pub(crate) fn from_prepared_called(name: &str, called: &PreparedToolCalled, now: i64) -> Self {
         let input_scan = if called.scanned_name.as_deref() == Some(name) {
@@ -333,7 +264,7 @@ impl ToolPayload {
     }
 
     /// Updates an existing `Part::Tool` (`session.tool.input.started` -> `session.tool.called`)
-    /// from a worker-prepared payload in O(1) on the common empty-metadata path.
+    /// from a worker-prepared payload on the common empty-metadata path.
     pub(crate) fn set_prepared_called(&mut self, name: &str, called: &PreparedToolCalled, now: i64) {
         if self.0.metadata.as_plain_str() == Some("null")
             && matches!(self.0.tail, PayloadTail::Empty)
@@ -376,10 +307,11 @@ impl ToolPayload {
         *self = Self(Arc::new(inner));
     }
 
-    /// Installs a worker-prepared `session.tool.success` / `session.tool.failed` payload in O(1)
+    /// Installs a worker-prepared `session.tool.success` / `session.tool.failed` payload directly
     /// when invariants hold (zero UI-thread `wire_scan`, zero `json_or_null`, zero UI-thread
     /// zstd/deflate compression), falling back losslessly on edge cases (e.g. reconnect mid-call
-    /// or prior `session.tool.progress` metadata without trailing `metadata`).
+    /// or prior `session.tool.progress` metadata without trailing `metadata`) while preserving
+    /// extracted `metadata.output`.
     pub(crate) fn apply_prepared_finish(&mut self, name: &str, finish: &PreparedToolFinish) {
         let error_ok = self.0.summary.error().is_none()
             || finish.prepared.0.tail.wire_error().is_some();
@@ -441,8 +373,26 @@ impl ToolPayload {
             .map(|c| c.as_cow().into_owned().into_boxed_str());
         let ran = self.0.summary.ran();
         if finish.has_wire_meta {
+            // Preserve `metadata.output` extracted on the worker before `cleaned_meta` spliced it
+            // out so a `ToolNameCache` miss (e.g. reconnect mid-`execute`/`edit`) produces the
+            // exact same transcript output, summary, and `metadata_hash`.
             let meta_cow = finish.prepared.0.metadata.as_cow();
-            self.rebuild_metadata(name, &meta_cow, content_out, None, err_box, ran, false, true);
+            let worker_meta_out = finish
+                .prepared
+                .0
+                .tail
+                .meta_output()
+                .map(|c| c.as_cow().into_owned().into_boxed_str());
+            self.rebuild_metadata(
+                name,
+                &meta_cow,
+                content_out,
+                worker_meta_out,
+                err_box,
+                ran,
+                false,
+                true,
+            );
         } else {
             let prev_meta = self.0.metadata.clone();
             let prev_meta_cow = prev_meta.as_cow();

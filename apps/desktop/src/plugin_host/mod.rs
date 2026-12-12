@@ -487,8 +487,11 @@ pub fn has_running_listener_for_active_server(app: &App, ty: &str) -> bool {
     })
 }
 
-/// Whether any dormant or currently running plugin listens for server event `ty`.
-pub fn listens_to(app: &App, ty: &str) -> bool { dormant::listens(app, ty) || has_running_listener(app, ty) }
+/// Whether any dormant plugin or a currently running plugin listening on the checked-out server
+/// subscribes to server event `ty`.
+pub fn wants_event_for_active_server(app: &App, ty: &str) -> bool {
+    dormant::listens(app, ty) || has_running_listener_for_active_server(app, ty)
+}
 
 /// Queues a server event for the plugins listening for its type, delivered on the next poll
 /// with zero deep `serde_json::Value` clones via shared `Arc<Value>`.

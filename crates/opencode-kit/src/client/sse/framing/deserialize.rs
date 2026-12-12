@@ -361,7 +361,7 @@ impl<'de> Deserialize<'de> for BorrowedEvent<'de> {
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut kind: Option<FastKind> = None;
-                let mut data: Option<BorrowedData<'de>> = None;
+                let mut raw_data: Option<&'de RawValue> = None;
                 let mut location: Option<BorrowedLocation<'de>> = None;
                 let mut seen_data = false;
                 let mut seen_location = false;
@@ -387,7 +387,7 @@ impl<'de> Deserialize<'de> for BorrowedEvent<'de> {
                         }
                         "data" if !seen_data => {
                             seen_data = true;
-                            data = Some(map.next_value::<BorrowedData<'de>>()?);
+                            raw_data = Some(map.next_value::<&'de RawValue>()?);
                         }
                         "location" if !seen_location => {
                             seen_location = true;
@@ -408,6 +408,15 @@ impl<'de> Deserialize<'de> for BorrowedEvent<'de> {
                         _ => return Err(de::Error::custom("non-standard or duplicate envelope field")),
                     }
                 }
+
+                let raw_data_str = raw_data.map(RawValue::get);
+                let data = match (kind, raw_data_str) {
+                    (None, _) => return Err(de::Error::custom("missing type")),
+                    (_, Some(raw)) => Some(
+                        serde_json::from_str::<BorrowedData<'de>>(raw).map_err(de::Error::custom)?,
+                    ),
+                    (_, None) => None,
+                };
 
                 match kind {
                     Some(FastKind::Heartbeat) => {
@@ -514,6 +523,9 @@ impl<'de> Deserialize<'de> for BorrowedEvent<'de> {
                             FastKind::ToolFailed => ToolEventKind::Failed,
                             _ => unreachable!(),
                         };
+                        let Some(raw_data) = raw_data_str else {
+                            return Err(de::Error::custom("missing data"));
+                        };
                         Ok(BorrowedEvent::ToolEvent(BorrowedToolEvent {
                             kind: tool_kind,
                             location,
@@ -521,11 +533,11 @@ impl<'de> Deserialize<'de> for BorrowedEvent<'de> {
                             assistant_message_id,
                             id,
                             name: d.name,
+                            raw_data,
                             raw_input,
                             raw_metadata,
                             raw_content,
                             raw_error,
-                            executed: d.executed,
                         }))
                     }
                     None => Err(de::Error::custom("missing type")),

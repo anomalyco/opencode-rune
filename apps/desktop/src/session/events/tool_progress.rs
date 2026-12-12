@@ -1,5 +1,5 @@
 //! Zero-DOM `session.tool.progress` and worker-prepared `session.tool.{called,success,failed}`
-//! shared application, deferred cross-window `Value` materialization, fallback metadata
+//! shared application, deferred lossless cross-window `Value` materialization, fallback metadata
 //! stripping, and deduplicated `Heard` heap accounting for `memory.breakdown`.
 
 use std::cell::Cell;
@@ -17,8 +17,9 @@ const LARGE_RAW_META_DROP_BYTES: usize = 64 * 1024;
 
 /// Deferred raw `session.tool.progress` payload carried on [`StreamEvent`] when at least one
 /// window sharing the server peer may need full plugin or fixture event data. Each window
-/// materializes a `serde_json::Value` lazily only if its own `plugin_host` (or fixture recorder)
-/// actually listens on that server, avoiding `Value` DOM allocation or retention inside `Heard`.
+/// materializes a `serde_json::Value` lazily only if its own `plugin_host` (running on the active
+/// server or dormant) or fixture recorder actually listens, avoiding `Value` DOM allocation or
+/// retention inside `Heard`.
 pub struct RawToolProgress {
     assistant_message_id: String,
     id: String,
@@ -80,16 +81,63 @@ impl Drop for RawToolProgress {
     }
 }
 
+/// Deferred lossless `PreparedToolEvent` wrapper carried on [`StreamEvent`] ONLY when at least one
+/// peer window has a running/dormant plugin or fixture listener for tool lifecycle events; drops
+/// large raw payloads off the UI thread.
+pub struct RawPreparedTool(Option<Arc<PreparedToolEvent>>);
+
+impl RawPreparedTool {
+    fn new(ev: Arc<PreparedToolEvent>) -> Self {
+        Self(Some(ev))
+    }
+
+    pub(super) fn materialize_full_data(&self) -> Option<Value> {
+        self.0.as_ref()?.materialize_full_data()
+    }
+
+    fn heap_bytes_dedup(&self, seen: &mut HashSet<usize>) -> usize {
+        std::mem::size_of::<Self>().saturating_add(
+            self.0
+                .as_ref()
+                .map_or(0, |ev| PreparedToolEvent::heap_bytes_dedup(ev, seen)),
+        )
+    }
+}
+
+impl Drop for RawPreparedTool {
+    fn drop(&mut self) {
+        if let Some(ev) = self.0.take()
+            && ev
+                .raw_data
+                .as_ref()
+                .is_some_and(|r| r.len() >= LARGE_RAW_META_DROP_BYTES)
+        {
+            opencode_ui::drop_off_ui(ev);
+        }
+    }
+}
+
 impl App {
-    /// Whether this window needs full `session.tool.progress` metadata (either fixture recording
-    /// or a currently running plugin that registered a matching `"session.tool.progress"` listener
-    /// on the checked-out server).
+    /// Whether this window needs full `session.tool.progress` metadata (either fixture recording,
+    /// a dormant plugin subscription, or a currently running plugin listening on the checked-out
+    /// server).
     pub(crate) fn wants_tool_progress_meta(&self) -> bool {
         matches!(rune::Tracked::untracked(&self.source), Source::Fixture)
-            || crate::plugin_host::has_running_listener_for_active_server(
-                self,
-                "session.tool.progress",
-            )
+            || crate::plugin_host::wants_event_for_active_server(self, "session.tool.progress")
+    }
+
+    /// Whether this window needs lossless raw wire JSON for `session.tool.{called,success,failed}`
+    /// events (either fixture recording, a dormant plugin subscription, or a currently running
+    /// plugin listening on the checked-out server).
+    pub(crate) fn wants_tool_event_data(&self) -> bool {
+        matches!(rune::Tracked::untracked(&self.source), Source::Fixture)
+            || [
+                "session.tool.called",
+                "session.tool.success",
+                "session.tool.failed",
+            ]
+            .into_iter()
+            .any(|ty| crate::plugin_host::wants_event_for_active_server(self, ty))
     }
 
     /// Applies a zero-DOM `Incoming::ToolProgress` frame directly against `Transcript` without
@@ -157,9 +205,15 @@ impl App {
     }
 
     /// Applies a worker-prepared `Incoming::ToolEvent` (`session.tool.called`,
-    /// `session.tool.success`, `session.tool.failed`) directly against `Transcript` in O(1)
-    /// without building a full `serde_json::Value` tree or compressing `ColdStr` on the UI thread.
-    pub(super) fn apply_tool_event_shared(&mut self, ev: Arc<PreparedToolEvent>) -> Heard {
+    /// `session.tool.success`, `session.tool.failed`) directly against `Transcript` without
+    /// building a full `serde_json::Value` tree or compressing `ColdStr` on the UI thread.
+    /// Retains the lossless wire `raw_data` ONLY when `keep_tool_event_data` is true for at least
+    /// one peer window; otherwise drops `ev` immediately (off-UI if large).
+    pub(super) fn apply_tool_event_shared(
+        &mut self,
+        ev: Arc<PreparedToolEvent>,
+        keep_tool_event_data: bool,
+    ) -> Heard {
         let ty = ev.event_type();
         let now = *self.now_ms;
         let is_running = rune::Tracked::untracked(&self.running).contains(&ev.session_id);
@@ -189,11 +243,23 @@ impl App {
             ..Done::default()
         };
         let data = Arc::new(ev.lightweight_event_data());
+        let prepared_tool = if keep_tool_event_data {
+            Some(Box::new(RawPreparedTool::new(ev)))
+        } else {
+            if ev
+                .raw_data
+                .as_ref()
+                .is_some_and(|r| r.len() >= LARGE_RAW_META_DROP_BYTES)
+            {
+                opencode_ui::drop_off_ui(ev);
+            }
+            None
+        };
         Heard::Event(StreamEvent {
             ty: ty.to_owned(),
             data,
             raw_progress: None,
-            prepared_tool: Some(ev),
+            prepared_tool,
             done,
             notice: Cell::default(),
             sound: Cell::default(),
@@ -236,8 +302,8 @@ impl Heard {
                     )
                     .saturating_add(
                         e.prepared_tool
-                            .as_ref()
-                            .map_or(0, |ev| PreparedToolEvent::heap_bytes_dedup(ev, seen)),
+                            .as_deref()
+                            .map_or(0, |ev| ev.heap_bytes_dedup(seen)),
                     )
                     .saturating_add(
                         e.done

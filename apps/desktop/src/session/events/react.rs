@@ -184,10 +184,12 @@ impl App {
                 crate::plugin_host::server_event(self, ty, &full_arc);
                 crate::plugin_host::drop_arc_value_off_ui(full_arc);
             }
-        } else if let Some(prepared) = e.prepared_tool.as_ref() {
+        } else if let Some(prepared) = e.prepared_tool.as_deref() {
             let is_fixture = matches!(rune::Tracked::untracked(&self.source), Source::Fixture);
-            if is_fixture || crate::plugin_host::listens_to(self, ty) {
-                let full_arc = Arc::new(prepared.materialize_full_data());
+            if (is_fixture || crate::plugin_host::wants_event_for_active_server(self, ty))
+                && let Some(full) = prepared.materialize_full_data()
+            {
+                let full_arc = Arc::new(full);
                 if is_fixture {
                     self.fixture_run.served.record(ty, &full_arc);
                 }

@@ -12,7 +12,7 @@ use crate::{App, Route, attachments, fork, permission, reconnect, status_toast, 
 
 mod batch;
 
-pub(crate) use batch::{backlog_bytes, has_backlog, poll, poll_background, reset_stream_slice};
+pub(crate) use batch::{backlog_bytes, begin_frame_slice, has_backlog, poll, poll_background, stream_slice_exhausted};
 
 fn react_heard(s: &mut App, h: &crate::events::Heard, motion_wanted: bool, need_heard_check: &mut bool, tx: &mut Tx) -> bool {
     let mut changed = false;

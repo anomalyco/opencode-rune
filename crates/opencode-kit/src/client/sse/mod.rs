@@ -36,22 +36,27 @@ pub(super) const LINE_SHRINK_TRIGGER: usize = 64 * 1024;
 /// Retained floor after shrinking an oversized line/frame buffer (`8 KiB` hysteresis).
 pub(super) const LINE_SHRINK_FLOOR: usize = 8 * 1024;
 
-/// Bounded per-stream `(call_id -> tool_name)` cache so `session.tool.called` / `success` / `failed`
-/// frames that omit `"name"` (named earlier by `session.tool.input.started`) still know the exact
-/// tool name for `wire_scan` / `calls_scan` on the SSE worker thread.
+/// Bounded per-stream `(session_id, assistant_message_id, call_id) -> tool_name` cache so
+/// `session.tool.called` / `success` / `failed` frames that omit `"name"` (named earlier by
+/// `session.tool.input.started`) know the exact tool name for `wire_scan` / `calls_scan` without
+/// cross-session `call_id` collisions on multiplexed server streams.
 const MAX_TOOL_NAME_CACHE: usize = 64;
 
 #[derive(Default)]
 struct ToolNameCache {
-    entries: VecDeque<(String, String)>,
+    entries: VecDeque<(String, String, String, String)>,
 }
 
 impl ToolNameCache {
-    fn insert(&mut self, id: &str, name: &str) {
-        if id.is_empty() || name.is_empty() {
+    fn insert(&mut self, sid: &str, mid: &str, id: &str, name: &str) {
+        if sid.is_empty() || mid.is_empty() || id.is_empty() || name.is_empty() {
             return;
         }
-        if let Some((_, existing)) = self.entries.iter_mut().find(|(k, _)| k == id) {
+        if let Some((_, _, _, existing)) = self
+            .entries
+            .iter_mut()
+            .find(|(s, m, k, _)| s == sid && m == mid && k == id)
+        {
             if existing != name {
                 existing.clear();
                 existing.push_str(name);
@@ -61,23 +66,31 @@ impl ToolNameCache {
         if self.entries.len() >= MAX_TOOL_NAME_CACHE {
             self.entries.pop_front();
         }
-        self.entries.push_back((id.to_owned(), name.to_owned()));
+        self.entries
+            .push_back((sid.to_owned(), mid.to_owned(), id.to_owned(), name.to_owned()));
     }
 
-    fn get(&self, id: &str) -> Option<&str> {
+    fn get(&self, sid: &str, mid: &str, id: &str) -> Option<&str> {
         self.entries
             .iter()
             .rev()
-            .find_map(|(k, v)| (k == id).then_some(v.as_str()))
+            .find_map(|(s, m, k, v)| (s == sid && m == mid && k == id).then_some(v.as_str()))
     }
 
-    fn take(&mut self, id: &str) -> Option<String> {
-        let pos = self.entries.iter().rposition(|(k, _)| k == id)?;
-        self.entries.remove(pos).map(|(_, v)| v)
+    fn take(&mut self, sid: &str, mid: &str, id: &str) -> Option<String> {
+        let pos = self
+            .entries
+            .iter()
+            .rposition(|(s, m, k, _)| s == sid && m == mid && k == id)?;
+        self.entries.remove(pos).map(|(_, _, _, v)| v)
     }
 
-    fn remove(&mut self, id: &str) {
-        if let Some(pos) = self.entries.iter().rposition(|(k, _)| k == id) {
+    fn remove(&mut self, sid: &str, mid: &str, id: &str) {
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .rposition(|(s, m, k, _)| s == sid && m == mid && k == id)
+        {
             self.entries.remove(pos);
         }
     }
@@ -312,20 +325,15 @@ fn prepare_tool_event(te: BorrowedToolEvent<'_>, tool_names: &mut ToolNameCache)
     let payload = match te.kind {
         ToolEventKind::Called => {
             let known = if let Some(n) = te.name.as_deref().filter(|s| !s.is_empty()) {
-                tool_names.insert(&te.id, n);
+                tool_names.insert(&te.session_id, &te.assistant_message_id, &te.id, n);
                 Some(n)
             } else {
-                tool_names.get(&te.id)
+                tool_names.get(&te.session_id, &te.assistant_message_id, &te.id)
             };
-            PreparedToolPayload::Called(PreparedToolCalled::build(
-                wire_name,
-                known,
-                te.raw_input,
-                te.executed,
-            ))
+            PreparedToolPayload::Called(PreparedToolCalled::build(wire_name, known, te.raw_input))
         }
         ToolEventKind::Success | ToolEventKind::Failed => {
-            let cached = tool_names.take(&te.id);
+            let cached = tool_names.take(&te.session_id, &te.assistant_message_id, &te.id);
             let known = te
                 .name
                 .as_deref()
@@ -335,19 +343,19 @@ fn prepare_tool_event(te: BorrowedToolEvent<'_>, tool_names: &mut ToolNameCache)
                 te.kind == ToolEventKind::Success,
                 wire_name,
                 known,
-                te.raw_input,
                 te.raw_metadata,
                 te.raw_content,
                 te.raw_error,
-                te.executed,
             ))
         }
     };
+    let clean_raw = crate::json::sanitize_str(te.raw_data);
     Incoming::ToolEvent(Arc::new(PreparedToolEvent {
         session_id: te.session_id.into_owned(),
         assistant_message_id: te.assistant_message_id.into_owned(),
         id: te.id.into_owned(),
         location: te.location.map(owned_location),
+        raw_data: Some(Arc::from(clean_raw.as_ref())),
         payload,
     }))
 }
@@ -377,13 +385,22 @@ fn parse_payload_borrowed<'a>(
     if let Some(Incoming::Event { ty, data }) = &ev {
         match ty.as_str() {
             "session.tool.input.started" | "session.tool.called" => {
-                if let (Some(id), Some(name)) = (data["id"].as_str(), data["name"].as_str()) {
-                    tool_names.insert(id, name);
+                if let (Some(sid), Some(mid), Some(id), Some(name)) = (
+                    data["sessionID"].as_str(),
+                    data["assistantMessageID"].as_str(),
+                    data["id"].as_str(),
+                    data["name"].as_str(),
+                ) {
+                    tool_names.insert(sid, mid, id, name);
                 }
             }
             "session.tool.success" | "session.tool.failed" => {
-                if let Some(id) = data["id"].as_str() {
-                    tool_names.remove(id);
+                if let (Some(sid), Some(mid), Some(id)) = (
+                    data["sessionID"].as_str(),
+                    data["assistantMessageID"].as_str(),
+                    data["id"].as_str(),
+                ) {
+                    tool_names.remove(sid, mid, id);
                 }
             }
             _ => {}
