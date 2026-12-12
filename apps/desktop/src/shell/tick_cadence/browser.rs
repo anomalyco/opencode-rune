@@ -36,7 +36,6 @@ pub(super) fn is_active(s: &App, now_clock: f64) -> bool {
         || !b.preview_bindings.is_empty()
         || host.has_preview_fetches()
         || !matches!(b.overlay.state, crate::surfaces::browser::comment::Overlay::Idle)
-        || !b.overlay.describe.is_idle()
         || !b.active_app_reviews.borrow().is_empty()
         || !matches!(b.visibility.slide, crate::surfaces::browser::poll::CloseSlide::Idle)
     {

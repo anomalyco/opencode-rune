@@ -315,7 +315,7 @@ impl SwitcherHost for App {
             let Some(conn) = parked_live_server(self, &key) else {
                 continue;
             };
-            let Some(home_stamp) = self.checkout.with_parked_nav(&key, |link, ..| link.home_data_stamp()) else {
+            let Some(home_stamp) = self.checkout.with_parked_nav(&key, |link, _, _, _, _| link.home_data_stamp()) else {
                 continue;
             };
             let tag = (count >= 2 && !crate::servers::runtime::is_local_sidecar(&key))
@@ -353,8 +353,8 @@ impl SwitcherHost for App {
             } else {
                 let Some((known, indexed, projects)) = self
                     .checkout
-                    .with_parked_nav(&key, |link, ..| {
-                        link.with_nav_data(|projects, sessions, recent_page, ..| {
+                    .with_parked_nav(&key, |link, _, _, _, _| {
+                        link.with_nav_data(|projects, sessions, recent_page, _, _, _, _, _| {
                             let known: Arc<[SessionInfo]> = Arc::from(
                                 sessions.iter().filter(|i| i.parent.is_none()).cloned().collect::<Vec<_>>(),
                             );
