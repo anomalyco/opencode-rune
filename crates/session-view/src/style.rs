@@ -228,11 +228,13 @@ pub(crate) fn reasoning_in_row<S: TimelineHost>(s: &S, p: &Pal, key: &str, row_k
     if has_details {
         head = head.fill(p.bg_base);
     }
+    let mut head_anchor = None;
     if open || closing {
         let soft = rune::Shadow { y: 10.0, blur: 20.0, color: p.bg_base, ..Default::default() };
         head = head.sticky_top(sticky).stuck_shadow(soft);
+        (head_anchor, head) = crate::recall::track_sticky_header(&hold, sticky, head);
     }
-    let mut c = col().w_full().child(head);
+    let mut c = col().w_full().children(head_anchor).child(head);
     if open || closing {
         c = c.child(reasoning_body::<S>(p, key, default_open, fold_row, hold, hint, parts, stream_meta, closing, fade, 0.0));
     }

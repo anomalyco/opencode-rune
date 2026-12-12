@@ -1,14 +1,17 @@
 // Enforces structural motion and disclosure invariants across `crates/session-view/src/`:
-//   1. Collapse `.h(0.0)` wrapper containers (such as `body-wrap`, `steps-box`, `summary-box`, or
-//      any `el()` binding that sets `.h(0.0)` and wraps `.child(`) must use `col()` so `.h(0.0)`
-//      acts on the main axis rather than cross-stretching children on Frame 0.
+//   1. Collapse `.h(0.0)` wrapper containers (including `body-wrap`, `steps-box`, `summary-box`,
+//      conditional `if open { held } else { held.h(0.0) }.child(...)`, or any `el()` binding that
+//      sets `.h(0.0)` and wraps `.child(`) must use `col()` so `.h(0.0)` acts on the main axis
+//      rather than cross-stretching children on Frame 0.
 //   2. Animated `.growth(...)` (excluding `GrowthSpec::default()`) paired with `.virtual_rows(`
-//      must also call `.whole_rows()` so inner virtualization matches integer-point row stacking.
+//      in the same enclosing function must also call `.whole_rows()` so virtualization matches
+//      integer-point row stacking.
 //   3. `Drum::new(` inside `reasoning_in_row` must set `.pad_y(TRIGGER_INSET)` (or `.pad_y(6.0)`)
 //      so its vertical fade window fits flush inside 28 pt disclosure triggers, and disclosure
 //      header bindings (`head` / `trigger`) must not apply negative `.mt(-...)`.
-//   4. Every `.sticky_top(` in `crates/session-view/src/` must carry an opaque `.fill(` on the
-//      same chain or preceding assignment of that binding (opt out with `// motion-check: spacer`).
+//   4. Every `.sticky_top(` in `crates/session-view/src/` must carry an opaque `.fill(` (rejecting
+//      `TRANSPARENT` / `.alpha(0.0)` / zero-alpha constructors) on the same chain or preceding
+//      assignment of that binding (opt out with `// motion-check: spacer`).
 //
 // Add `// motion-check: ok` on the flagged line (or immediately above it) to opt out intentionally.
 // Runs on Bun or Node >= 18. Usage: node scripts/guardrails/motion-check.mjs
@@ -102,7 +105,54 @@ function extractFnBody(cleanSrc, fnName) {
   return { body: bal.content, start: openBrace + 1, end: bal.endIdx - 1 };
 }
 
-const QUICK_RE = /\.h\s*\(\s*0|body-wrap|\.virtual_rows\s*\(|Drum::new|\.mt\s*\(\s*-|\.sticky_top\s*\(/;
+// Finds the enclosing `fn` body span `{ start, end }` containing `pos` (with no arbitrary char cap).
+function findEnclosingFnScope(cleanSrc, pos) {
+  const fnRe = /\bfn\s+[A-Za-z_][A-Za-z0-9_]*\b/g;
+  let best = null;
+  let m;
+  while ((m = fnRe.exec(cleanSrc)) !== null) {
+    if (m.index > pos) break;
+    // Skip past parameter list / return type / where clause to the function's opening `{`.
+    let i = m.index + m[0].length;
+    let dp = 0, da = 0;
+    while (i < cleanSrc.length) {
+      const c = cleanSrc[i];
+      if (c === "(") dp++;
+      else if (c === ")") dp = Math.max(0, dp - 1);
+      else if (c === "<") da++;
+      else if (c === ">" && cleanSrc[i - 1] !== "-" && cleanSrc[i - 1] !== "=") da = Math.max(0, da - 1);
+      else if (dp === 0 && da === 0 && (c === "{" || c === ";")) break;
+      i++;
+    }
+    if (cleanSrc[i] !== "{") continue;
+    const bal = extractBalanced(cleanSrc, i, "{", "}");
+    if (bal && pos >= i + 1 && pos < bal.endIdx) {
+      best = { start: i + 1, end: bal.endIdx - 1 };
+    }
+  }
+  return best ?? { start: 0, end: cleanSrc.length };
+}
+
+// Returns true iff `text` contains at least one `.fill(...)` call with a non-transparent argument.
+function hasOpaqueFill(text) {
+  const fillRe = /\.fill\s*\(/g;
+  let m;
+  while ((m = fillRe.exec(text)) !== null) {
+    const openParen = text.indexOf("(", m.index);
+    const bal = openParen === -1 ? null : extractBalanced(text, openParen, "(", ")");
+    if (!bal) continue;
+    const arg = bal.content.trim();
+    if (!arg) continue;
+    const isTransparent =
+      /\btransparent\b/i.test(arg) ||
+      /\.alpha\s*\(\s*0(?:\.0*)?(?:_?f32)?\s*\)/.test(arg) ||
+      /\b(?:rgba|srgba|hsla|oklcha|Color::new)\s*\([^)]*,\s*0(?:\.0*)?(?:_?f32)?\s*\)/i.test(arg);
+    if (!isTransparent) return true;
+  }
+  return false;
+}
+
+const QUICK_RE = /\.h\s*\(\s*0|body-wrap|steps-box|summary-box|\.virtual_rows\s*\(|Drum::new|\.mt\s*\(\s*-|\.sticky_top\s*\(/;
 const files = gitLsFiles(root, "crates/session-view/src/*.rs", "crates/session-view/src/**/*.rs");
 const violations = [];
 
@@ -123,24 +173,28 @@ for (const rel of files) {
       const lineNum = lineAt(m.index);
       if (escapeOk(rawLines, lineNum)) continue;
       const stmt = extractStmt(clean, m.index);
-      const hasChild = /\.child(?:ren)?\s*\(/.test(stmt.text);
+      const afterInStmt = clean.slice(m.index, stmt.end);
+      const hasChildAfter = /\.child(?:ren)?\s*\(/.test(afterInStmt);
       const usesEl = /\bel\s*\(\s*\)/.test(stmt.text);
-      if (usesEl && hasChild) {
+      if (usesEl && hasChildAfter) {
         violations.push(
           `${rel}:${lineNum}: collapse \`.h(0.0)\` wrapper uses \`el()\` instead of \`col()\` (cross-stretches children on Frame 0)`
         );
         continue;
       }
-      // Also catch multi-statement wrappers (`let wrap = el()...; let wrap = if closing { wrap.h(0.0) } ...; wrap.child(...)`).
+      // Also catch multi-statement and conditional wrappers
+      // (`let held = el()...; out = out.child(if open { held } else { held.h(0.0) }.child(summary));`).
       const recvMatch = clean.slice(Math.max(0, m.index - 40), m.index).match(/\b([a-z_][a-z0-9_]*)\s*$/);
       if (recvMatch) {
         const varName = recvMatch[1];
-        const winStart = Math.max(0, m.index - 400);
-        const winEnd = Math.min(clean.length, m.index + 300);
-        const before = clean.slice(winStart, m.index);
-        const after = clean.slice(m.index, winEnd);
+        const fnScope = findEnclosingFnScope(clean, m.index);
+        const before = clean.slice(fnScope.start, m.index);
+        const after = clean.slice(m.index, Math.min(fnScope.end, m.index + 400));
         const initEl = new RegExp(`\\blet\\s+(?:mut\\s+)?${varName}\\s*=\\s*el\\s*\\(\\s*\\)`).test(before);
-        const wrapsChild = new RegExp(`\\b${varName}\\s*\\.child(?:ren)?\\s*\\(`).test(after) || hasChild;
+        const wrapsChild =
+          hasChildAfter ||
+          new RegExp(`\\b${varName}\\s*\\.child(?:ren)?\\s*\\(`).test(after) ||
+          /^\s*\.\s*h\s*\([^)]*\)\s*\}\s*\.child(?:ren)?\s*\(/.test(after);
         if (initEl && wrapsChild) {
           violations.push(
             `${rel}:${lineNum}: collapse \`.h(0.0)\` wrapper \`${varName}\` initialized with \`el()\` instead of \`col()\``
@@ -148,24 +202,23 @@ for (const rel of files) {
         }
       }
     }
-    // Directly guard `body-wrap` key anywhere in session-view.
-    const bwRe = /\bel\s*\(\s*\)\s*\.key\s*\(\s*"body-wrap"\s*\)/g;
+    // Directly guard named collapse wrapper keys anywhere in session-view.
+    const bwRe = /\bel\s*\(\s*\)\s*\.key\s*\(\s*"(body-wrap|steps-box|summary-box)"\s*\)/g;
     while ((m = bwRe.exec(clean)) !== null) {
       const lineNum = lineAt(m.index);
       if (!escapeOk(rawLines, lineNum)) {
-        violations.push(`${rel}:${lineNum}: \`body-wrap\` container must use \`col()\`, not \`el()\``);
+        violations.push(`${rel}:${lineNum}: \`${m[1]}\` container must use \`col()\`, not \`el()\``);
       }
     }
   }
 
-  // Rule 2: Animated `.growth(...)` + `.virtual_rows(` must chain `.whole_rows()`.
+  // Rule 2: Animated `.growth(...)` + `.virtual_rows(` in the same function must chain `.whole_rows()`.
   {
     const vrRe = /\.virtual_rows\s*\(/g;
     let m;
     while ((m = vrRe.exec(clean)) !== null) {
       const lineNum = lineAt(m.index);
       if (escapeOk(rawLines, lineNum)) continue;
-      // Inspect the fluent statement and up to ~1200 chars back in the same function for `.growth(` on the same chain/binding.
       const stmt = extractStmt(clean, m.index);
       const growthRe = /\.growth\s*\(/g;
       let gm;
@@ -184,15 +237,17 @@ for (const rel of files) {
         if (/\.whole_rows\s*\(\s*\)/.test(text)) hasWhole = true;
       };
       inspectText(stmt.text);
-      // If `virtual_rows` is called on a previously assigned variable (`stack = stack...virtual_rows(...)`), check its declaration window.
-      if (!animatedGrowth) {
-        const prefix = clean.slice(Math.max(0, stmt.start - 1800), stmt.start);
+      // If `virtual_rows` is called on a previously assigned variable (`stack = stack...virtual_rows(...)`),
+      // inspect all declarations/assignments to that binding across the full enclosing function scope.
+      if (!animatedGrowth || !hasWhole) {
         const target = stmt.text.trim().match(/^(?:let\s+(?:mut\s+)?\w+\s*=\s*)?(?:(\w+)\s*=\s*)?(\w+)\s*\./);
         const varName = target?.[2];
         if (varName && varName !== "col" && varName !== "el" && varName !== "row") {
-          const declRe = new RegExp(`\\blet\\s+(?:mut\\s+)?${varName}\\b[\\s\\S]*?;`, "g");
+          const fnScope = findEnclosingFnScope(clean, m.index);
+          const prefix = clean.slice(fnScope.start, stmt.start);
+          const bindRe = new RegExp(`(?:\\blet\\s+(?:mut\\s+)?|\\b)${varName}\\s*=[^=][\\s\\S]*?;`, "g");
           let dm;
-          while ((dm = declRe.exec(prefix)) !== null) {
+          while ((dm = bindRe.exec(prefix)) !== null) {
             inspectText(dm[0]);
           }
         }
@@ -245,19 +300,30 @@ for (const rel of files) {
       const lineNum = lineAt(m.index);
       if (escapeOk(rawLines, lineNum, "// motion-check: spacer")) continue;
       const stmt = extractStmt(clean, m.index);
-      let hasFill = /\.fill\s*\(/.test(stmt.text);
-      if (!hasFill) {
+      let opaqueFill = hasOpaqueFill(stmt.text);
+      if (!opaqueFill) {
         const assignMatch = stmt.text.trim().match(/^([a-z_][a-z0-9_]*)\s*=\s*\1\b/);
         if (assignMatch) {
           const varName = assignMatch[1];
-          const lookback = clean.slice(Math.max(0, stmt.start - 500), stmt.start);
-          const declIdx = lookback.lastIndexOf(`let mut ${varName}`);
-          const scope = declIdx >= 0 ? lookback.slice(declIdx) : lookback;
-          hasFill = new RegExp(`\\b${varName}\\b[\\s\\S]*?\\.fill\\s*\\(`).test(scope)
-            || new RegExp(`let\\s+mut\\s+${varName}\\s*=[^;]*\\.fill\\s*\\(`).test(scope);
+          const fnScope = findEnclosingFnScope(clean, m.index);
+          const lookback = clean.slice(fnScope.start, stmt.start);
+          const declRe = new RegExp(`\\blet\\s+(?:mut\\s+)?${varName}\\b`, "g");
+          let lastDecl = -1;
+          let dm;
+          while ((dm = declRe.exec(lookback)) !== null) lastDecl = dm.index;
+          const scope = lastDecl >= 0 ? lookback.slice(lastDecl) : lookback;
+          // Only inspect statements targeting `varName` (declaration or reassignment).
+          const varStmtRe = new RegExp(`(?:\\blet\\s+(?:mut\\s+)?|\\b)${varName}\\s*=[^=][\\s\\S]*?;`, "g");
+          let vm;
+          while ((vm = varStmtRe.exec(scope)) !== null) {
+            if (hasOpaqueFill(vm[0])) {
+              opaqueFill = true;
+              break;
+            }
+          }
         }
       }
-      if (!hasFill) {
+      if (!opaqueFill) {
         violations.push(
           `${rel}:${lineNum}: \`.sticky_top(\` without an opaque \`.fill(\` (add \`.fill(p.bg_base)\` or \`// motion-check: spacer\`)`
         );

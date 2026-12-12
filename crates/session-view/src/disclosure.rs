@@ -461,11 +461,11 @@ fn sticky_header(row: &str, header: &str) -> bool {
     header != row && header.contains('/')
 }
 
-/// Whether `header` is a sticky header inside `row` whose top is genuinely stuck above the
-/// viewport's sticky top line, so pinned-end closes should hold it via `keep_on_screen`.
+/// Whether `header` is a sticky header inside `row` that was genuinely stuck at its
+/// `sticky_top` inset on the last drawn frame, so pinned-end closes should hold it.
 fn sticky_header_stuck<S: TimelineHost>(s: &S, row: &str, header: &str) -> bool {
     sticky_header(row, header)
-        && s.active_session_id().is_some_and(|id| s.ends().recall.marks(id).is_row_past_sticky_top(row))
+        && s.active_session_id().is_some_and(|id| s.ends().recall.marks(id).is_header_stuck(header))
 }
 
 /// Whether closing an open fold `row` at the timeline's pinned end would sweep rows above it by

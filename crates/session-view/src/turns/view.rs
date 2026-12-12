@@ -125,8 +125,10 @@ pub fn group<S: TimelineHost>(
     let files = (open || shutting)
         && steps.iter().any(|st| file_tool(st) || matches!(st, Step::Change { msg, file, .. } if crate::tools::script::is_expandable(s, session, msg, file)));
     let open_thought = (open || shutting) && has_open_thought(s, steps);
+    let mut trigger_anchor = None;
     if open || shutting {
-        trigger = trigger.fill(p.bg_base).sticky_top(crate::style::sticky_top());
+        let sticky = crate::style::sticky_top();
+        trigger = trigger.fill(p.bg_base).sticky_top(sticky);
         trigger = if files || open_thought {
             // A solid strip under the label, which a stuck file or thought header meets; the soft
             // edge would wash over that header. Without files, stop at a nested thought trigger's
@@ -138,6 +140,9 @@ pub fn group<S: TimelineHost>(
             // shutting from there they slide away under it.
             trigger.stuck_shadow(rune::Shadow { y: 10.0, blur: 20.0, color: p.bg_base, ..Default::default() })
         };
+        let (anc, tracked) = s.ends().recall.marks(session).sticky_header(&format!("{key}/trigger"), sticky, trigger);
+        trigger_anchor = Some(anc);
+        trigger = tracked;
     }
     trigger = match named {
         Some(a) => trigger.child(activity_words(s, p, session, key, &a, live)),
@@ -146,7 +151,7 @@ pub fn group<S: TimelineHost>(
     // The arrow shows while the pointer is over the label, and always while open.
     let a = el().key("arrow").w(16.0).h(24.0).ml(2.0).center().child(arrow(p, open));
     trigger = trigger.child(if open || crate::style::hover_none() { a } else { a.group_opacity(0.0, 1.0) });
-    let mut c = col().w_full().min_w(0.0).child(trigger);
+    let mut c = col().w_full().min_w(0.0).children(trigger_anchor).child(trigger);
     if open || shutting {
         // A file header in the steps sticks under the label and the gap under it.
         let top = crate::style::sticky_top();
@@ -220,12 +225,14 @@ pub fn group<S: TimelineHost>(
         let version = (key, &*keys, flat, flatten, media_ver, diagram_ver, script_file_ver);
         let (count, session, p, group_key) = (items.len(), session.to_owned(), *p, key.to_owned());
         let (row_keys, span, step_keys) = (keys.clone(), turn, keys.clone());
+        let group_marks = s.ends().recall.marks(&session);
         let list = col().key("rows").w_full().transition(rune::Transition::none()).whole_rows().growth(rune::GrowthSpec { spring: fold, edge });
         let list = if settling_tail { list.instant_changes() } else { list };
         let list = list
             .virtual_rows(count, 36.0, move |_: &S, j| row_keys[j].clone().into(), move |s: &S, j| {
                 // Rows build after the group's row returns, maybe beside another timeline's.
                 crate::style::set_sticky_top(top);
+                let _marks = crate::recall::enter(std::rc::Rc::clone(&group_marks));
                 let (i, n) = items[j];
                 let (built, closing) = s.with_transcript(&session, |t| {
                     let messages = t.messages.get(span.clone())?;
