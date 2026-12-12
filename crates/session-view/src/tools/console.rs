@@ -122,8 +122,10 @@ fn console_shell(p: &Pal, stack: El) -> El {
     // A terminal reads left to right in any window; its Copy buttons stay at its right.
     // `border: 0.5px solid border-base` (`message-part.css:806`) takes its device pixel in layout, as
     // Chromium's does, so the sections' fills never round onto it at a fractional offset.
+    // Axis-aligned `clip_soft(0.0)` + pinned leaf border keeps timeline consoles off ancestor
+    // `clip_corners` (`Kind::Layer` slices that veto `PoseOnly`), while top/bottom sections round
+    // themselves concentrically to `RADIUS - ring` (matching `tools/files.rs:stacked_section`).
     let ring = crate::scroller::border_width(RING);
-    let inner = (RADIUS - ring).max(0.0);
     // `bash-scroll`: one region at most `MAX_H` tall scrolling command and output together, with
     // no scroll bar (`message-part.css:727-730,815-824`, `tool-renderer.tsx:1988`, `opencode#65785`):
     // click-focusable for keyboard scrolling (`tab_index(-1)`), not a Tab stop, and draws no ring.
@@ -133,8 +135,7 @@ fn console_shell(p: &Pal, stack: El) -> El {
             .max_h(MAX_H)
             .shrink()
             .min_h(0.0)
-            .corners([inner; 4])
-            .clip_corners([inner; 4])
+            .clip_soft(0.0)
             .focusable(true)
             .tab_index(-1)
             .no_focus_ring()
@@ -147,13 +148,21 @@ fn console_shell(p: &Pal, stack: El) -> El {
         .dir(rune::Direction::Ltr)
         .w_full()
         .max_h(MAX_H + 2.0 * ring)
+        .padding(ring)
         .radius(RADIUS)
-        .border(RING, p.border)
-        .border_layout()
         .fill(p.bg_base)
+        .clip_soft(0.0)
         .hover_group_focus()
         .hover_motion(crate::style::HOVER_FADE, crate::style::HOVER_FADE)
         .child(viewport)
+        .child(
+            el().key("border")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .radius(RADIUS)
+                .border(RING, p.border)
+                .inert()
+                .a11y_hidden(),
+        )
 }
 
 const HIGHLIGHT_CACHE_CAP: usize = 4;
@@ -307,24 +316,32 @@ fn highlighted_code<S: TimelineHost>(p: &Pal, raw: &str, lang: &'static str, lim
     text(raw.to_owned()).font(TOOL_CODE).color(p.text).spans(spans).wrap_anywhere()
 }
 
+fn section_corners(first: bool, last: bool) -> [f32; 4] {
+    let inner = (RADIUS - crate::scroller::border_width(RING)).max(0.0);
+    let top = if first { inner } else { 0.0 };
+    let bot = if last { inner } else { 0.0 };
+    [top, top, bot, bot]
+}
+
 /// Desktop's console card (`ConsoleOutput`, `message-part.css:801-918`): the command over its
 /// result, each with a copy button, scrolling together inside one region capped at [`MAX_H`]
 /// (`bash-scroll`, no scroll bar). The ring stays whole round all four corners, the scroll
 /// viewport clipped concentrically inside it.
 pub fn console<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, command: Option<&str>, out: &str) -> El {
+    let has_out = !out.is_empty();
     let mut stack = col().key("bash-body").w_full();
     if let Some(cmd) = command {
         let words = text(cmd.to_owned()).font(TOOL_CODE).color(p.text).wrap_anywhere();
         let (sess, cid) = (session.to_owned(), id.to_owned());
         let copy = move |s: &mut S| with_call(s, &sess, &cid, |c| c.summary().command().unwrap_or("").to_owned());
-        stack = stack.child(section(s, p, id, Part { name: "command", fill: p.bg_base, label: opencode_i18n::t!("ui.message.copy"), rule: false }, words, copy));
+        stack = stack.child(section(s, p, id, Part { name: "command", fill: p.bg_base, label: opencode_i18n::t!("ui.message.copy"), rule: false, corners: section_corners(true, !has_out) }, words, copy));
     }
-    if !out.is_empty() {
+    if has_out {
         // A line break that ends the output opens no empty line, as in a `pre`.
         let words = output_view::<S>(p, session, id, out, true);
         let (sess, cid) = (session.to_owned(), id.to_owned());
         let copy = move |s: &mut S| with_call(s, &sess, &cid, |c| super::plain::clean(&current_output(s, &c)).into_owned());
-        stack = stack.child(section(s, p, id, Part { name: "result", fill: p.layer1, label: opencode_i18n::t!("ui.message.copyOutput"), rule: command.is_some() }, words, copy));
+        stack = stack.child(section(s, p, id, Part { name: "result", fill: p.layer1, label: opencode_i18n::t!("ui.message.copyOutput"), rule: command.is_some(), corners: section_corners(command.is_none(), true) }, words, copy));
     }
     console_shell(p, stack)
 }
@@ -347,7 +364,7 @@ pub(crate) fn script_console<S: TimelineHost>(
     let mut stack = col().key("bash-body").w_full();
     if let Some(src) = code {
         let words = highlighted_code::<S>(p, src, "js", src.len());
-        stack = stack.child(section(s, p, notice_id, Part { name: "code", fill: p.bg_base, label: opencode_i18n::t!("ui.tool.execute.copyCode"), rule: false }, words, copy_code));
+        stack = stack.child(section(s, p, notice_id, Part { name: "code", fill: p.bg_base, label: opencode_i18n::t!("ui.tool.execute.copyCode"), rule: false, corners: section_corners(true, result.is_none()) }, words, copy_code));
     }
     if let Some((raw, is_error)) = result {
         let (fill, label, words) = if is_error {
@@ -367,7 +384,7 @@ pub(crate) fn script_console<S: TimelineHost>(
             };
             (p.layer1, opencode_i18n::t!("ui.tool.execute.copyOutput"), w)
         };
-        stack = stack.child(section(s, p, notice_id, Part { name: "result", fill, label, rule: code.is_some() }, words, copy_result));
+        stack = stack.child(section(s, p, notice_id, Part { name: "result", fill, label, rule: code.is_some(), corners: section_corners(code.is_none(), true) }, words, copy_result));
     }
     console_shell(p, stack)
 }
@@ -456,6 +473,7 @@ struct Part {
     label: &'static str,
     /// A hairline over it, as it follows the command.
     rule: bool,
+    corners: [f32; 4],
 }
 
 /// One section of the console: its text on its fill, 12 pt in from each edge, and its copy
@@ -482,7 +500,7 @@ fn section<S: TimelineHost>(
     // `border-block-start: 0.5px` (`message-part.css:901`) takes one snapped device pixel above
     // `bash-pre`'s 10×12 pt padding (`timeline-next.css:745`, `opencode#67341`).
     let inset = col().key("text").w_full().pt(PAD_Y + rule_h).px(PAD_X).pb(PAD_Y).child(readable(p, words).w_full());
-    let mut sec = col().key(part.name).w_full().fill(fill).child(inset).child(holder);
+    let mut sec = col().key(part.name).w_full().fill(fill).corners(part.corners).child(inset).child(holder);
     // `border-block-start: 0.5px solid border-base` (`message-part.css:901`): one whole device
     // pixel, drawn after the copy button's backdrop, which stops below it.
     if part.rule {

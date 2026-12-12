@@ -213,12 +213,13 @@ pub fn overlay<S: TimelineHost>(s: &S, p: &Pal, cx: &Cx<S>) -> Vec<El> {
 
     let (code_max_h, out_max_h) = zone_height_budget(max_dialog_h, hairline, code_natural, second_natural);
 
-    // The clip goes on a child: on the card it would clip the card's own shadow too.
+    // Axis-aligned `clip_soft(0.0)` avoids ancestor `clip_rounded` (`Kind::Layer` slices over
+    // the inner scrollports) while the header and bottom zone round their own outer leaf corners.
     let mut body = col()
         .w_full()
         .shrink()
         .min_h(0.0)
-        .clip_rounded(RADIUS)
+        .clip_soft(0.0)
         .child(build_header(p, &sp, &d, close))
         .child(el().key("head-rule").w_full().h(hairline).fill(p.border))
         .child(zone(
@@ -230,6 +231,7 @@ pub fn overlay<S: TimelineHost>(s: &S, p: &Pal, cx: &Cx<S>) -> Vec<El> {
                 id: &d.id, part: "code", region_label: opencode_i18n::t!("ui.tool.execute.code"),
                 copy_text: &d.code, copy_label: opencode_i18n::t!("ui.tool.execute.copyCode"),
                 lead_glyph: None, is_error: false,
+                bottom_radius: if second_natural.is_none() { RADIUS } else { 0.0 },
             },
             if d.code.len() <= MAX_SYNTAX_BYTES {
                 ZoneContent::Syntax { raw: &d.code, lang: "js", limit: d.code.len() }
@@ -247,7 +249,7 @@ pub fn overlay<S: TimelineHost>(s: &S, p: &Pal, cx: &Cx<S>) -> Vec<El> {
                 dialog_w: w, max_h: out_max_h, natural_h: nat_h, gutter_w, hairline,
                 id: &d.id, part: "error", region_label: opencode_i18n::t!("ui.tool.execute.error"),
                 copy_text: err, copy_label: opencode_i18n::t!("ui.toolErrorCard.copyError"),
-                lead_glyph: Some("!"), is_error: true,
+                lead_glyph: Some("!"), is_error: true, bottom_radius: RADIUS,
             },
             ZoneContent::Ink { raw: err, color: p.danger },
         ));
@@ -278,7 +280,7 @@ pub fn overlay<S: TimelineHost>(s: &S, p: &Pal, cx: &Cx<S>) -> Vec<El> {
                 dialog_w: w, max_h: out_max_h, natural_h: nat_h, gutter_w, hairline,
                 id: &d.id, part: "output", region_label: opencode_i18n::t!("ui.tool.execute.output"),
                 copy_text: shown_out, copy_label: opencode_i18n::t!("ui.tool.execute.copyOutput"),
-                lead_glyph: Some("→"), is_error: false,
+                lead_glyph: Some("→"), is_error: false, bottom_radius: RADIUS,
             },
             content,
         ));
@@ -326,6 +328,7 @@ fn build_header<S: TimelineHost>(p: &Pal, sp: &SheetPal, d: &Details, close: imp
 
     row()
         .key("header").w_full().h(HEADER_H).pl(12.0).pr(9.0).gap(8.0).center_y().fill(sp.gutter)
+        .corners([RADIUS, RADIUS, 0.0, 0.0])
         .child(text(opencode_i18n::t!("ui.tool.execute")).key("title").font(TITLE_FONT).color(p.text))
         .children(exception)
         .child(el().grow(1.0))
@@ -354,6 +357,7 @@ struct ZoneSpec<'a> {
     copy_label: &'static str,
     lead_glyph: Option<&'static str>,
     is_error: bool,
+    bottom_radius: f32,
 }
 
 struct OversizedZone {
@@ -392,7 +396,8 @@ fn zone<S: TimelineHost>(s: &S, p: &Pal, sp: &SheetPal, spec: ZoneSpec<'_>, cont
     let done = crate::copied::is_copied(s, &copy_key);
 
     let rail_underlay = el()
-        .key("rail-bg").pin(Some(0.0), Some(0.0), None, Some(0.0)).w(spec.gutter_w).fill(rail_bg).inert()
+        .key("rail-bg").pin(Some(0.0), Some(0.0), None, Some(0.0)).w(spec.gutter_w).fill(rail_bg)
+        .corners([0.0, 0.0, 0.0, spec.bottom_radius]).inert()
         .child(el().pin(None, Some(0.0), Some(0.0), Some(0.0)).w(spec.hairline).fill(rail_rule).inert());
 
     let (top_banner, scroll_body, viewport_max_h, overflows_x, allow_triple) = match content {
@@ -459,6 +464,7 @@ fn zone<S: TimelineHost>(s: &S, p: &Pal, sp: &SheetPal, spec: ZoneSpec<'_>, cont
 
     col()
         .key(spec.part).dir(Direction::Ltr).w_full().fill(band_bg)
+        .corners([0.0, 0.0, spec.bottom_radius, spec.bottom_radius])
         .hover_group_focus().hover_motion(HOVER_FADE, HOVER_FADE)
         .child(rail_underlay)
         .children(top_banner)
