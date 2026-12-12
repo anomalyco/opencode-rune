@@ -160,9 +160,9 @@ fn draw_group<S: TimelineHost>(
             // shutting from there they slide away under it.
             trigger.stuck_shadow(rune::Shadow { y: 10.0, blur: 20.0, color: p.bg_base, ..Default::default() })
         };
+        let spring = crate::disclosure::springing(s).then(|| crate::disclosure::fold(s.knobs()));
         let (anc, tracked) = with_key(format_args!("{key}/trigger"), |hk| {
-            let rising = s.expanded().opening_tail_skip(key).is_some_and(|skip| skip > 0);
-            s.ends().recall.marks(session).group_header::<S>(hk, sticky, trigger, rising, open)
+            s.ends().recall.marks(session).group_header(hk, sticky, trigger, p.bg_base, spring)
         });
         trigger_anchor = Some(anc);
         trigger = tracked;

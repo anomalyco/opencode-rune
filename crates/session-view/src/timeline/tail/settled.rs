@@ -23,7 +23,7 @@ pub fn settled_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, reply: Opti
     let sources = reply.filter(|_| sources && !interrupted).and_then(|i| sources_of(s, t, i));
     let items = reply.map_or_else(Vec::new, |i| reply_meta(s, t, i));
     let hover_id = t.messages[reply.unwrap_or(anchor)].id();
-    let sealing = s.working_state().sealed_footer(&t.session, hover_id);
+    let sealing = reply.and_then(|i| s.working_state().sealed_footer(&t.session, t.messages[i].id()));
     let button = reply.map(|i| copy_button(s, p, &t.session, t.messages[i].id(), sealing.is_none()));
     let wrapper = row()
         .key("reply-footer")

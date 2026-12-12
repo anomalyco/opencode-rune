@@ -200,12 +200,26 @@ impl SessionScope {
     }
 }
 
-fn clear_replaced(prev: Option<Disclosure>, key: &str) -> Effects<Effect> {
-    match prev {
-        Some(Disclosure::OpeningTail { session, .. }) => {
-            Effects::one(Effect::ClearTail { session, group: key.to_owned() })
-        }
-        _ => Effects::none(),
+fn clear_replaced(
+    prev: Option<Disclosure>,
+    scope: &SessionScope,
+    owner: Option<&str>,
+    key: &str,
+    drop_contact: bool,
+) -> Effects<Effect> {
+    let session = match prev {
+        Some(Disclosure::OpeningTail { session, .. } | Disclosure::SettlingTail { session, .. }) => Some(session),
+        _ if drop_contact || matches!(prev, Some(Disclosure::Shutting { .. })) => owner
+            .map(Arc::from)
+            .or_else(|| match scope.owner_of(key) {
+                Some(Owner::Single(sid)) => Some(Arc::from(sid.as_str())),
+                _ => None,
+            }),
+        _ => None,
+    };
+    match session {
+        Some(session) => Effects::one(Effect::ClearTail { session, group: key.to_owned(), drop_contact }),
+        None => Effects::none(),
     }
 }
 
@@ -219,45 +233,51 @@ pub(super) fn step_map(
 ) -> Effects<Effect> {
     match event {
         Event::Open => {
-            scope.note_key(owner, key, false);
             let prev = map.insert(key.to_owned(), Disclosure::Open);
+            let from_closed = matches!(prev, None | Some(Disclosure::Shut));
+            let fx = clear_replaced(prev.clone(), scope, owner, key, from_closed);
+            scope.note_key(owner, key, false);
             timers.on_replace(prev.as_ref().and_then(Disclosure::due), None);
-            clear_replaced(prev, key)
+            fx
         }
         Event::OpenTail { session, until, skip } => {
+            let sid: Arc<str> = Arc::from(session);
             scope.note_key(owner.or(Some(session)), key, false);
             let prev = map.insert(
                 key.to_owned(),
-                Disclosure::OpeningTail { session: Arc::from(session), until, skip },
+                Disclosure::OpeningTail { session: Arc::clone(&sid), until, skip },
             );
             timers.on_replace(prev.as_ref().and_then(Disclosure::due), Some(until));
-            let mut fx = clear_replaced(prev, key);
+            let mut fx = clear_replaced(prev, scope, Some(session), key, false);
+            fx.push(Effect::StartTail { session: sid, group: key.to_owned() });
             fx.push(Effect::WakeAt(until));
             fx
         }
         Event::Shut { default_open: true } => {
-            scope.note_key(owner, key, false);
             let prev = map.insert(key.to_owned(), Disclosure::Shut);
+            let fx = clear_replaced(prev.clone(), scope, owner, key, true);
+            scope.note_key(owner, key, false);
             timers.on_replace(prev.as_ref().and_then(Disclosure::due), None);
-            clear_replaced(prev, key)
+            fx
         }
         Event::Shut { default_open: false } | Event::Forget => {
             let prev = map.remove(key);
+            let fx = clear_replaced(prev.clone(), scope, owner, key, true);
             if prev.is_some() {
                 scope.note_key(owner, key, true);
                 timers.on_replace(prev.as_ref().and_then(Disclosure::due), None);
             }
-            clear_replaced(prev, key)
+            fx
         }
         Event::Fold { until, default_open } => {
             let skip = match map.get(key) {
                 Some(Disclosure::OpeningTail { skip, .. } | Disclosure::Shutting { skip, .. }) => *skip,
                 _ => 0,
             };
-            scope.note_key(owner, key, false);
             let prev = map.insert(key.to_owned(), Disclosure::Shutting { until, default_open, skip });
+            let mut fx = clear_replaced(prev.clone(), scope, owner, key, false);
+            scope.note_key(owner, key, false);
             timers.on_replace(prev.as_ref().and_then(Disclosure::due), Some(until));
-            let mut fx = clear_replaced(prev, key);
             fx.push(Effect::WakeAt(until));
             fx
         }
@@ -272,20 +292,29 @@ pub(super) fn step_map(
                         let (session, rise, skip) = (Arc::clone(session), until.to_bits(), *skip);
                         changed.push((k.clone(), false));
                         if skip > 0 {
-                            *d = Disclosure::SettlingTail { until: now + 1e-3 };
+                            *d = Disclosure::SettlingTail { session: Arc::clone(&session), until: now + 1e-3 };
                             effects.push(Effect::SettleTail { session, group: k.clone(), rise });
                         } else {
                             *d = Disclosure::Open;
-                            effects.push(Effect::ClearTail { session, group: k.clone() });
+                            effects.push(Effect::ClearTail { session, group: k.clone(), drop_contact: false });
                         }
                         true
                     }
-                    Disclosure::SettlingTail { until } if *until <= now + 1e-9 => {
+                    Disclosure::SettlingTail { session, until } if *until <= now + 1e-9 => {
+                        let session = Arc::clone(session);
                         *d = Disclosure::Open;
                         changed.push((k.clone(), false));
+                        effects.push(Effect::ClearTail { session, group: k.clone(), drop_contact: false });
                         true
                     }
                     Disclosure::Shutting { until, default_open, .. } if *until <= now + 1e-9 => {
+                        if let Some(Owner::Single(sid)) = scope.owner_of(k) {
+                            effects.push(Effect::ClearTail {
+                                session: Arc::from(sid.as_str()),
+                                group: k.clone(),
+                                drop_contact: true,
+                            });
+                        }
                         changed.push((k.clone(), !*default_open));
                         if *default_open {
                             *d = Disclosure::Shut;

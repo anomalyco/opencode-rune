@@ -142,16 +142,26 @@ impl Fades {
     }
 }
 
-/// One element's fade: its opacity track and where it stands.
+static NEXT_FADE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// One element's fade: its unique source identity, opacity track, and where it stands.
 pub struct Fade {
+    id: std::num::NonZeroU64,
     opacity: Live<f32>,
     state: RefCell<State>,
 }
 
 impl Default for Fade {
     fn default() -> Self {
-        Self { opacity: Live::new(0.0), state: RefCell::default() }
+        let raw = NEXT_FADE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let id = std::num::NonZeroU64::new(raw).unwrap_or(std::num::NonZeroU64::MIN);
+        Self { id, opacity: Live::new(0.0), state: RefCell::default() }
     }
+}
+
+impl Fade {
+    #[inline]
+    pub fn id(&self) -> std::num::NonZeroU64 { self.id }
 }
 
 /// Where a fade stands, for the lane `key` names (`"{session}\0{run_key}"`).

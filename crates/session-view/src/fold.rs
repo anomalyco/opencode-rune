@@ -450,7 +450,7 @@ fn fade_scrim<S: TimelineHost>(
 /// A prompt's words, folded with the toggle under them when they run past [`OVER`] lines.
 /// `quotes`: the bubble holds quote cards. `surface`: the bubble's composited opaque background.
 #[allow(clippy::too_many_arguments)]
-pub fn view<S: TimelineHost>(s: &S, p: &Pal, id: &str, shown: &str, words: El, fold: Fold, quotes: bool, surface: Color) -> Vec<El> {
+pub fn view<S: TimelineHost>(s: &S, p: &Pal, id: &str, shown: &str, words: El, fold: Fold, quotes: bool, surface: Color, bottom_pad: f32) -> Vec<El> {
     if !s.fold_user_messages() {
         return vec![words];
     }
@@ -470,30 +470,38 @@ pub fn view<S: TimelineHost>(s: &S, p: &Pal, id: &str, shown: &str, words: El, f
     }
     let fold_key = key(id);
     let open = s.expanded().contains(&fold_key);
+    let shutting = !open && crate::disclosure::is_shutting(s, &fold_key);
     let mask = s.expanded().fold_mask(&fold_key, !open);
     let mut clip = col()
         .key("fold")
         .child(words)
         .child(fade_scrim(s, &mask, surface));
-    if !open {
+    if shutting {
+        clip = clip.h(folded_h);
+    } else if !open {
         clip = clip.max_h(folded_h).clip_soft(0.0);
     }
-    vec![clip, toggle::<S>(p, id, open, fold.past)]
+    // Keep the toggle band on the same moving edge as `fade_scrim` with a full-width opaque
+    // `surface` backing through the bubble's bottom padding (`message/message-content.tsx`).
+    let band = col()
+        .w_full()
+        .pt(2.0)
+        .pb(bottom_pad)
+        .fill(surface)
+        .ride_bottom(0.0)
+        .child(toggle::<S>(p, id, open, fold.past));
+    vec![clip, band]
 }
 
 fn toggle<S: TimelineHost>(p: &Pal, id: &str, open: bool, past: bool) -> El {
     let (id, label) = (id.to_owned(), if open { opencode_i18n::t!("ui.message.showLess") } else { opencode_i18n::t!("ui.message.readMore") });
     row()
-        // Keep the control on the same moving edge as the scrim
-        // (packages/session-ui/src/message/message-content.tsx).
         .key("fold-toggle")
-        .ride_bottom(0.0)
         .role("button")
         .label(label)
         .expanded(open)
         .self_start()
         .h(24.0)
-        .mt(2.0)
         .gap(2.0)
         .center_y()
         .radius(4.0)

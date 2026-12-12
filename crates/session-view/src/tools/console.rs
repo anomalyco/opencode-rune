@@ -26,13 +26,16 @@ pub fn shell<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
     let sum = c.summary();
     let command = sum.command().unwrap_or("");
     let out_len = current_output_len(s, c);
-    // packages/session-ui/src/timeline-next/tools/shell.tsx: the command
-    // moves from the trigger into the console. Keep its inline slot mounted.
+    // packages/session-ui/src/timeline-next/tools/shell.tsx:46: while open with
+    // an inline console, the command moves from the trigger into the console.
+    let inline = out_len <= log::INLINE;
     let writing = command.is_empty() && d.phase == Phase::Pending;
-    let subtitle = Some(if writing { opencode_i18n::t!("ui.tool.shell.writingCommand").to_owned() } else { one_line(command) });
+    let subtitle = (!(d.open() && inline)).then(|| {
+        if writing { opencode_i18n::t!("ui.tool.shell.writingCommand").to_owned() } else { one_line(command) }
+    });
     let t = Trigger {
         title: opencode_i18n::t!("ui.tool.shell").into(), compact: true, subtitle, code: !writing,
-        console_command: !command.is_empty() && out_len <= log::INLINE, tag: outcome(c), ..Default::default()
+        console_command: !command.is_empty() && inline, tag: outcome(c), ..Default::default()
     };
     if out_len > log::INLINE {
         // Size and the recovery action are useful even while shut. Opening this card changes

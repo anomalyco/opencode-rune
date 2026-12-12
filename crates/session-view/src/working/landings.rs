@@ -1,5 +1,10 @@
 //! A new turn can seal a footer before its reply has landed. The footer
 //! takes its own live binding with it. The next turn gets fresh ink.
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::num::NonZeroU64;
+
+use rustc_hash::FxHashMap;
+
 use super::{Fade, Handoff, LandingOwner, Working, fade, handoff::STALL};
 use crate::TimelineHost;
 
@@ -40,7 +45,47 @@ pub(super) enum Change {
     Replace { current: Option<(Box<str>, LandingOwner)>, seal: bool },
 }
 
+fn bump_map(map: &mut FxHashMap<String, u64>, sid: &str) {
+    if let Some(v) = map.get_mut(sid) {
+        *v = v.wrapping_add(1);
+    } else {
+        map.insert(sid.to_owned(), 1);
+    }
+}
+
 impl Landings {
+    #[inline]
+    pub(super) fn has_current(&self) -> bool { self.current.is_some() }
+
+    pub(super) fn has_session(&self, session: &str) -> bool {
+        self.current.as_ref().is_some_and(|(_, o)| o.session == session)
+            || self.sealed.iter().any(|s| s.owner.session == session)
+    }
+
+    pub(super) fn has_prunable(&self, keep: &dyn Fn(&str) -> bool) -> bool {
+        self.current.as_ref().is_some_and(|(_, o)| !keep(&o.session))
+            || self.sealed.iter().any(|s| !keep(&s.owner.session))
+    }
+
+    pub(super) fn session_stamp(&self, session: &str) -> u64 {
+        if self.sealed.is_empty() { return 0; }
+        let mut h = DefaultHasher::new();
+        let mut any = false;
+        for item in &self.sealed {
+            if item.owner.session == session {
+                any = true;
+                (
+                    item.owner.reply_id.as_str(),
+                    item.owner.row_key.as_str(),
+                    item.footer.id(),
+                    std::mem::discriminant(&item.phase),
+                )
+                    .hash(&mut h);
+            }
+        }
+        if any { h.finish() } else { 0 }
+    }
+
     pub(super) fn change(&self, turn: Option<(&str, Option<&LandingOwner>, &str)>) -> Change {
         let next = turn.and_then(|(_, owner, key)| owner.map(|o| (key, o)));
         if self.current.as_ref().map(|(k, o)| (&**k, o)) == next { return Change::Same; }
@@ -63,32 +108,66 @@ impl Landings {
     }
 }
 
+fn follows_session<S: TimelineHost>(s: &S, id: &str) -> bool {
+    !(s.reduced_motion() || s.software_decorative_reduced())
+        && s.active_session_id() == Some(id)
+        && s.ends().at_end(id)
+        && !s.is_session_stopped(id)
+}
+
 impl Working {
-    pub(super) fn advance_landings<S: TimelineHost>(&mut self, s: &S, now: f64, change: Change) -> bool {
-        let quiet = s.reduced_motion() || s.software_decorative_reduced();
-        let follows = |id: &str| !quiet && s.active_session_id() == Some(id) && s.ends().at_end(id) && !s.is_session_stopped(id);
-        let pending = &mut self.landings;
-        let before = pending.sealed.len();
-        pending.sealed.retain_mut(|item| {
+    pub(super) fn landings_due<S: TimelineHost>(&self, s: &S, now: f64) -> bool {
+        self.landings.sealed.iter().any(|item| {
             let owner = &item.owner;
-            if !follows(&owner.session) { return false; }
-            match &mut item.phase {
-                Phase::Showing { until } => return now < *until,
-                Phase::Waiting { deadline, height } => {
+            if !follows_session(s, &owner.session) { return true; }
+            match item.phase {
+                Phase::Showing { until } => now >= until,
+                Phase::Waiting { height, deadline } => {
+                    if now >= deadline { return true; }
                     let marks = s.ends().recall.marks(&owner.session);
-                    let drawn = marks.height(&owner.row_key);
+                    marks.at_rest(&owner.row_key) || marks.height(&owner.row_key) != height
+                }
+            }
+        })
+    }
+
+    pub(super) fn advance_landings<S: TimelineHost>(&mut self, s: &S, now: f64, change: Change) -> bool {
+        let pending = &mut self.landings;
+        let transitions = &mut self.session_transitions;
+        let mut changed = false;
+        pending.sealed.retain_mut(|item| {
+            if !follows_session(s, &item.owner.session) {
+                bump_map(transitions, &item.owner.session);
+                changed = true;
+                return false;
+            }
+            match &mut item.phase {
+                Phase::Showing { until } => {
+                    if now >= *until {
+                        bump_map(transitions, &item.owner.session);
+                        changed = true;
+                        return false;
+                    }
+                }
+                Phase::Waiting { deadline, height } => {
+                    let marks = s.ends().recall.marks(&item.owner.session);
+                    let drawn = marks.height(&item.owner.row_key);
                     if *height != drawn {
                         *height = drawn;
                         *deadline = now + STALL;
                     }
-                    if marks.at_rest(&owner.row_key) || now >= *deadline { item.landed(now); }
+                    if marks.at_rest(&item.owner.row_key) || now >= *deadline {
+                        item.landed(now);
+                        bump_map(transitions, &item.owner.session);
+                        changed = true;
+                    }
                 }
             }
             true
         });
         if let Change::Replace { current, seal } = change
             && let Some((_, owner)) = std::mem::replace(&mut pending.current, current)
-            && seal && follows(&owner.session)
+            && seal && follows_session(s, &owner.session)
         {
             let key = format!("{}\0{}", owner.session, owner.run_key);
             if self.fades.working.is_visible_for(&key) {
@@ -101,16 +180,25 @@ impl Working {
                 if marks.at_rest(&item.owner.row_key) { item.landed(now); }
                 // Only the recent tail can still be visible. Bound pending
                 // effects even when replaying a burst of queued prompts.
-                if pending.sealed.len() == 16 { pending.sealed.remove(0); }
+                if pending.sealed.len() == 16 {
+                    let evicted = pending.sealed.remove(0);
+                    bump_map(transitions, &evicted.owner.session);
+                }
+                bump_map(transitions, &item.owner.session);
                 pending.sealed.push(item);
                 return true;
             }
         }
-        pending.sealed.len() != before
+        changed
     }
 
     pub(crate) fn sealed_footer(&self, session: &str, reply: &str) -> Option<&Fade> {
         self.landings.sealed.iter().find(|s| s.owner.session == session && s.owner.reply_id == reply).map(|s| &s.footer)
+    }
+
+    #[inline]
+    pub(crate) fn sealed_footer_id(&self, session: &str, reply: &str) -> Option<NonZeroU64> {
+        self.sealed_footer(session, reply).map(Fade::id)
     }
 
     pub(super) fn release_sealed(&mut self, owner: &LandingOwner, now: f64) -> bool {
@@ -120,7 +208,22 @@ impl Working {
         true
     }
 
-    fn waiting(&self) -> impl Iterator<Item = &LandingOwner> {
+    pub(super) fn release_resting_sealed<S: TimelineHost>(&mut self, s: &S, now: f64) -> bool {
+        let transitions = &mut self.session_transitions;
+        let mut any = false;
+        for item in &mut self.landings.sealed {
+            if matches!(item.phase, Phase::Waiting { .. })
+                && s.ends().recall.marks(&item.owner.session).at_rest(&item.owner.row_key)
+            {
+                item.landed(now);
+                bump_map(transitions, &item.owner.session);
+                any = true;
+            }
+        }
+        any
+    }
+
+    pub(super) fn waiting(&self) -> impl Iterator<Item = &LandingOwner> {
         let active = match &self.handoff {
             Handoff::Settling { owner, .. } => Some(owner),
             _ => None,

@@ -57,7 +57,7 @@ pub enum Disclosure {
     OpeningTail { session: Arc<str>, until: f64, skip: usize },
     /// One-commit tracked settle after [`Disclosure::OpeningTail`]: prepends withheld rows inside
     /// `rows` with `El::instant_changes()`, then transitions to [`Disclosure::Open`].
-    SettlingTail { until: f64 },
+    SettlingTail { session: Arc<str>, until: f64 },
     /// `status: "closed"`, touched: shut where its default shows it open.
     Shut,
     /// Springing shut under the row's clip until `until` (preserving any staged `skip` on mid-rise
@@ -77,7 +77,7 @@ impl Disclosure {
 
     pub(super) fn due(&self) -> Option<f64> {
         match self {
-            Self::OpeningTail { until, .. } | Self::SettlingTail { until } | Self::Shutting { until, .. } => Some(*until),
+            Self::OpeningTail { until, .. } | Self::SettlingTail { until, .. } | Self::Shutting { until, .. } => Some(*until),
             Self::Open | Self::Shut => None,
         }
     }
@@ -105,10 +105,12 @@ pub enum Event<'a> {
 pub enum Effect {
     /// A fold's body unmounts or finishes staged opening at this time on the app clock.
     WakeAt(f64),
+    /// A staged tall-group open began rising: initialize its sticky-contact live tracks.
+    StartTail { session: Arc<str>, group: String },
     /// A staged tall-group open finished rising: snap the full list in above the sticky header.
     SettleTail { session: Arc<str>, group: String, rise: u64 },
-    /// Drops any saved `TailSight` on `session` for `group` when a staged rise cancels or finishes.
-    ClearTail { session: Arc<str>, group: String },
+    /// Drops any saved `TailSight` and eases (`!drop_contact`) or clears (`drop_contact`) contact.
+    ClearTail { session: Arc<str>, group: String, drop_contact: bool },
 }
 
 fn key_matches_parts(k: &str, a: &str, b: &str, c: &str) -> bool {
@@ -369,19 +371,22 @@ fn apply_effects<S: TimelineHost>(s: &mut S, mut tx: Option<&mut Tx>, now: Optio
     for effect in effects {
         match effect {
             Effect::WakeAt(_) => if let Some(tx) = tx.as_deref_mut() { s.expanded().sync_wake(now, tx); },
-            Effect::ClearTail { session, group } => s.ends().recall.marks(&session).clear_tail_anchor(&group),
+            Effect::StartTail { session, group } => s.ends().recall.marks(&session).start_group_contact(&group),
+            Effect::ClearTail { session, group, drop_contact } => {
+                let marks = s.ends().recall.marks(&session);
+                marks.clear_tail_anchor(&group);
+                if drop_contact { marks.clear_group_contact(&group); } else { marks.release_group_trigger(&group); }
+            }
             Effect::SettleTail { session, group, rise } => {
                 let marks = s.ends().recall.marks(&session);
                 let anchor = marks.take_tail_anchor(&session, &group, rise);
                 let detached = s.active_session_id() == Some(&*session) && !s.ends().at_end(&session);
-                if detached
-                    && marks.group_spans_sticky_top(&group)
-                    && let (Some(tx), Some(anchor)) = (tx.as_deref_mut(), anchor)
-                {
-                    // The first retained wrapper gains its predecessor's gap. Keep the
-                    // content inside that padding, not the wrapper's former top.
+                if detached && marks.group_spans_sticky_top(&group) && let (Some(tx), Some(anchor)) = (tx.as_deref_mut(), anchor) {
+                    // The first retained wrapper gains its predecessor's gap; anchor its inner content.
                     marks.hold_group_trigger(&group);
                     tx.keep_on_screen(format!("{}/content", crate::turns::group_step_path(&group, &anchor)));
+                } else {
+                    marks.release_group_trigger(&group);
                 }
             }
         }
@@ -725,12 +730,7 @@ pub fn toggle_group_with<S: TimelineHost>(key: String, hint: f32) -> impl Fn(&mu
 /// Opens or shuts a virtualized tool group on the fold spring, evaluating `tail_skip(s, vh)`
 /// lazily inside the press only when opening a closed, non-shutting group at the pinned end.
 pub(crate) fn press_group_lazy<S: TimelineHost>(
-    s: &mut S,
-    tx: &mut Tx,
-    session: Option<&str>,
-    key: &str,
-    hint: f32,
-    tail_skip: impl FnOnce(&S, f32) -> Option<usize>,
+    s: &mut S, tx: &mut Tx, session: Option<&str>, key: &str, hint: f32, tail_skip: impl FnOnce(&S, f32) -> Option<usize>,
 ) {
     let open = s.expanded().contains(key);
     if springing(s) && !open {

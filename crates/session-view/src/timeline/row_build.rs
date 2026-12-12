@@ -342,13 +342,13 @@ impl RowSpec {
                                 if live && let Some(sh) = closed_hash { turns::note_live_slice(&self.key, sh); }
                                 let label_settling = !live && turns::group_settling(s, &self.key, closed_hash);
                                 let settling_tail = open && s.expanded().is_settling_tail(&disclosure);
+                                let hdr_stamp = s.ends().recall.marks(&t.session).group_header_stamp(&disclosure, mounted);
                                 let ver = (
                                     turn_cx,
                                     slice_hash,
-                                    (open || shutting).then_some((*start, range.end)),
-                                    (group.is_empty().then_some(block), group.digest),
-                                    ([live, label_settling, open, shutting, after, settling_tail], s.expanded().opening_tail_skip(&disclosure), s.expanded().opening_tail_until(&disclosure).map(f64::to_bits)),
-                                    [pt.to_bits(), fade.to_bits()],
+                                    ((open || shutting).then_some((*start, range.end)), group.is_empty().then_some(block), group.digest, hdr_stamp),
+                                    ([live, label_settling, open, shutting, after, settling_tail, ctx.springing], s.expanded().opening_tail_skip(&disclosure), s.expanded().opening_tail_until(&disclosure).map(f64::to_bits)),
+                                    [pt.to_bits(), fade.to_bits(), ctx.fold_bounce_bits],
                                     (open_aux.as_ref().map(|(_, stamp)| stamp), tile_ver),
                                 );
                                 let ver_hash = stamp_cache::hash_content_ver(stamp_cache::TAG_GROUP, ver);
@@ -564,17 +564,17 @@ impl RowSpec {
                     let ids = (t.messages[anchor].id(), reply.map(|i| t.messages[i].id()));
                     let turn_media_ver = (!*interrupted && reply.is_some() && s.transcript_media())
                         .then(|| crate::media::turn::turn_media_stamp(s, t, reply.unwrap_or(anchor), ctx.media_cfg, ctx.detail));
+                    let sealing = ids.1.and_then(|id| s.working_state().sealed_footer_id(&t.session, id));
                     let ver = (
                         cx.base,
                         ids,
-                        [*interrupted, *sources, keep_copy,
-                            ids.1.is_some_and(|id| s.working_state().sealed_footer(&t.session, id).is_some())],
+                        ([*interrupted, *sources, keep_copy], sealing),
                         crate::copied::stamp(s),
                         (meta, chip),
                         (favicons, footer_ver, footer_info, turn_media_ver),
                     );
                     let ver_hash = stamp_cache::hash_content_ver(stamp_cache::TAG_TURN_FOOTER, ver);
-                    if let Some(w) = cache {
+                    if let Some(w) = cache && sealing.is_none() {
                         stamp_cache::store(s, t, self, proj, ctx, w, ver_hash, stamp_cache::turn_dep_end(t, reply.unwrap_or(anchor)), false, false, None, Box::new([]));
                     }
                     return self.memo_row_hashed(p, shell, ver_hash, || {

@@ -471,7 +471,8 @@ pub(super) fn spec_sig<S: TimelineHost>(
                     if s.expanded().is_settling_tail(&disc) { return None; }
                     let open = crate::disclosure::is_open(s, &disc, disc.starts_with("r-") && ctx.detail.expanded(crate::detail::Category::Thinking));
                     let shutting = !open && crate::disclosure::is_shutting(s, &disc);
-                    (TAG_GROUP, *start, pt.to_bits(), *after_changes, group.digest, &disc, [open, shutting], s.expanded().opening_tail_skip(&disc), s.expanded().opening_tail_until(&disc).map(f64::to_bits)).hash(&mut h);
+                    let hdr_stamp = s.ends().recall.marks(&t.session).group_header_stamp(&disc, open || shutting);
+                    (TAG_GROUP, *start, pt.to_bits(), *after_changes, group.digest, &disc, [open, shutting], hdr_stamp, s.expanded().opening_tail_skip(&disc), s.expanded().opening_tail_until(&disc).map(f64::to_bits)).hash(&mut h);
                 }
                 TurnRowKind::Thought { thinking, group } if !group.is_empty() => {
                     let default_open = ctx.detail.expanded(crate::detail::Category::Thinking);
@@ -508,7 +509,7 @@ pub(super) fn spec_sig<S: TimelineHost>(
         }
         RowContent::TurnFooter { reply, anchor, interrupted, sources } => {
             let keep_copy = reply.is_some() && ctx.latest_copy == reply.map(|i| i as usize);
-            let sealing = reply.is_some_and(|i| s.working_state().sealed_footer(&t.session, t.messages[i as usize].id()).is_some());
+            let sealing = reply.and_then(|i| s.working_state().sealed_footer_id(&t.session, t.messages[i as usize].id()));
             (TAG_TURN_FOOTER, *reply, *anchor, *interrupted, *sources, keep_copy, sealing).hash(&mut h);
             footer_dynamic_sig(s, t, *reply, ctx.narrow, &mut h);
         }
