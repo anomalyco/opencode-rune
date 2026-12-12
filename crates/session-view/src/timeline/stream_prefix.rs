@@ -575,6 +575,7 @@ pub(super) fn try_render_split<S: TimelineHost>(
     row_key: &str,
     src: &str,
     fade: f32,
+    animate: bool,
     message: Option<&str>,
     prompt: Option<rune::Direction>,
     scan: Option<TextScan>,
@@ -587,7 +588,13 @@ pub(super) fn try_render_split<S: TimelineHost>(
     msg_rc: Option<&Rc<str>>,
     make_media: &impl Fn() -> Option<crate::images::markdown::MdMedia>,
 ) -> Option<El> {
-    if scan.is_some_and(|sc| sc.has(FLAG_MATH)) || S::rewrite_markdown(src).is_some() {
+    // Rune derives FenceId.offset from the start of the supplied document. Moving a
+    // diagram from md-tail to md-prefix and then the full body would change both
+    // that offset and its scroll parent. Let Rune memoize the original blocks instead.
+    if scan.is_some_and(|sc| sc.has(FLAG_MATH) || sc.has(super::row_height::FLAG_MERMAID))
+        || (scan.is_none() && crate::style::may_have_mermaid_diagram(src))
+        || S::rewrite_markdown(src).is_some()
+    {
         return None;
     }
     let epoch = stream_key.filter(|k| k.len == src.len() && scan.is_some()).map(|k| k.epoch);
@@ -616,7 +623,7 @@ pub(super) fn try_render_split<S: TimelineHost>(
             (p.theme, p.generation, p.dark, p.forced, p.readable, opencode_ui::readability::stamp()),
             opencode_i18n::locale().id(),
             crate::scroller::device_scale().to_bits(),
-            crate::style::hover_none(),
+            (crate::style::hover_none(), animate),
             (
                 row_max_w.to_bits(),
                 row_pl.to_bits(),
@@ -663,6 +670,7 @@ pub(super) fn try_render_split<S: TimelineHost>(
             settled,
             0.0,
             false,
+            animate,
             style.clone(),
             Vec::new(),
             copied.clone(),
@@ -690,6 +698,7 @@ pub(super) fn try_render_split<S: TimelineHost>(
         tail,
         fade,
         true,
+        animate,
         style.clone(),
         Vec::new(),
         copied,
