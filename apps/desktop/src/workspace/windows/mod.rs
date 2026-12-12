@@ -200,13 +200,29 @@ thread_local! {
     /// Every open window, in the order they opened (the UI thread's, which all windows share),
     /// and a window kept at its close while the app ends.
     static OPEN: RefCell<Vec<Open>> = const { RefCell::new(Vec::new()) };
+    /// Torn-tab window ids promoted via `LifeEvent::Kept` before `on_created` called `register`.
+    static PENDING_KEPT: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// Counts windows coming to the front.
     static FOCUSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Window `id` is on screen: other windows can reach it from now on.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn register(id: &str, handle: WindowHandle, app: AppHandle<App>, life: life::Life) {
+pub fn register(id: &str, handle: WindowHandle, app: AppHandle<App>, mut life: life::Life) {
+    let promoted = life == life::Life::Torn
+        && PENDING_KEPT.with(|p| {
+            let mut p = p.borrow_mut();
+            if let Some(i) = p.iter().position(|x| x == id) {
+                p.swap_remove(i);
+                true
+            } else {
+                false
+            }
+        });
+    if promoted {
+        life = life::Life::Open;
+    }
+    let promoted_app = promoted.then(|| app.clone());
     OPEN.with(|o| {
         let mut o = o.borrow_mut();
         o.retain(|w| w.id != id);
@@ -227,6 +243,13 @@ pub fn register(id: &str, handle: WindowHandle, app: AppHandle<App>, life: life:
         });
     });
     focused(id);
+    if let Some(app) = promoted_app {
+        store::save_ids(&saved_ids());
+        app.update_if(|s, _| {
+            s.window.life = life::Life::Open;
+            false
+        });
+    }
 }
 
 /// Records the `(server, session_id)` entries this window holds in its open tabs and active route
@@ -429,20 +452,57 @@ pub(crate) fn app_focused(s: &App) -> bool {
     }
 }
 
+/// Whether closing window `id` is still an unpromoted torn-tab preview window (`Life::Torn`),
+/// checking `OPEN` first and falling back to `local_life` (`self.window.life`) when closing
+/// before `on_created` has registered it.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_torn(id: &str, local_life: life::Life) -> bool {
+    let open_life = OPEN.with(|o| o.borrow().iter().find(|w| w.id == id).map(|w| w.life));
+    match open_life {
+        Some(l) => l == life::Life::Torn,
+        None => local_life == life::Life::Torn && !PENDING_KEPT.with(|p| p.borrow().iter().any(|x| x == id)),
+    }
+}
+
 /// Steps window `id`'s life (`life::Life`); the list saved for the next launch follows.
 /// Returns what the window does itself (keeping its frame).
+///
+/// When a torn preview window is promoted (`LifeEvent::Kept`), both `OPEN` and the window's own
+/// `self.window.life` are updated to `Life::Open` (or queued in `PENDING_KEPT` if `Kept` arrives
+/// before `on_created` calls `register`).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn life(id: &str, event: life::LifeEvent) -> life::LifeEffect {
-    let effect = OPEN
-        .with(|o| {
-            let mut o = o.borrow_mut();
-            let w = o.iter_mut().find(|w| w.id == id)?;
-            let (next, effect) = w.life.step(event);
-            w.life = next;
-            o.retain(|w| w.life != life::Life::Closed);
-            Some(effect)
-        })
-        .unwrap_or(life::LifeEffect::None);
+    let found = OPEN.with(|o| {
+        let mut o = o.borrow_mut();
+        let w = o.iter_mut().find(|w| w.id == id)?;
+        let (next, effect) = w.life.step(event);
+        w.life = next;
+        let kept_app = (event == life::LifeEvent::Kept && next == life::Life::Open).then(|| w.app.clone());
+        o.retain(|w| w.life != life::Life::Closed);
+        Some((effect, kept_app))
+    });
+    let Some((effect, kept_app)) = found else {
+        match event {
+            life::LifeEvent::Kept => {
+                PENDING_KEPT.with(|p| {
+                    let mut p = p.borrow_mut();
+                    if !p.iter().any(|x| x == id) {
+                        p.push(id.to_owned());
+                    }
+                });
+            }
+            life::LifeEvent::Closing { .. } | life::LifeEvent::Closed => {
+                PENDING_KEPT.with(|p| p.borrow_mut().retain(|x| x != id));
+            }
+        }
+        return life::LifeEffect::None;
+    };
+    if let Some(app) = kept_app {
+        app.update_if(|s, _| {
+            s.window.life = life::Life::Open;
+            false
+        });
+    }
     match effect {
         life::LifeEffect::SaveIds => store::save_ids(&saved_ids()),
         life::LifeEffect::Forget => {

@@ -105,6 +105,10 @@ struct SubQueue {
     /// filtered-out barrier message passes this subscription so snapshots on opposite sides of a
     /// barrier never collapse together.
     coalesce_floor: usize,
+    /// True when a filtered-out barrier occurred before `items[0]` (either while `items` was
+    /// empty, or after popping the last pre-barrier item when `coalesce_floor == 1`), so the next
+    /// drained item locks `dst_floor = dst.len()` and never coalesces into pre-barrier `dst` entries.
+    leading_barrier: bool,
     /// Set by `EventReceiver::drop` so `EventHub` prunes dead subscribers on the next send.
     rx_closed: bool,
     /// Set by `Sub::drop` (when `EventHub` closes) so `try_recv` returns `Disconnected`.
@@ -118,6 +122,14 @@ impl SubQueue {
             bits |= QUEUE_TX_CLOSED;
         }
         bits
+    }
+
+    fn record_barrier(&mut self) {
+        if self.items.is_empty() {
+            self.leading_barrier = true;
+        } else {
+            self.coalesce_floor = self.items.len();
+        }
     }
 }
 
@@ -164,7 +176,11 @@ impl EventReceiver {
         }
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         let item = q.items.pop_front();
-        q.coalesce_floor = q.coalesce_floor.saturating_sub(1);
+        if item.is_some() {
+            let floor_before = q.coalesce_floor;
+            q.coalesce_floor = floor_before.saturating_sub(1);
+            q.leading_barrier = floor_before == 1;
+        }
         let empty = q.items.is_empty();
         if empty && q.items.capacity() > SUB_QUEUE_SHRINK_TRIGGER {
             q.items.shrink_to(SUB_QUEUE_SHRINK_FLOOR);
@@ -201,6 +217,10 @@ impl EventReceiver {
         while drained < limit
             && let Some(m) = q.items.pop_front()
         {
+            if q.leading_barrier {
+                dst_floor = dst.len();
+                q.leading_barrier = false;
+            }
             let floor_before = q.coalesce_floor;
             q.coalesce_floor = floor_before.saturating_sub(1);
             drained += 1;
@@ -210,6 +230,7 @@ impl EventReceiver {
             }
             if floor_before == 1 {
                 dst_floor = dst.len();
+                q.leading_barrier = true;
             }
         }
         let more = !q.items.is_empty();
@@ -238,6 +259,7 @@ impl Drop for EventReceiver {
             let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             q.rx_closed = true;
             q.coalesce_floor = 0;
+            q.leading_barrier = false;
             let items = std::mem::take(&mut q.items);
             self.state.store(q.state_bits(), Ordering::Release);
             items
@@ -276,11 +298,11 @@ impl Sub {
     /// lifecycle/completion/delete message passes by so unread snapshots on opposite sides of the
     /// barrier never collapse together.
     fn note_barrier(&self) {
-        if (self.state.load(Ordering::Acquire) & QUEUE_NON_EMPTY) == 0 {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if q.rx_closed {
             return;
         }
-        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        q.coalesce_floor = q.items.len();
+        q.record_barrier();
     }
 
     fn push_locked(q: &mut SubQueue, state: &AtomicU8, m: Incoming, retired: &mut Vec<Incoming>) {
@@ -366,7 +388,7 @@ impl Sub {
         for step in steps {
             match step {
                 Some(m) => Self::push_locked(&mut q, &self.state, m, retired),
-                None => q.coalesce_floor = q.items.len(),
+                None => q.record_barrier(),
             }
         }
         SendOutcome::Sent
@@ -386,7 +408,7 @@ impl Sub {
                 sent = true;
             } else {
                 if self.only.is_some() && is_coalesce_barrier(&m) {
-                    q.coalesce_floor = q.items.len();
+                    q.record_barrier();
                 }
                 retired.push(m);
             }
@@ -448,6 +470,7 @@ impl EventHub {
         let queue = Arc::new(Mutex::new(SubQueue {
             items: VecDeque::new(),
             coalesce_floor: 0,
+            leading_barrier: false,
             rx_closed: false,
             tx_closed: false,
         }));

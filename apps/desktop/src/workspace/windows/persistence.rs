@@ -52,7 +52,7 @@ mod native {
     use std::cell::RefCell;
 
     use super::super::placement::{PLACEMENT_SAVE_WAKE_KEY, PlacementSaveEffect, PlacementSaveEvent};
-    use super::super::{OPEN, close_settings_window, handle, host_window_count, life, saved_ids, set_focused, store};
+    use super::super::{OPEN, close_settings_window, handle, host_window_count, is_torn, life, saved_ids, set_focused, store};
     use crate::App;
 
     thread_local! {
@@ -250,6 +250,19 @@ mod native {
                 life(&id, life::LifeEvent::Closed);
                 if let Some(frame) = frame.or(latest) {
                     store::save_frame(&id, frame);
+                }
+                self.run_placement_save(PlacementSaveEvent::Close, None);
+                return;
+            }
+            // An unpromoted torn-tab preview window (`Life::Torn`) was never a standalone host
+            // window: skip `keep_closed_window` (no bogus Undo toast / `rune.closedWindows` entry)
+            // and `on_host_window_closed`, and unconditionally forget its rows so closing before
+            // `on_created` never strands `opencode.window.<id>.dat` on disk.
+            if is_torn(&id, rune::Tracked::untracked(&self.window).life) {
+                let effect = life(&id, life::LifeEvent::Closing { keep: false });
+                life(&id, life::LifeEvent::Closed);
+                if effect != life::LifeEffect::Forget {
+                    store::forget(&id);
                 }
                 self.run_placement_save(PlacementSaveEvent::Close, None);
                 return;
