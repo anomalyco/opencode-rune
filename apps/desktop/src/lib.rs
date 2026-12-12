@@ -535,6 +535,9 @@ fn quit_last() {
 /// Runs the native desktop application entrypoint.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_native() {
+    // Short-lived Windows self-trampoline for detached server spawning: exits before any runtime init.
+    #[cfg(windows)]
+    servers::sidecar::trampoline::run_if_asked();
     // Before anything else starts: an AppImage update's install run ends here with no side effects.
     #[cfg(target_os = "linux")]
     launch::exit_after_appimage_install_if_asked();
@@ -755,6 +758,9 @@ pub fn run_native() {
         .on_close(|s, _| {
             plugin_host::on_app_before_quit(Some(s));
             s.workspace_panes.browser.host.shutdown_sidecar();
+            if let Ok(mut h) = s.workspace_panes.browser.history.try_borrow_mut() {
+                *h = None;
+            }
             plugin_host::dispose_window(s, opencode_plugin_spec::DisposeReason::Quit);
             plugin_host::aux_windows::close_all(s);
             plugin_host::native::embeds::close_all(s);

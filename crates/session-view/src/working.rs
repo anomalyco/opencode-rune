@@ -179,8 +179,6 @@ pub fn thinking<S: TimelineHost>(s: &S, session: &str) -> bool {
     s.with_transcript(session, |t| crate::turns::ends_in_thought(&t.messages, &detail, executing)) == Some(true)
 }
 
-
-
 impl Working {
     /// Current poll/callback app clock, readable during view without subscribing to 60 Hz `clock`.
     pub fn poll_clock(&self) -> f64 {
@@ -306,7 +304,6 @@ fn settle_now<S: TimelineHost>(s: &mut S, tx: &mut rune::Tx) -> bool {
     released
 }
 
-
 enum HandoffNext<'a> {
     Keep,
     Idle,
@@ -322,6 +319,8 @@ struct SyncUpdate {
     shown: Option<Option<(String, &'static str)>>,
     relabel: Option<Relabel>,
     next_activity: Option<Option<(String, LiveActivity)>>,
+    ended_sessions: Vec<String>,
+    started_sessions: Vec<String>,
 }
 
 fn eval_sync<S: TimelineHost>(
@@ -373,18 +372,30 @@ fn eval_sync<S: TimelineHost>(
     let words = raw;
     let same_words = w.shown.as_ref().map(|(a, x)| (a.as_str(), *x)) == words;
     let clear_relabel = quiet && w.relabeled != Relabel::Steady;
-    let mut unchanged = !steady_changed && !clear_relabel && same_words && same_activity && matches!(handoff_next, HandoffNext::Keep)
-        && !w.fades.due(clock) && pass_end(s, w).is_none_or(|end| clock < end);
-    if unchanged && check_tracked {
-        unchanged = w.since.keys().all(|id| session_live(s, active_sid, active_live, id));
-        if unchanged {
-            s.for_each_tracked_session(|id| {
-                if unchanged {
-                    unchanged = w.since.contains_key(id) || !session_live(s, active_sid, active_live, id);
-                }
-            });
+    // Collect newly ended and started tracked sessions in a single pass so `sync_with` applies
+    // the exact delta without running a second `for_each_tracked_session` + `subtree_busy` scan.
+    let (mut ended_sessions, mut started_sessions) = (Vec::new(), Vec::new());
+    if check_tracked {
+        for id in w.since.keys() {
+            if !session_live(s, active_sid, active_live, id) {
+                ended_sessions.push(id.clone());
+            }
         }
+        s.for_each_tracked_session(|id| {
+            if !w.since.contains_key(id) && session_live(s, active_sid, active_live, id) {
+                started_sessions.push(id.to_owned());
+            }
+        });
     }
+    let unchanged = !steady_changed
+        && !clear_relabel
+        && same_words
+        && same_activity
+        && matches!(handoff_next, HandoffNext::Keep)
+        && !w.fades.due(clock)
+        && pass_end(s, w).is_none_or(|end| clock < end)
+        && ended_sessions.is_empty()
+        && started_sessions.is_empty();
     if unchanged { return None; }
     // New words on the same run: the pass under way carries on from where it was rather than
     // the sweep starting afresh (`Relabel::Finishing`), so its light never jumps.
@@ -410,6 +421,8 @@ fn eval_sync<S: TimelineHost>(
         shown: (!same_words).then(|| words.map(|(id, words)| (id.to_owned(), words))),
         relabel,
         next_activity: (!same_activity).then(|| next_activity.map(|(sid, act)| (sid.to_owned(), act))),
+        ended_sessions,
+        started_sessions,
     })
 }
 
@@ -497,19 +510,15 @@ fn sync_with<S: TimelineHost>(s: &mut S, tx: &mut rune::Tx, check_tracked: bool)
         working.relabeled = next;
     }
     let prev_active_since = active_sid.as_deref().and_then(|id| working.since.get(id).copied());
-    if check_tracked {
-        let runs = working.since.len();
-        working.since.retain(|id, _| session_live(s, active_sid.as_deref(), active_live, id));
-        let runs_changed = working.since.len() != runs;
-        changed |= runs_changed;
-        may_start_fade |= runs_changed;
-        s.for_each_tracked_session(|id| {
-            if !working.since.contains_key(id) && session_live(s, active_sid.as_deref(), active_live, id) {
-                working.since.insert(id.to_owned(), clock);
-                changed = true;
-                may_start_fade = true;
-            }
-        });
+    if !update.ended_sessions.is_empty() || !update.started_sessions.is_empty() {
+        for id in &update.ended_sessions {
+            working.since.remove(id);
+        }
+        for id in update.started_sessions {
+            working.since.entry(id).or_insert(clock);
+        }
+        changed = true;
+        may_start_fade = true;
     }
     if let Some(end) = pass_end(s, &working).filter(|&end| clock >= end) {
         // Anchor the new steady passes to `clock` once the finishing pass clears, so switching

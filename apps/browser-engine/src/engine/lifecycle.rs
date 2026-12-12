@@ -423,7 +423,7 @@ impl EngineManager {
     /// Tier 3 hibernation: tears down `tab_id`'s CEF browser and renderer process while keeping
     /// completed agent downloads on disk, staged uploads, and `ExtensionHost` discarded tab state.
     pub(super) fn handle_hibernate_tab(&mut self, tab_id: u64) {
-        let Some(tab) = self.tabs.remove(&tab_id) else {
+        let Some(mut tab) = self.tabs.remove(&tab_id) else {
             return;
         };
         self.on_tab_closed_lifecycle(tab_id);
@@ -437,11 +437,11 @@ impl EngineManager {
         self.downloads.cancel_pending_saves_for_tab(tab_id);
         if self.downloads.has_tab_files(tab_id) {
             let gens = self.hibernated_downloads.entry(tab_id).or_default();
-            gens.extend(tab.prior_download_gens);
+            gens.extend(tab.prior_download_gens.drain(..));
             gens.push(tab.download_gen);
         } else {
             self.downloads.close_tab(tab_id, tab.download_gen);
-            for old_gen in tab.prior_download_gens {
+            for old_gen in tab.prior_download_gens.drain(..) {
                 self.downloads.close_tab(tab_id, old_gen);
             }
         }
@@ -449,7 +449,7 @@ impl EngineManager {
         self.permissions.on_tab_closed(tab_id);
         tab.menu.cancel_all();
         tab.prompts.dismiss_all();
-        tab.host.close_browser(1);
+        tab.close_cef(true, &self.events);
         self.release_tab_context(tab_id);
         if !tab.isolated
             && !tab.is_popup
@@ -463,7 +463,7 @@ impl EngineManager {
         self.on_tab_closed_lifecycle(tab_id);
         self.permissions.on_tab_closed(tab_id);
         let hibernated_gens = self.hibernated_downloads.remove(&tab_id);
-        if let Some(tab) = self.tabs.remove(&tab_id) {
+        if let Some(mut tab) = self.tabs.remove(&tab_id) {
             tab.cpu_shm.lock().unwrap().release(&self.out_tx);
             if self.prompt_shared.release_trace(tab_id) {
                 self.send_internal_cdp(&tab.host, "Tracing.end", json!({}));
@@ -472,7 +472,7 @@ impl EngineManager {
             tab.menu.cancel_all();
             tab.prompts.dismiss_all();
             tab.download_alive.store(false, Ordering::Release);
-            tab.host.close_browser(1);
+            tab.close_cef(true, &self.events);
             self.downloads.close_tab(tab_id, tab.download_gen);
             for old_gen in tab.prior_download_gens {
                 self.downloads.close_tab(tab_id, old_gen);

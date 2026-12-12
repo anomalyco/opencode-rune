@@ -564,6 +564,23 @@ impl Checkout {
         xor
     }
 
+    /// Whether any parked server currently has running sessions, queued steering/compaction inbox
+    /// work, or in-flight requests (untracked, zero checkout swaps).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn has_parked_active_work(&self) -> bool {
+        self.slot.parked.iter().any(|(_, _, half)| {
+            Tracked::untracked(&half.store)
+                .with_browser_rpc_data(|_, running, inboxes, _, requests| {
+                    !running.is_empty()
+                        || !requests.is_empty()
+                        || inboxes
+                            .values()
+                            .any(|i| i.steering().next().is_some() || i.compaction.is_some())
+                })
+                .unwrap_or(false)
+        })
+    }
+
     /// Order-independent untracked stamp of every parked server's handle, listing, `sessions`, and
     /// `running` versions (`0` when no parked servers exist). O(1) cached on quiet frames, zero SipHash.
     #[cfg(not(target_arch = "wasm32"))]
@@ -579,6 +596,14 @@ impl Checkout {
         let stamp = self.compute_parked_browser_rpc_stamp();
         self.parked_rpc_cache.set((pv, hv, cv, stamp));
         stamp
+    }
+
+    /// Untracked check whether any parked server half has in-flight or unmerged `session_pages` work.
+    pub(crate) fn has_parked_page_work_in_flight(&self) -> bool {
+        self.slot
+            .parked
+            .iter()
+            .any(|(_, _, half)| Tracked::untracked(&half.pages).has_in_flight_work())
     }
 
     #[cfg(not(target_arch = "wasm32"))]

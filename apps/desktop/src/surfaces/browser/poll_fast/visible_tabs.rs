@@ -16,12 +16,40 @@ pub(in super::super) struct FastVisibleTabs {
     buf: [(Option<SessionPane>, u64); 3],
     len: usize,
     extra: Vec<(Option<SessionPane>, u64)>,
+    pub(in super::super) sibling_guards: super::SiblingListedGuards,
+    sibling_len: usize,
     pub(in super::super) cacheable: bool,
 }
 
 impl FastVisibleTabs {
     fn new(cacheable: bool) -> Self {
-        Self { buf: [(None, 0); 3], len: 0, extra: Vec::new(), cacheable }
+        Self {
+            buf: [(None, 0); 3],
+            len: 0,
+            extra: Vec::new(),
+            sibling_guards: [None; 3],
+            sibling_len: 0,
+            cacheable,
+        }
+    }
+
+    fn note_listed_kind(&mut self, kind: ListedKeyKind) {
+        if let ListedKeyKind::CachedInstanceNonBrowser { plugin_idx, surface_ver, cacheable } = kind {
+            if !cacheable {
+                self.cacheable = false;
+                return;
+            }
+            let guard = super::SiblingListedGuard { plugin_idx, surface_ver };
+            if self.sibling_guards[..self.sibling_len].contains(&Some(guard)) {
+                return;
+            }
+            if self.sibling_len < self.sibling_guards.len() {
+                self.sibling_guards[self.sibling_len] = Some(guard);
+                self.sibling_len += 1;
+            } else {
+                self.cacheable = false;
+            }
+        }
     }
 
     fn contains_id(&self, id: u64) -> bool {
@@ -59,6 +87,7 @@ pub(in super::super) fn refresh_viewports_and_match_track<I>(
     app: &App,
     panes: poll::OpenPanes,
     side_closing: bool,
+    occluded_pane_tabs: &[u64],
     current: I,
 ) -> bool
 where
@@ -108,6 +137,7 @@ where
     matches!(vis.slide, poll::CloseSlide::Idle)
         && !side_closing
         && same_track
+        && vis.occluded_pane_tabs == occluded_pane_tabs
         && host_vis.iter().copied().eq(current.map(|(_, id)| id))
 }
 
@@ -115,7 +145,31 @@ where
 enum ListedKeyKind {
     Browser(u64),
     StaticNonBrowser,
-    CachedInstanceNonBrowser,
+    CachedInstanceNonBrowser {
+        plugin_idx: usize,
+        surface_ver: (Option<u64>, u64, u64),
+        cacheable: bool,
+    },
+}
+
+#[inline]
+fn dep_covered_by_vis_stamp(dep: &crate::plugin_host::cx::Dep) -> bool {
+    use crate::plugin_host::cx::Dep;
+    matches!(
+        dep,
+        Dep::Terminals(_)
+            | Dep::FilesMissing(_, _)
+            | Dep::Store(_, _)
+            | Dep::MemoryStore(_, _)
+            | Dep::Console
+            | Dep::Updater
+            | Dep::Locale
+            | Dep::Narrow
+            | Dep::Routed
+            | Dep::Server
+            | Dep::StoredPanels(_)
+            | Dep::Panel(_, _)
+    )
 }
 
 fn live_browser_tab_id(
@@ -162,7 +216,11 @@ fn classify_listed_key(
         }
         return live_browser_tab_id(app, host, key).map(ListedKeyKind::Browser);
     }
-    let owner = plugins.list.iter().find(|p| p.manifest.id == plugin && p.running())?;
+    let (plugin_idx, owner) = plugins
+        .list
+        .iter()
+        .enumerate()
+        .find(|(_, p)| p.manifest.id == plugin && p.running())?;
     let script = owner.adopted_script()?;
     // Collect candidate list panel IDs onto the stack under a short `contribs` borrow so
     // `stamp_surface_deps` below never nests a second `RefCell` borrow on `contribs`.
@@ -210,8 +268,9 @@ fn classify_listed_key(
             open_len += 1;
         }
     }
+    let surface_ver = owner.half.surface_version(Some(script));
     let mut h = std::hash::DefaultHasher::new();
-    (owner.half.surface_version(Some(script)), &open_buf[..open_len]).hash(&mut h);
+    (surface_ver, &open_buf[..open_len]).hash(&mut h);
     let asked = h.finish();
     let map = plugins.panel_listed.borrow();
     for (buf, len) in &list_panels[..list_len] {
@@ -224,7 +283,12 @@ fn classify_listed_key(
         if stamp_surface_deps(app, plugins, &entry.reads) == entry.read
             && entry.tabs.iter().any(|t| t.instance == id && t.pinned != Some(true))
         {
-            return Some(ListedKeyKind::CachedInstanceNonBrowser);
+            let cacheable = entry.reads.iter().all(dep_covered_by_vis_stamp);
+            return Some(ListedKeyKind::CachedInstanceNonBrowser {
+                plugin_idx,
+                surface_ver,
+                cacheable,
+            });
         }
     }
     None
@@ -270,7 +334,8 @@ pub(in super::super) fn try_fast_visible_pane_tabs(
     let act = tabs.active.as_deref()?;
     let act_kind = classify_listed_key(app, plugins, host, view_sid, act, tabs, builtin_browser_ok)?;
     let act_pane = session_tab_pane(tabs, act);
-    let mut out = FastVisibleTabs::new(!matches!(act_kind, ListedKeyKind::CachedInstanceNonBrowser));
+    let mut out = FastVisibleTabs::new(true);
+    out.note_listed_kind(act_kind);
 
     for pane in SESSION_PANES {
         let pane_open = match pane {
@@ -291,9 +356,7 @@ pub(in super::super) fn try_fast_visible_pane_tabs(
                 return None;
             }
             let kind = classify_listed_key(app, plugins, host, view_sid, sel, tabs, builtin_browser_ok)?;
-            if matches!(kind, ListedKeyKind::CachedInstanceNonBrowser) {
-                out.cacheable = false;
-            }
+            out.note_listed_kind(kind);
             (sel, kind)
         };
         if app.shown_new_tab(sid, pane, Some(pane_key)).is_some() {

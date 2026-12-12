@@ -102,6 +102,11 @@ impl App {
     /// unless an external reference remains (such as `open_page` racing an undrained `pool.results`
     /// entry or a story fixture holding `Arc<Page>`).
     pub(super) fn show_page_arc(&mut self, page: std::sync::Arc<Page>, tx: &mut rune::Tx) {
+        rune::Tracked::untracked(&self.pages).sync_protected_tabs(
+            rune::Tracked::version(&self.tabs),
+            crate::servers::runtime::active(self),
+            rune::Tracked::untracked(&self.tabs),
+        );
         if let Some(pool) = &self.pages.pool {
             pool.adopt(&page);
         }
@@ -294,7 +299,7 @@ impl App {
     fn read_unsettled(&self, key: &super::Key, first_id: Option<&str>) {
         let (Some(pool), Some(t), Some(first)) = (&self.pages.pool, self.transcripts.get(&key.id), first_id) else { return };
         for m in t.messages.iter().filter(|m| m.id() < first && unsettled(m)).take(REFRESH) {
-            pool.enqueue(Job { epoch: 0, key: key.clone(), cursor: Some(m.id().to_owned()), limit: 1, lane: super::Lane::Speculative, had_resident: false, one: true, retry: super::worker::RetryState::Ready, preloaded: None });
+            pool.enqueue(Job::one(key.clone(), m.id().to_owned()));
         }
     }
 }

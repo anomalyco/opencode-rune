@@ -24,6 +24,56 @@ const LISTEN_TIMEOUT: Duration = Duration::from_secs(60);
 #[cfg(windows)]
 static SPAWN_SOCK_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Waits on Windows `CpuFirst` async DX12 handover before spawning the sidecar so hybrid
+/// iGPU + dGPU systems never launch with `adapter_luid == None` onto DXGI Adapter 0.
+#[cfg(windows)]
+fn wait_win_launch_target(
+    initial_software: bool,
+    is_current: impl Fn() -> bool,
+) -> Option<(bool, Option<(i32, u32)>)> {
+    use crate::client::{WinStartupTier, win_startup_tier_gate};
+    const HANDOVER_TIMEOUT: Duration = Duration::from_secs(10);
+    const POLL_SLICE: Duration = Duration::from_millis(16);
+
+    if initial_software {
+        return Some((true, None));
+    }
+    if let Some(luid) = rune::native_surface::windows::adapter_luid() {
+        return Some((false, Some(luid)));
+    }
+    let started = Instant::now();
+    let (lock, cvar) = win_startup_tier_gate();
+    let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    loop {
+        if !is_current() {
+            return None;
+        }
+        if let Some(luid) = rune::native_surface::windows::adapter_luid() {
+            return Some((false, Some(luid)));
+        }
+        match *state {
+            WinStartupTier::Software => return Some((true, None)),
+            WinStartupTier::HardwareGpu => {
+                let luid = rune::native_surface::windows::adapter_luid();
+                return Some((luid.is_none(), luid));
+            }
+            WinStartupTier::Untracked | WinStartupTier::AwaitingHandover
+                if started.elapsed() >= HANDOVER_TIMEOUT =>
+            {
+                let luid = rune::native_surface::windows::adapter_luid();
+                // Never spawn accelerated D3D11 mode without a settled DX12 adapter LUID.
+                return Some((luid.is_none(), luid));
+            }
+            WinStartupTier::Untracked | WinStartupTier::AwaitingHandover => {
+                let (next, _) = cvar
+                    .wait_timeout(state, POLL_SLICE)
+                    .unwrap_or_else(PoisonError::into_inner);
+                state = next;
+            }
+        }
+    }
+}
+
 /// The engine at `bin`, serving `sock` and keeping its sign-ins in `profile`, in the app's
 /// language. On settled software tiers (`software_frames == true`), passes `--cpu-frames` and
 /// omits GPU adapter / dmabuf render-node hints so the sidecar launches directly in supported
@@ -34,6 +84,7 @@ fn engine_command(
     profile: &Path,
     extension_args: &[String],
     software_frames: bool,
+    #[cfg(windows)] adapter_luid: Option<(i32, u32)>,
 ) -> Command {
     let mut cmd = Command::new(bin);
     cmd.arg("--socket")
@@ -41,6 +92,12 @@ fn engine_command(
         .arg("--lang")
         .arg(chromium_locale(opencode_i18n::locale().id()))
         .env(profile::PROFILE_ENV, profile);
+    // Redirect Unix `TMPDIR` before `exec` so libSystem, Foundation, AppKit, and Chromium's
+    // `ProcessSingleton` never touch macOS `/var/folders` even before `main()` runs.
+    #[cfg(unix)]
+    if let Some(temp) = prepare_unix_tmpdir_for_spawn(profile) {
+        cmd.env("TMPDIR", &temp).env("TMP", &temp).env("TEMP", &temp);
+    }
     for spec in extension_args {
         cmd.arg("--extension").arg(spec);
     }
@@ -60,7 +117,7 @@ fn engine_command(
     #[cfg(any(windows, target_os = "linux"))]
     if !software_frames {
         #[cfg(windows)]
-        if let Some((high, low)) = rune::native_surface::windows::adapter_luid() {
+        if let Some((high, low)) = adapter_luid {
             cmd.arg("--adapter-luid").arg(format!("{high},{low}"));
         }
         #[cfg(target_os = "linux")]
@@ -69,6 +126,121 @@ fn engine_command(
         }
     }
     cmd
+}
+
+/// Maximum Unix `TMPDIR` length leaving safe headroom inside `sockaddr_un.sun_path` for
+/// Chromium's `ProcessSingleton` temp directory and `SingletonSocket` (matches
+/// `apps/browser-engine/src/startup/temp.rs`).
+#[cfg(target_os = "macos")]
+const MAX_UNIX_TMPDIR_BYTES: usize = 36;
+#[cfg(all(unix, not(target_os = "macos")))]
+const MAX_UNIX_TMPDIR_BYTES: usize = 48;
+
+#[cfg(unix)]
+const UNIX_TEMP_PREFIX: &str = "oc-";
+
+#[cfg(unix)]
+fn is_valid_unix_tmpdir(path: &Path) -> bool {
+    path.as_os_str().len() <= MAX_UNIX_TMPDIR_BYTES && !path.to_string_lossy().contains(',')
+}
+
+#[cfg(unix)]
+fn canonical_profile_path(profile: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(profile) {
+        return c;
+    }
+    if let (Some(parent), Some(name)) = (profile.parent(), profile.file_name())
+        && let Ok(c_parent) = std::fs::canonicalize(parent)
+    {
+        return c_parent.join(name);
+    }
+    profile.to_path_buf()
+}
+
+/// Prepares the deterministic private `0700` Unix temp directory for `profile` before spawning
+/// the engine (creating/verifying only — never deleting children, because a still-exiting engine
+/// may hold `profile/engine.lock` until the new sidecar acquires it).
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn prepare_unix_tmpdir_for_spawn(profile: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    let in_profile = profile.join("Temp");
+    if is_valid_unix_tmpdir(&in_profile)
+        && std::fs::DirBuilder::new().recursive(true).mode(0o700).create(profile).is_ok()
+        && ensure_private_unix_dir(&in_profile)
+    {
+        return Some(in_profile);
+    }
+    // SAFETY: `geteuid` takes no pointers and returns this process's effective UID.
+    let uid = unsafe { libc::geteuid() };
+    let tag = unix_profile_tag(profile);
+    let candidate = PathBuf::from(format!("/tmp/{UNIX_TEMP_PREFIX}{uid}-{tag}"));
+    (is_valid_unix_tmpdir(&candidate) && ensure_private_unix_dir(&candidate)).then_some(candidate)
+}
+
+/// Collision-resistant 64-bit (16 lowercase hex chars) hash of the canonical profile path.
+#[cfg(unix)]
+fn unix_profile_tag(profile: &Path) -> String {
+    use sha2::{Digest as _, Sha256};
+    use std::os::unix::ffi::OsStrExt as _;
+    let canonical = canonical_profile_path(profile);
+    let digest = Sha256::digest(canonical.as_os_str().as_bytes());
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]
+    )
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn ensure_private_unix_dir(path: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    match std::fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return false,
+    }
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c_path` is a valid NUL-terminated path; `O_NOFOLLOW | O_DIRECTORY` refuses
+    // symlinks and non-directories atomically in the kernel.
+    let raw_fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        return false;
+    }
+    // SAFETY: `raw_fd` is a newly opened descriptor owned exclusively by this scope.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `fd` is a valid open directory descriptor and `st` is writable memory for `fstat`.
+    if unsafe { libc::fstat(fd.as_raw_fd(), st.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: `fstat` succeeded and initialized `st`.
+    let st = unsafe { st.assume_init() };
+    // SAFETY: `geteuid` takes no pointers and returns this process's effective UID.
+    let uid = unsafe { libc::geteuid() };
+    if st.st_uid != uid || (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return false;
+    }
+    if (st.st_mode & 0o7777) != 0o700 {
+        // SAFETY: `fd` is an open directory owned by `uid`; `fchmod` avoids path-based TOCTOU.
+        let rc = unsafe { libc::fchmod(fd.as_raw_fd(), 0o700) };
+        if rc != 0 {
+            return false;
+        }
+    }
+    true
 }
 
 fn chromium_locale(id: &str) -> &str {
@@ -158,6 +330,12 @@ pub(crate) fn spawn_and_attach(
     if !link.current() {
         return;
     }
+    #[cfg(windows)]
+    let Some((resolved_software, win_adapter_luid)) =
+        wait_win_launch_target(link.software_frames, || link.current())
+    else {
+        return;
+    };
     profile::wait_until_free(profile, profile::UNLOCK_WAIT);
     if !link.current() {
         return;
@@ -165,6 +343,10 @@ pub(crate) fn spawn_and_attach(
     let spawn_sock = prepare_spawn_socket(sock, profile);
     let mut link = link.clone();
     link.sock = spawn_sock.clone();
+    #[cfg(windows)]
+    {
+        link.software_frames = resolved_software;
+    }
     crate::prompts::scrub_chromium_preferences_for_older_engine(profile, &link.profile_permissions);
     #[cfg(windows)]
     if let Some(dir) = engine.bin.parent()
@@ -185,7 +367,15 @@ pub(crate) fn spawn_and_attach(
             link.software_frames,
         ),
     );
-    let mut cmd = engine_command(&engine.bin, &spawn_sock, profile, &link.extension_args, link.software_frames);
+    let mut cmd = engine_command(
+        &engine.bin,
+        &spawn_sock,
+        profile,
+        &link.extension_args,
+        link.software_frames,
+        #[cfg(windows)]
+        win_adapter_luid,
+    );
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

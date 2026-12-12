@@ -1,5 +1,5 @@
 //! Markdown files read as prose in the file viewer: drawn with the replies' renderer and look,
-//! virtualized by verified top-level document structure above [`MIN_VIRTUAL_BLOCKS`], with a
+//! virtualized by verified document structure and rendering cost, with a
 //! toolbar toggle to the source, ⌘F over the rendered text, and persisted wrap defaults.
 
 mod actions;
@@ -29,11 +29,16 @@ pub use index::MIN_VIRTUAL_BLOCKS;
 use crate::{FilesHost, FilesPane, SessionFiles};
 use cache::PreparedDoc;
 
+/// Parse dialect for rendered Markdown files: enables clickable HTTP(S) URLs inside inline code
+/// spans while keeping parse caches unified across rendering, block indexing, and ⌘F search.
+pub(crate) const DIALECT: rune_kit::markdown::Dialect =
+    rune_kit::markdown::Dialect::new().autolink_code(true);
+
 /// The rendered column's width: a comfortable line for reading.
 pub const READ_W: f32 = 720.0;
 
 /// Bigger Markdown files open as source by default (`PreviewMode::Auto`), while explicit
-/// `Preview` renders documents of any size with block virtualization above [`MIN_VIRTUAL_BLOCKS`].
+/// `Preview` renders documents of any size with cost-based block virtualization.
 pub use opencode_code_view::data::RENDER_LIMIT;
 
 /// Storage namespace for persisted per-kind line wrap preferences.
@@ -321,9 +326,7 @@ pub(super) struct MdSliceOpts<M> {
     pub join_outer_selection: bool,
 }
 
-/// Shared `rune_kit::Markdown` builder used by both the flat path (`< MIN_VIRTUAL_BLOCKS`) and
-/// each mounted virtual row (`>= MIN_VIRTUAL_BLOCKS`), ensuring 100% identical link, tooltip,
-/// verified inline-code path, selection, and wrapping semantics.
+/// Both eager documents and virtual rows use the same links, tooltips, selection and wrapping.
 pub(super) fn build_markdown_slice<H: FilesHost + 'static>(
     p: &Pal,
     sid: &str,
@@ -335,6 +338,7 @@ pub(super) fn build_markdown_slice<H: FilesHost + 'static>(
 ) -> El {
     let (sid_link, path_link) = (sid.to_owned(), path.to_owned());
     let mut md = Markdown::borrowed()
+        .dialect(DIALECT)
         // Outside the timeline, so not its selection colour (`quote-highlight.css`).
         .style(markdown_style(p, p.text, READ_W).selection(p.selection))
         .highlights(opts.highlights)
