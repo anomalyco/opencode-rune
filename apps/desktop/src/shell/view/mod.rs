@@ -166,7 +166,7 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
     let layout = if narrow { crate::layout_state::TabLayout::Horizontal } else { s.tab_layout() };
     // A phone's notch, status bar and home indicator (a browser's safe area; zero natively),
     // plus any overlay soft keyboard inset (both raw logical points before `zoom`). Drop bottom
-    // safe area while the keyboard resizes the layout viewport (`packages/app/src/runtime/platform/keyboard.ts:17-24`).
+    // safe area while the keyboard resizes the layout viewport (paired with `packages/app/src/runtime/platform/keyboard.ts:17-24`'s visual/layout viewport height check).
     let kb_resizes = cx.keyboard_resizes_viewport();
     let mut safe = cx.safe_area().map(|inset| inset / zoom);
     if kb_resizes {
@@ -228,7 +228,7 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
             crate::stories::page(s, p, st)
         }
         None if s.window.is_settings() => settings_window::shell(s, cx),
-        None => shell(s, cx),
+        None => shell(s, cx, zoom),
     };
     inner = inner
         .children(s.kernel.overlay_dispatcher.render_all(s, cx))
@@ -394,7 +394,7 @@ pub(crate) fn session_timeline_visible(s: &App) -> bool {
     !s.loading_session(id) && s.displayed_session(id) == Some(id.as_str())
 }
 
-fn shell(s: &App, cx: &mut Cx<App>) -> El {
+fn shell(s: &App, cx: &mut Cx<App>, zoom: f32) -> El {
     let p = &pal(s.dark(cx));
     cx.time_scale(crate::knobs::time_scale(s));
     let w = sidebar::effective_w(s);
@@ -452,7 +452,7 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
     let bleed = cfg!(target_arch = "wasm32") && s.sidebar_shown_w() == 0.0 && win_w == 0.0 && dock.is_none() && !bottom.visible && !right.visible;
     let kb = opencode_ui::style::keyboard_inset();
     let kb_resizes = opencode_ui::style::keyboard_resizes_viewport();
-    let area = safe_area::Insets::new(session_view::style::safe_area(), cx.safe_area()[2], bleed, kb, kb_resizes);
+    let area = safe_area::Insets::new(session_view::style::safe_area(), cx.safe_area(), bleed, kb, zoom);
     let touch_bar = composer::touch::bar(s, p).map(|bar| {
         bar.pl(8.0 + area.inset_l).pr(8.0 + area.inset_r).min_h(57.0 + area.bar_inset_b).h(57.0 + area.bar_inset_b).pb(area.bar_inset_b)
     });
