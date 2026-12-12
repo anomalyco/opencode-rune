@@ -157,10 +157,6 @@ fn blur_slot<T: 'static>(
 
 fn any_settings_focused(sp: &crate::settings::pages::State) -> bool {
     sp.search.focused
-        || matches!(
-            &sp.accounts,
-            crate::settings::pages::providers::Accounts::Renaming { field, .. } if field.focused
-        )
         || sp.find.query.focused
         || sp.fonts.ui.focused
         || sp.fonts.code.focused
@@ -173,13 +169,28 @@ fn any_settings_focused(sp: &crate::settings::pages::State) -> bool {
         || sp.projects.filter.focused
         || sp.project.name.focused
         || sp.project.startup.focused
-        || sp.project.rename.focused
         || sp.nav_show_days.focused
         || sp.secrets.editor.as_ref().is_some_and(|ed| ed.name.focused || ed.value.focused)
 }
 
-/// Clears text-input focus across the composer, suggestions, pickers, dialogs, settings, find,
-/// switchers, rename fields, and plugin editors when the OS soft keyboard dismisses on touch.
+fn blur_settings_inputs(sp: &mut crate::settings::pages::State) {
+    sp.search.focused = false;
+    sp.find.query.focused = false;
+    sp.fonts.blur();
+    sp.theme_picker.blur();
+    sp.shortcuts.filter.focused = false;
+    sp.projects.filter.focused = false;
+    sp.project.name.focused = false;
+    sp.project.startup.focused = false;
+    sp.nav_show_days.focused = false;
+    sp.secrets.blur();
+}
+
+/// Clears focus across non-rename text inputs (composer, search, suggestions, pickers, dialogs,
+/// settings, find, switchers, files/terminal find, question/quote editors, automations, sidebar
+/// filter, and plugin editors) when the OS soft keyboard dismisses on touch. Inline rename
+/// editors are intentionally left to Rune's own focused-editor blur so unrelated `focusout`
+/// events cannot prematurely commit or cancel an active rename.
 pub fn dismiss_touch_keyboard(s: &mut App) -> bool {
     let mut changed = false;
     if rune::Tracked::untracked(&s.composer).focused {
@@ -210,7 +221,7 @@ pub fn dismiss_touch_keyboard(s: &mut App) -> bool {
         s,
         &crate::settings::SETTINGS_PAGES,
         any_settings_focused,
-        crate::settings::pages::State::blur_fields,
+        blur_settings_inputs,
     );
     changed |= blur_slot(
         s,
@@ -230,28 +241,26 @@ pub fn dismiss_touch_keyboard(s: &mut App) -> bool {
         |ps| ps.search.focused,
         |ps| ps.search.focused = false,
     );
+    // Modal rename dialog uses explicit Save/Cancel actions (no blur-commit); leave inline
+    // `m.edit` to Rune's own editor blur handling.
     changed |= blur_slot(
         s,
         &crate::session_menu::MENUS,
-        |m| m.edit.focused || m.dialog_edit.focused,
-        |m| {
-            m.edit.focused = false;
-            m.dialog_edit.focused = false;
-        },
+        |m| m.dialog_edit.focused,
+        |m| m.dialog_edit.focused = false,
     );
     changed |= blur_slot(
         s,
         &crate::connect::CONNECT,
         |c| {
             c.dialog()
-                .is_some_and(|o| o.search.focused || o.entry.focused || o.field.focused || o.rename.focused)
+                .is_some_and(|o| o.search.focused || o.entry.focused || o.field.focused)
         },
         |c| {
             if let Some(o) = c.dialog_mut() {
                 o.search.focused = false;
                 o.entry.focused = false;
                 o.field.focused = false;
-                o.rename.focused = false;
             }
         },
     );
@@ -377,33 +386,8 @@ pub fn dismiss_touch_keyboard(s: &mut App) -> bool {
     changed |= blur_slot(
         s,
         &crate::tabs::groups::TAB_GROUPS,
-        |tg| {
-            tg.filter.focused
-                || matches!(
-                    &tg.rename,
-                    crate::tabs::groups::Rename::Arming { field, .. }
-                        | crate::tabs::groups::Rename::Editing { field, .. }
-                        if field.focused
-                )
-        },
-        |tg| {
-            tg.filter.focused = false;
-            match &mut tg.rename {
-                crate::tabs::groups::Rename::Arming { field, .. }
-                | crate::tabs::groups::Rename::Editing { field, .. } => field.focused = false,
-                crate::tabs::groups::Rename::Idle => {}
-            }
-        },
-    );
-    changed |= blur_slot(
-        s,
-        &crate::tabs::sections::SECTIONS,
-        |sec| sec.naming.focused() == Some(true),
-        |sec| {
-            if let Some(field) = sec.naming.field_mut() {
-                field.focused = false;
-            }
-        },
+        |tg| tg.filter.focused,
+        |tg| tg.filter.focused = false,
     );
     if crate::plugin_host::field_focused(s) {
         crate::plugin_host::blur_fields(s);
@@ -412,14 +396,15 @@ pub fn dismiss_touch_keyboard(s: &mut App) -> bool {
     changed
 }
 
-/// Like [`dismiss_touch_keyboard`], and also clears Rune's active focus target via [`Tx::blur`].
+/// Like [`dismiss_touch_keyboard`], and also clears Rune's active text focus via [`Tx::blur`]
+/// only when a text input is focused (preserving focus on buttons and non-text controls).
 pub fn dismiss_touch_keyboard_tx(s: &mut App, tx: &mut Tx) -> bool {
     let changed = dismiss_touch_keyboard(s);
-    let had_focus = tx.focused().is_some();
-    if changed || had_focus {
+    let had_text_focus = tx.text_focused();
+    if had_text_focus {
         tx.blur();
     }
-    changed || had_focus
+    changed || had_text_focus
 }
 
 pub fn active_session_id(s: &App) -> Option<&str> {
