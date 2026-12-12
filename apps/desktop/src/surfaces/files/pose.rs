@@ -14,8 +14,7 @@ use crate::App;
 
 /// Resolves the certified `RetainedLayerId` when `(sid, path)` is this window's single designated
 /// `PoseOnly` Files HTML scroll owner (`None` for non-HTML, tables, Find bar open, custom plugin
-/// `FileViewer` overrides, active resizes/flights/drags, zoomed windows, or secondary `ui.codeView`
-/// surfaces).
+/// `FileViewer` overrides, active resizes/flights/drags, or secondary `ui.codeView` surfaces).
 pub(super) fn html_pose_layer_id(
     app: &App,
     p: &Pal,
@@ -86,12 +85,7 @@ fn certified_html_page(
     sid: &str,
     path: &str,
 ) -> Option<(u64, Arc<crate::files::html::Page>)> {
-    let zoom = app.effective_zoom_untracked();
-    if !is_html_path(path)
-        || (zoom - 1.0).abs() > 1e-4
-        || app.settings_open()
-        || app.fixture_run.stage.is_some()
-    {
+    if !is_html_path(path) || app.settings_open() || app.fixture_run.stage.is_some() {
         return None;
     }
     if rune::Tracked::untracked(&app.workspace_panes.panel_sidebar).is_dragging()
@@ -269,16 +263,14 @@ fn narrow_files_selected(app: &App, sid: &str) -> Option<String> {
 
 /// The pose key of the narrow Files view's selected file `path` in `sid`, drawn as source (not
 /// HTML) by a document `CodeDocState::pose_scroll_candidate` certifies, with quiet line comments,
-/// in a window at zoom 1, left to right, outside Settings and fixtures (`None` otherwise). The
+/// in a left-to-right window, outside Settings and fixtures (`None` otherwise). The
 /// viewer adds the measured overflow after its build commits it. O(1) in documents and highlight
 /// chunks.
 ///
 /// Reads `LINE_COMMENTS` tracked: the narrow view caches on `Dep::Files` only, so a comment,
 /// selection, focus or mode change must rebuild it (dropping the layer) through this stamp.
 fn certified_narrow_code(app: &App, sid: &str, path: &str) -> Option<u64> {
-    let zoom = app.effective_zoom_untracked();
-    if (zoom - 1.0).abs() > 1e-4
-        || app.settings_open()
+    if app.settings_open()
         || app.fixture_run.stage.is_some()
         || opencode_i18n::direction() == opencode_i18n::Direction::Rtl
     {
