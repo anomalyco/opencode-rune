@@ -233,7 +233,7 @@ pub(crate) fn consolidated_list_visible_uids(s: &App) -> Vec<String> {
     consolidated_uids_from(s, &drafts, &groups)
 }
 
-fn recent_status(s: &App, here: &opencode_kit::servers::ServerKey, id: &str) -> RecentStatus {
+pub(super) fn recent_status(s: &App, here: &opencode_kit::servers::ServerKey, id: &str) -> RecentStatus {
     let muted = preferences::muted(here, id);
     match s.tab_status(id) {
         Some(crate::TabStatus::Attention) => RecentStatus::Attention,

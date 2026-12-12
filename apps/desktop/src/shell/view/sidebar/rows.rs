@@ -443,7 +443,18 @@ pub(super) fn recent_tab_row(
                     return;
                 }
                 s.open(&open_id, tx);
-                tx.scroll_into_view_in("recent-scroll", scroll_vkey.clone());
+                // Opening an unread/attention session under `GroupBy::Status` moves it to `status:read`;
+                // skip the reveal so we neither target a stale key nor yank scroll out of the clicked group.
+                let moved = scroll_vkey
+                    .strip_prefix("rg-row-status:")
+                    .and_then(|rest| rest.split_once('\0'))
+                    .is_some_and(|(pre_status, _)| {
+                        let here = crate::servers::runtime::active(s);
+                        super::recent::recent_status(s, here, &open_id).id() != pre_status
+                    });
+                if !moved {
+                    tx.scroll_into_view_in("recent-scroll", scroll_vkey.clone());
+                }
             })
             .on_hover_change(move |s: &mut App, inside, tx: &mut Tx| {
                 tx.live_only();
