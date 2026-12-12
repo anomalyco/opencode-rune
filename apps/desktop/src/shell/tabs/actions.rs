@@ -562,6 +562,7 @@ impl App {
                 self.hibernate_browser_tabs_for_session(&id);
             }
         }
+        tx.request_cold_trim();
         self.save_tabs();
     }
 

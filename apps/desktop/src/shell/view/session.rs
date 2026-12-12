@@ -224,9 +224,9 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, w
             // the timeline while `has_pills` stays constant (`ours.md` §3.2) and 1-line
             // `line_reveal` ticks reuse `pills`, `session-header`, and `composer-dock` whole.
             // Nor does a session whose folder is gone (`region.tsx`: `above` hides while `missing()`).
-            let pills_inputs = (
+            let native_pills_inputs = (
                 (id, palette_key, locale_id, hover_none, settled_software, device_scale),
-                (s.narrow(), s.layout.narrow.sm(), composer_surfaces_ver, pill_tip_ver),
+                (s.narrow(), s.layout.narrow.sm()),
                 (capsule_seen, capsule_stamp, session_chrome_id, sessions_lineage),
                 id_children_stamp.or_else(|| children_stamp.map(|(c, _)| c)),
                 (
@@ -244,10 +244,11 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, w
                     (s.kernel.slots.cell_id(&crate::todos::TODO_OPEN), s.kernel.slots.version(&crate::todos::TODO_OPEN)),
                 ),
             );
+            let pills_inputs = (native_pills_inputs, composer_surfaces_ver, pill_tip_ver);
             let (pill_count, pill_list, pills_rev) = if child || location_missing {
                 (0, Vec::new(), 0)
             } else {
-                pills_region(s, p, id, pills_inputs)
+                pills_region(s, p, id, pills_inputs, native_pills_inputs, pill_tip_ver)
             };
             let pill_lift_bits = session_view::jump::pills_lift(s, shown, pill_count > 0).to_bits();
             (pill_count, pill_list, pills_rev, pill_lift_bits)
@@ -452,24 +453,80 @@ fn narrow_find_bar(s: &App, p: &Pal, hairline: f32) -> Option<El> {
     )
 }
 
-/// Isolates [`pills`] in its own `"session-pills"` region keyed without `shown_stamp` or
-/// `s.line_hold` while LRU-caching exact pill count so empty frames skip mounting an empty pill
-/// group and multi-pill frames preserve exact `pill_count` for `over_scroll_counted`.
-fn pills_region(s: &App, p: &Pal, id: &str, pills_inputs: impl std::hash::Hash) -> (usize, Vec<El>, u64) {
+/// Deterministic semantic fingerprint of visible plugin composer pills for `id` (label, title,
+/// icon, tone, rows, VM id, open menu state, and — only when a plugin pill is shown —
+/// `pill_tip_ver`), keeping `session-content-{target}` warm across unchanged `plugin:goal` churn.
+fn plugin_pills_semantic_hash(s: &App, id: &str, pill_tip_ver: u64) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let plugins = rune::Tracked::untracked(&s.plugins);
+    let mut h = DefaultHasher::new();
+    let mut any_shown = false;
+    for ((key, sid), entry) in plugins.pill_answers.borrow().iter() {
+        if sid != id {
+            continue;
+        }
+        let Some(view) = entry.value.as_ref() else {
+            continue;
+        };
+        any_shown = true;
+        (*key, entry.vm, view.label.as_str(), view.title.as_deref(), view.icon.as_deref(), view.tone.map(|t| t.as_str()))
+            .hash(&mut h);
+        if let Some(rows) = view.rows.as_ref() {
+            rows.len().hash(&mut h);
+            for row in rows {
+                (row.id.as_str(), row.label.as_str(), row.icon.as_deref(), row.tone.map(|t| t.as_str()), row.detail.as_deref())
+                    .hash(&mut h);
+            }
+        }
+    }
+    if !any_shown {
+        return 0;
+    }
+    let open_pill = match &plugins.overlay {
+        crate::plugin_host::Overlay::PillMenu { plugin, id: pill_id, anchor, .. } => {
+            Some((plugin.as_ref(), pill_id.as_str(), anchor.as_str()))
+        }
+        _ => None,
+    };
+    (open_pill, pill_tip_ver).hash(&mut h);
+    h.finish().max(1)
+}
+
+/// Isolates [`pills`] in its own `"session-pills-{id}"` region keyed without `shown_stamp` or
+/// `s.line_hold` while LRU-caching exact pill count and semantic revision so empty frames skip
+/// mounting an empty pill group and unchanged pill frames keep `session-content-{target}` warm.
+fn pills_region(
+    s: &App,
+    p: &Pal,
+    id: &str,
+    pills_inputs: impl std::hash::Hash,
+    native_pills_inputs: impl std::hash::Hash,
+    pill_tip_ver: u64,
+) -> (usize, Vec<El>, u64) {
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
-    use std::hash::{DefaultHasher, Hasher};
+    use std::hash::{DefaultHasher, Hash, Hasher};
     const CAP: usize = 32;
     thread_local! {
         static PRESENT: RefCell<VecDeque<(u64, usize, u64)>> = const { RefCell::new(VecDeque::new()) };
-        static NEXT_REV: Cell<u64> = const { Cell::new(1) };
     }
-    let next_rev = || {
-        NEXT_REV.with(|c| {
-            let r = c.get().wrapping_add(1).max(1);
-            c.set(r);
-            r
-        })
+    let store_present = |key: u64, n: usize, rev: u64| {
+        PRESENT.with_borrow_mut(|entries| {
+            if let Some(pos) = entries.iter().position(|(k, _, _)| *k == key) {
+                entries.remove(pos);
+            } else if entries.len() >= CAP {
+                entries.pop_front();
+            }
+            entries.push_back((key, n, rev));
+        });
+    };
+    let semantic_rev = |n: usize| -> u64 {
+        if n == 0 {
+            return 0;
+        }
+        let mut sh = DefaultHasher::new();
+        (n, &native_pills_inputs, plugin_pills_semantic_hash(s, id, pill_tip_ver)).hash(&mut sh);
+        sh.finish().max(1)
     };
     // Keep enclosing `page` subscribed to `SHELLS` and `TODO_OPEN` even on cached-empty
     // early returns so pill openings/toggles always invalidate.
@@ -499,22 +556,16 @@ fn pills_region(s: &App, p: &Pal, id: &str, pills_inputs: impl std::hash::Hash) 
     });
     let (count, rev) = match built_count.get() {
         Some(n) => {
-            let rev = if n > 0 { next_rev() } else { 0 };
-            PRESENT.with_borrow_mut(|entries| {
-                if let Some(pos) = entries.iter().position(|(k, _, _)| *k == key) {
-                    entries.remove(pos);
-                } else if entries.len() >= CAP {
-                    entries.pop_front();
-                }
-                entries.push_back((key, n, rev));
-            });
+            let rev = semantic_rev(n);
+            store_present(key, n, rev);
             (n, rev)
         }
         None => match cached {
             Some((n, rev)) => (n, rev),
             None => {
                 let n = pills(s, p, id).len();
-                let rev = if n > 0 { next_rev() } else { 0 };
+                let rev = semantic_rev(n);
+                store_present(key, n, rev);
                 (n, rev)
             }
         },

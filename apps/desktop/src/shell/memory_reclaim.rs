@@ -131,16 +131,31 @@ pub(crate) fn poll(s: &mut App, tx: &mut rune::Tx, changed: bool) {
     let _ = win_compact_event(s, now, false);
     let input_waiting = tx.input_waiting();
     // O(1) steady-state short-circuit when nothing changed, no input is waiting, and the active
-    // sweep deadline has not arrived.
-    if !changed
-        && !input_waiting
-        && let Some(sl) = s.kernel.slots.try_untracked(&SWEEP)
-        && sl.last_input.get() == InputActivity::Quiet
-        && let Some(due) = sl.phase.next_due()
-        && now + 1e-6 < due
-    {
+    // sweep deadline has not arrived. Linux still observes sharp live-heap drops first.
+    let quiet_scheduled = (!changed && !input_waiting)
+        .then(|| {
+            s.kernel.slots.try_untracked(&SWEEP).and_then(|sl| {
+                (sl.last_input.get() == InputActivity::Quiet)
+                    .then(|| sl.phase.next_due().filter(|&due| now + 1e-6 < due).map(|_| sl.phase))
+                    .flatten()
+            })
+        })
+        .flatten();
+    if let Some(prev) = quiet_scheduled {
         #[cfg(target_os = "windows")]
         maintenance::poll_windows_post_boot(s, now, false);
+        #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
+        if linux_purge::observe_live_heap()
+            && matches!(prev, MemorySweep::Scheduled { due } if now + linux_purge::FAST_DROP_DELAY_SECS + 1e-6 < due)
+            && let Some(epoch) = linux_purge::try_arm_fast_sweep()
+        {
+            let mut next = prev;
+            let effect = step_sweep(&mut next, SweepEvent::SharpDrop { now, epoch });
+            if next != prev { commit_phase(s, prev, next, now); }
+            if let SweepEffect::Schedule(fast_due) = effect { tx.wake_at(fast_due); }
+        }
+        #[cfg(any(target_arch = "wasm32", target_os = "windows", target_os = "macos"))]
+        let _ = prev;
         return;
     }
     let active = changed || !s.running.is_empty();
@@ -527,9 +542,7 @@ pub(crate) fn on_tab_closed(
             let _ = step_user_retain(&mut s.kernel.slots.get_or_default(&SWEEP).user_retain, UserRetainEvent::ExternalRetained { dropped });
         }
     }
-    if was_shown || !dropped_ids.is_empty() {
-        tx.request_cold_trim();
-    }
+    tx.request_cold_trim();
     if !dropped_ids.is_empty() {
         let (files_vis, review_vis) = (s.files_visible(), s.review_surface_visible());
         sweep_code_view_after_close(s, files_vis, review_vis);
