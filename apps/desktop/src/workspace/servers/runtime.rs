@@ -738,10 +738,9 @@ fn refit(s: &mut App) {
         // The same server under a new listing (it signed us out, moved, or took us back): what the
         // window read of it stays on screen in the new half, rather than blanking until it reloads.
         let kept = peer::reading(s);
-        peer::leave_server(s);
+        peer::leave_and_touch_server(s);
         let (meta, mut half) = new_half(s, &key, false);
         half.swap(s);
-        Tracked::untracked(&half.store).touch_server_data();
         peer::keep_reading(s, kept);
         s.checkout.slot.meta = meta;
         s.checkout.state_untracked().snap_stamps.forget(&key);

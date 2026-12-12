@@ -10,7 +10,6 @@ use opencode_i18n::t;
 
 mod auto_sections;
 pub(crate) mod customized;
-mod list_rows;
 mod list_stamp;
 mod menu;
 pub(crate) mod grouping;
@@ -375,9 +374,7 @@ fn contents(s: &App, p: &Pal, top: f32, peek_shown: bool, inputs: impl std::hash
         .pb(10.0)
         // Shares the session header's 48px centre line with the traffic lights; drags the window.
         // A titlebar row above holds the toggle instead (`titlebar.tsx` on Windows).
-        .children(has_native_header.then(|| {
-            list_rows::native_header(s, p, chrome.lights_end, header_slots_iter.take().unwrap_or_default())
-        }))
+        .children(has_native_header.then(|| native_header(s, p, chrome.lights_end, header_slots_iter.take().unwrap_or_default())))
         .children(header_standalone.then(|| {
             row()
                 .key("plugin-sidebar-header")
@@ -405,6 +402,27 @@ fn contents(s: &App, p: &Pal, top: f32, peek_shown: bool, inputs: impl std::hash
         }))
         .children(selection::bar(s, p))
         .children(crate::plugin_host::sidebar_items(s, p))
+}
+
+/// Native sidebar header row (macOS/Linux side tabs), isolated in its own `"sidebar-header"`
+/// region when no dynamic plugin header slots are mounted so tab switches reuse it whole.
+fn native_header(s: &App, p: &Pal, lights_end: f32, header_slots: Vec<El>) -> El {
+    let build_row = |slots: Option<Vec<El>>| {
+        row().w_full().h(48.0).mb(2.0).gap(8.0).center_y().window_drag()
+            .child(el().key("lights").w((lights_end - INSET_START).max(0.0)).h(28.0))
+            .children(cfg!(target_os = "linux").then(|| crate::app_menu::button(s, p).ml(-2.0)))
+            .child(spacer())
+            .children(slots.map(|items| row().key("plugin-sidebar-header").gap(4.0).center_y().no_window_drag().children(items)))
+            .child(el().key("toggle-slot").size(28.0, 28.0))
+    };
+    if !header_slots.is_empty() {
+        return build_row(Some(header_slots)).key("sidebar-header");
+    }
+    let inputs = (
+        (p.theme, p.generation, p.dark, p.forced, p.readable, opencode_ui::readability::stamp()),
+        opencode_i18n::locale().id(), lights_end.to_bits(), session_view::scroller::device_scale().to_bits(),
+    );
+    rune::region_with("sidebar-header", inputs, || build_row(None))
 }
 
 /// Home, Search sessions and New session; Customize trades Home for Settings at the end;
@@ -473,8 +491,8 @@ fn list(s: &App, p: &Pal) -> El {
         NavSurface::Customize => customized::customized(s, p),
         NavSurface::Recent => recent::recent(s, p),
         NavSurface::ConsolidatedList => recent::recent_consolidated(s, p),
-        NavSurface::ConsolidatedSections => sections::list(s, p, list_rows::pinned_vertical(s, p, true)),
-        NavSurface::ConsolidatedTabs => list_rows::consolidated_side_tabs(s, p),
+        NavSurface::ConsolidatedSections => sections::list(s, p, pinned_area::vertical(s, p, true)),
+        NavSurface::ConsolidatedTabs => pinned_area::side_tabs(s, p),
         NavSurface::TabGroups => tab_groups::list(s, p),
         NavSurface::Sections => sections::list(s, p, None),
         NavSurface::NewNavSessions => crate::shell::navigation::list::view(s, p),

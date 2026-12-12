@@ -162,8 +162,8 @@ impl Half {
     /// `MediaStore` (closing any open lightbox and trimming to the parked warm floor), clears any
     /// non-empty inactive picker LRU cache, and bumps `HALF_RPC_VER`.
     ///
-    /// Leaves unchanged swapped-out `Half` and `ServerData` `Tracked` cell versions untouched so
-    /// cold per-session memos (`session-page-*`, `session-content-*`, `timeline-fade-*`,
+    /// Leaves unchanged swapped-out `Half` (11 cells) and `ServerData` (10 cells) `Tracked`
+    /// versions untouched so cold per-session memos (`session-content-*`, `timeline-fade-*`,
     /// `session-pills-*`, and virtual row memos) remain valid when returning to this server; each
     /// server owns distinct `Tracked::id`s and `s.checkout.touch()` invalidates active views.
     pub(super) fn park_outgoing(&mut self) {
