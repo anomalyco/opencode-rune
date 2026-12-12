@@ -2,6 +2,8 @@
 //! PsychoScript VMs, delivering host signals, and the per-frame `poll` loop.
 
 mod signals;
+#[path = "sync.rs"]
+pub(super) mod sync;
 
 pub use self::signals::fire_named;
 use self::signals::{VmDispatchCtx, dispatch_vm_work, fire_disposing};
@@ -12,7 +14,7 @@ use rune_psychoscript::{ErrorKind, LogLevel, Script};
 use std::sync::atomic::Ordering;
 
 use super::boot::save_record;
-use super::trust::step_trust;
+use super::trust::{step_trust, step_trust_local};
 use super::{app_half, dormant, hot, plugin, poll_state, sources, vm};
 use crate::App;
 use crate::plugin_host::{
@@ -52,7 +54,14 @@ fn start(app: &mut App, i: usize) {
         let id = app.plugins.list[i].manifest.id.clone();
         stores::load(app, vec![id.clone()], false, move |app, tx| {
             if let Some(i) = app.plugins.find(&id).filter(|&i| matches!(app.plugins.list[i].life, Life::Loading)) {
-                start_loaded(app, i);
+                if app.plugins.disabled.contains(&id) {
+                    app.plugins.list[i].life = Life::Disabled;
+                    crate::plugin_host::contrib::bump();
+                    bump();
+                    poll_state::mark_dirty(app);
+                } else {
+                    start_loaded(app, i);
+                }
                 rune::Tracked::touch(&app.plugins);
                 tx.instant();
             }
@@ -220,6 +229,7 @@ pub fn dispose_window(app: &mut App, reason: opencode_plugin_spec::DisposeReason
     let slot = app.kernel.slots.get_mut(&WINDOW_DISPOSE);
     if *slot == WindowDisposePhase::Disposed { return; }
     *slot = WindowDisposePhase::Disposed;
+    sync::unregister(&app.window.id);
     #[cfg(target_os = "macos")]
     if reason == opencode_plugin_spec::DisposeReason::WindowClose && !app.any_other_live_window() { app_half::ensure_menubar_halves(app); }
     for i in 0..app.plugins.list.len() {
@@ -306,9 +316,11 @@ pub fn reload(app: &mut App, i: usize, prepared: Option<hot::Prepared>) {
     app.plugins.list[i].precompiled = None;
     super::precompile::clear(app, &app.plugins.list[i].manifest.id);
     if app.plugins.list[i].tier.needs_trust() {
-        step_trust(app, i, TrustEvent::FilesChanged(prepared.hash.clone()));
+        step_trust_local(app, i, TrustEvent::FilesChanged(prepared.hash.clone()));
         if !app.plugins.list[i].trust.allows() {
-            app_half::stop(&app.plugins.list[i].manifest.id.clone());
+            let id = app.plugins.list[i].manifest.id.clone();
+            sync::broadcast_trust_invalidated(app, &id, prepared.hash.clone());
+            app_half::stop(&id);
             return drive(app, i, LifeEvent::NeedTrust);
         }
     }
@@ -462,6 +474,7 @@ pub fn poll(app: &mut App, fresh: bool, transcript_fresh: bool, watched_stamp: u
         app.plugins.clock.set(now);
         return false;
     }
+    let sync_changed = sync::poll_window(app, tx);
     let (entry_epoch, entry_store_gen) = (epoch(), services::store::generation());
     let entry_wake_seq = rune::Tracked::untracked(&app.plugins).wake_seq.load(Ordering::Acquire);
     let poll_snap = poll_state::PollSnap { now, watched_stamp, transcript_stamp, entry_epoch, entry_store_gen, entry_wake_seq };
@@ -484,7 +497,7 @@ pub fn poll(app: &mut App, fresh: bool, transcript_fresh: bool, watched_stamp: u
     servers::poll_actions(app, tx);
     if metrics_flag_enabled() { mark(&app.plugins, now); }
     let asked = app.plugins.asked.replace(false);
-    let mut changed = false;
+    let mut changed = sync_changed;
     let focused_pill = tx.focused().and_then(|k| k.strip_prefix("plugin-titlebar-"));
     if app.plugins.titlebar_focus.as_deref() != focused_pill {
         app.plugins.titlebar_focus = focused_pill.map(str::to_owned);
@@ -694,26 +707,39 @@ pub fn toggle(app: &mut App, id: &str, tx: &mut Tx) {
         // Running, Reloading, Dormant, and Errored plugins are enabled (switch ON): clicking
         // disables them cleanly (stopping any errored script and revoking third-party trust).
         Life::Running(_) | Life::Reloading(_) | Life::Errored { .. } | Life::Dormant => {
+            let revoke_trust = p.tier.needs_trust();
             dormant::forget(app, id);
             drive(app, i, LifeEvent::Disable);
-            app_half::stop(id);
-            server_sources::forget(id);
             app.plugins.disabled.insert(id.to_owned());
             // A plugin from outside the app: the OK goes with the switch, so on again asks again.
-            step_trust(app, i, TrustEvent::Revoke);
+            step_trust_local(app, i, TrustEvent::Revoke);
+            // Broadcast sibling window disables before stopping the shared app half.
+            sync::broadcast_disable(app, id, revoke_trust);
+            app_half::stop(id);
+            server_sources::forget(id);
         }
         // Deferred after "Not now" (switch OFF): the first click re-opens the trust prompt.
         Life::AwaitingTrust => {
             if matches!(p.trust, Trust::Granting { .. }) { return; }
             let allows = p.trust.allows();
             app.plugins.disabled.remove(id);
-            if allows { drive(app, i, LifeEvent::Load); } else { step_trust(app, i, TrustEvent::Ask); }
+            if allows {
+                drive(app, i, LifeEvent::Load);
+                sync::broadcast_enable(app, id);
+            } else {
+                step_trust(app, i, TrustEvent::Ask);
+            }
         }
         Life::Disabled => {
             let allows = p.trust.allows();
             app.plugins.disabled.remove(id);
-            if allows { drive(app, i, LifeEvent::Load); }
-            else { step_trust(app, i, TrustEvent::Ask); drive(app, i, LifeEvent::NeedTrust); }
+            if allows {
+                drive(app, i, LifeEvent::Load);
+                sync::broadcast_enable(app, id);
+            } else {
+                step_trust(app, i, TrustEvent::Ask);
+                drive(app, i, LifeEvent::NeedTrust);
+            }
         }
         Life::Discovered | Life::Loading | Life::Refused(_) => return,
     }

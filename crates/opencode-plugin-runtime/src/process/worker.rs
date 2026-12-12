@@ -4,7 +4,10 @@ use std::sync::Arc;
 use std::sync::mpsc::channel;
 use std::time::Duration;
 
-use super::{DetachedSpawnGuard, Encoding, End, Event, Job, Killer, Life, LifeEvent, RESOLVER, platform};
+use super::{
+    DetachedSpawnGuard, Encoding, End, Event, Job, Killer, Life, LifeEvent, MAX_OUTPUT_BYTES,
+    RESOLVER, floor_char_boundary, platform,
+};
 
 /// On the supervisor queue: starts `job`'s process and the threads that read and wait for it.
 pub(super) fn start(mut job: Job) {
@@ -95,14 +98,13 @@ pub(super) fn start(mut job: Job) {
     })
     .count();
     drop(read_done);
-    if let Some(after) = job.spec.timeout {
+    if let Some(after) = job.spec.timeout
+        && job.ctl.is_active()
+    {
         let ctl = job.ctl.clone();
         std::thread::Builder::new()
             .name("plugin-process-timeout".into())
-            .spawn(move || {
-                std::thread::sleep(after);
-                ctl.step(LifeEvent::Stop(End::TimedOut));
-            })
+            .spawn(move || ctl.wait_timeout(after))
             .ok();
     }
     let waiter = job.clone();
@@ -153,9 +155,21 @@ impl StderrFile {
     }
 
     fn take(self, encoding: Option<Encoding>) -> String {
-        let bytes = std::fs::read(&self.0).unwrap_or_default();
+        let Ok(file) = std::fs::File::open(&self.0) else {
+            return String::new();
+        };
+        let mut bytes = Vec::new();
+        if file.take(MAX_OUTPUT_BYTES as u64).read_to_end(&mut bytes).is_err() && bytes.is_empty() {
+            return String::new();
+        }
         let mut decoder = Decoder::new(encoding);
-        decoder.decode(&bytes) + &decoder.flush()
+        let mut text = decoder.decode(&bytes);
+        text.push_str(&decoder.flush());
+        if text.len() > MAX_OUTPUT_BYTES {
+            let cut = floor_char_boundary(&text, MAX_OUTPUT_BYTES);
+            text.truncate(cut);
+        }
+        text
     }
 }
 
@@ -194,12 +208,17 @@ fn read(mut pipe: Box<dyn Read + Send>, stream: u8, job: &Job) {
 struct Decoder {
     utf16: Option<bool>,
     carry: Vec<u8>,
+    saw_output: bool,
 }
 
 impl Decoder {
     /// A decoder for `encoding`, or one that tells from the first chunk.
     fn new(encoding: Option<Encoding>) -> Decoder {
-        Decoder { utf16: encoding.map(|e| e == Encoding::Utf16Le), carry: Vec::new() }
+        Decoder {
+            utf16: encoding.map(|e| e == Encoding::Utf16Le),
+            carry: Vec::new(),
+            saw_output: false,
+        }
     }
 
     fn decode(&mut self, chunk: &[u8]) -> String {
@@ -207,11 +226,23 @@ impl Decoder {
         let mut bytes = std::mem::take(&mut self.carry);
         bytes.extend_from_slice(chunk);
         if utf16 {
-            let even = bytes.len() & !1;
-            self.carry = bytes.split_off(even);
+            let mut cut = bytes.len() & !1;
+            // Hold back a trailing UTF-16 high surrogate so a surrogate pair split across a
+            // chunk boundary decodes cleanly once the low surrogate arrives in the next chunk.
+            if cut >= 2 {
+                let last = u16::from_le_bytes([bytes[cut - 2], bytes[cut - 1]]);
+                if (0xD800..=0xDBFF).contains(&last) {
+                    cut -= 2;
+                }
+            }
+            self.carry = bytes.split_off(cut);
             let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
             let text = String::from_utf16_lossy(&units);
-            return text.strip_prefix('\u{feff}').map(str::to_owned).unwrap_or(text);
+            if !self.saw_output && !text.is_empty() {
+                self.saw_output = true;
+                return text.strip_prefix('\u{feff}').map(str::to_owned).unwrap_or(text);
+            }
+            return text;
         }
         let valid = match std::str::from_utf8(&bytes) {
             Ok(_) => bytes.len(),
@@ -224,6 +255,25 @@ impl Decoder {
 
     fn flush(&mut self) -> String {
         let rest = std::mem::take(&mut self.carry);
+        if rest.is_empty() {
+            return String::new();
+        }
+        if self.utf16 == Some(true) {
+            let even = rest.len() & !1;
+            let mut out: String = char::decode_utf16(
+                rest[..even].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)),
+            )
+            .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect();
+            if rest.len() & 1 != 0 {
+                out.push(char::REPLACEMENT_CHARACTER);
+            }
+            if !self.saw_output && !out.is_empty() {
+                self.saw_output = true;
+                return out.strip_prefix('\u{feff}').map(str::to_owned).unwrap_or(out);
+            }
+            return out;
+        }
         String::from_utf8_lossy(&rest).into_owned()
     }
 }
