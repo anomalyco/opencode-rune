@@ -89,10 +89,21 @@ pub trait NarrowHost: opencode_kernel::AppEnv {
         let _ = (p, uid);
         rune::el()
     }
+    /// Resolves both the descriptor and rendered 16 pt avatar of tab `uid` in a single lookup.
+    fn narrow_tab_with_avatar(&self, p: &Pal, uid: &str) -> Option<(NarrowTab, Option<El>)> {
+        let tab = self.narrow_tab(uid)?;
+        let avatar = (!tab.is_draft).then(|| self.tab_avatar(p, &tab.uid));
+        Some((tab, avatar))
+    }
 
     /// Every plugin-contributed narrow view offered for the routed session (`PanelSpec.mobile`).
     fn narrow_views(&self) -> Vec<NarrowView> {
         Vec::new()
+    }
+    /// Narrow structural stamp of everything rendered by `location_trigger` for `session_id`,
+    /// enabling `rune::memo` caching on the narrow location bar when `Some`.
+    fn location_bar_stamp(&self, _session_id: &str) -> Option<u64> {
+        None
     }
     /// Renders the session location trigger for the narrow location bar, or `None` if session `session_id` is absent.
     fn location_trigger(&self, p: &Pal, session_id: &str) -> Option<El> {

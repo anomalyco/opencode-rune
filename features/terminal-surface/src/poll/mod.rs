@@ -211,14 +211,16 @@ enum TabCommit<'a> {
         tab: &'a TerminalTab,
         snap_gen: u64,
         scrollbar: Option<terminal::ScrollbarSnapshot>,
+        marks_hash: Option<u64>,
         ime: (ImeSyncState, PendingImeWake),
         screen: RegionToken,
         scrollbar_token: Option<RegionToken>,
+        marks_token: Option<RegionToken>,
     },
 }
 
 /// Routes pure live PTY output and 2 Hz cursor blink updates atomically into each mounted tab's
-/// `RetainedRegion` handles (`screen` + `scrollbar`) via `Tx::invalidate_region`.
+/// `RetainedRegion` handles (`screen` + `scrollbar` + `marks`) via `Tx::invalidate_region`.
 ///
 /// Validates EVERY dirty tab before mutating any `Cell` or `Tx` wake, returning `true` only when
 /// every visible dirty tab was spliced through its mounted `RetainedRegion` with zero outer
@@ -246,7 +248,7 @@ fn try_route_retained_updates(
             if !gen_changed && !(blink_flipped && tab_focused) {
                 continue;
             }
-            let mounted = tab.retained.both_mounted();
+            let mounted = tab.retained.all_mounted();
             let shown = mounted
                 || is_tab_shown(host, &tab.id)
                 || (story && active_id == Some(tab.id.as_str()));
@@ -289,13 +291,17 @@ fn try_route_retained_updates(
                     }
                 }
                 let sb_changed = snap.scrollbar != tab.retained.last_scrollbar.get();
+                let marks_hash = retained::hash_marks(&snap);
+                let marks_changed = marks_hash != tab.retained.last_marks_hash.get();
                 commits.push(TabCommit::Content {
                     tab,
                     snap_gen: cur_gen,
                     scrollbar: sb_changed.then_some(snap.scrollbar),
+                    marks_hash: marks_changed.then_some(marks_hash),
                     ime: (next_ime, ime_wake),
                     screen: tab.retained.screen.token(),
                     scrollbar_token: sb_changed.then(|| tab.retained.scrollbar.token()),
+                    marks_token: marks_changed.then(|| tab.retained.marks.token()),
                 });
             } else {
                 commits.push(TabCommit::Blink(tab.retained.screen.token()));
@@ -311,9 +317,11 @@ fn try_route_retained_updates(
                 tab,
                 snap_gen,
                 scrollbar,
+                marks_hash,
                 ime: (next_ime, wake),
                 screen,
                 scrollbar_token,
+                marks_token,
             } => {
                 tab.retained.ime_sync.set(next_ime);
                 match wake {
@@ -324,9 +332,15 @@ fn try_route_retained_updates(
                 if let Some(sb) = scrollbar {
                     tab.retained.last_scrollbar.set(sb);
                 }
+                if let Some(mh) = marks_hash {
+                    tab.retained.last_marks_hash.set(mh);
+                }
                 tab.retained.last_gen.set(snap_gen);
                 tx.invalidate_region(screen);
                 if let Some(token) = scrollbar_token {
+                    tx.invalidate_region(token);
+                }
+                if let Some(token) = marks_token {
                     tx.invalidate_region(token);
                 }
             }
@@ -612,7 +626,7 @@ pub fn poll_terminal(host: &mut dyn TerminalSurfaceHost, tx: &mut Tx) -> bool {
             let any_visible = host.terminal_untracked().workspaces.values().any(|ws| {
                 let active_id = ws_active_id(ws);
                 ws.tabs.iter().any(|tab| {
-                    tab.retained.both_mounted()
+                    tab.retained.all_mounted()
                         || is_tab_shown(host, &tab.id)
                         || (story && active_id == Some(tab.id.as_str()))
                 })

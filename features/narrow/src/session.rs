@@ -93,16 +93,63 @@ pub fn page<H: NarrowHost + 'static>(s: &H, p: &Pal, id: &str, conversation: imp
     {
         (None, None)
     } else {
-        let switcher = tabs(s, p, id, shown, chrome, &all);
+        let switcher = tabs_memo(s, p, id, shown, chrome, &all);
         if chrome.bottom { (None, Some(switcher)) } else { (Some(switcher), None) }
     };
     let page = col().key("session").grow(1.0).w_full().min_h(0.0).children(above);
     let page = if shown == CONVERSATION {
-        page.child(location_bar(s, p, id, chrome.hairline)).child(conversation())
+        page.child(location_bar_memo(s, p, id, chrome.hairline)).child(conversation())
     } else {
         page.child(view(s, p, id, shown, &all))
     };
     page.children(below)
+}
+
+fn tabs_memo<H: NarrowHost + 'static>(
+    s: &H,
+    p: &Pal,
+    id: &str,
+    shown: &str,
+    chrome: NarrowChrome,
+    all: &[NarrowView],
+) -> El {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    let more_open = s.narrow_state().more.is_open();
+    let has_more = all.iter().any(|v| v.kind != Kind::Tab) || s.has_more_views();
+    let mut h = DefaultHasher::new();
+    (
+        id,
+        shown,
+        more_open,
+        has_more,
+        chrome.hairline.to_bits(),
+        chrome.bottom,
+        opencode_ui::style::touch_controls(),
+        opencode_ui::scroller::device_scale().to_bits(),
+        (p.theme, p.generation, p.dark, p.forced, p.readable, opencode_ui::readability::stamp()),
+        opencode_i18n::locale().id(),
+    )
+        .hash(&mut h);
+    for v in all.iter().filter(|v| v.kind == Kind::Tab) {
+        (v.id.as_str(), v.title.as_str()).hash(&mut h);
+    }
+    rune::memo("narrow-view-tabs", h.finish(), || tabs(s, p, id, shown, chrome, all))
+}
+
+fn location_bar_memo(host: &dyn NarrowHost, p: &Pal, id: &str, hairline: f32) -> El {
+    let Some(stamp) = host.location_bar_stamp(id) else {
+        return location_bar(host, p, id, hairline);
+    };
+    let key = (
+        stamp,
+        (p.theme, p.generation, p.dark, p.forced, p.readable, opencode_ui::readability::stamp()),
+        hairline.to_bits(),
+        opencode_ui::style::touch_controls(),
+        opencode_ui::scroller::device_scale().to_bits(),
+        opencode_i18n::locale().id(),
+    );
+    rune::memo("narrow-location", key, || location_bar(host, p, id, hairline))
 }
 
 /// `session-mobile-view-navigation`: 36 tall, a 1 px `border-base` rule along its foot, each
