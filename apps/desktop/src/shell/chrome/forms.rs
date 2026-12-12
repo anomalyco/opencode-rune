@@ -116,7 +116,7 @@ impl App {
             Tracked::token(&self.services.session_states).record();
             Tracked::token(&self.projects).record();
             Tracked::token(&self.settings).record();
-            let _ = &*self.checkout.state;
+            Tracked::token(self.checkout.tracked()).record();
             let _ = self.kernel.slots.get(&crate::question::QUESTION);
             let _ = self.kernel.slots.get(&crate::new_worktree::NEW_WORKTREE);
             return idx.and_then(|i| self.pending.get(i)).map(Pending::id);
