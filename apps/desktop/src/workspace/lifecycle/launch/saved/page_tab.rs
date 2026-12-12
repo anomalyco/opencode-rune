@@ -61,7 +61,16 @@ pub(crate) fn left(s: &mut App) {
 pub(crate) fn root_of<'a>(s: &'a App, sid: &'a str) -> &'a str {
     match &Tracked::untracked(&s.launch).page_tab {
         PageTab::Held { session, root } if session == sid && s.missing_ancestor(sid).is_some() => root.as_str(),
-        _ => s.root_of(sid),
+        _ => {
+            let root = s.root_of(sid);
+            if root == sid
+                && s.session_untracked(sid).is_none()
+                && let Some(p) = crate::session_state::known_parent_here(s, sid)
+            {
+                return s.root_of(p);
+            }
+            root
+        }
     }
 }
 

@@ -21,6 +21,37 @@ pub enum Verb {
     Updated,
 }
 
+/// How an [`Event`] carries a subagent session reference.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum EventSession {
+    /// Confirmed by the server (`metadata.sessionID` or a finished notice's `childID`), or
+    /// carried on a non-error follow-up call.
+    Confirmed(String),
+    /// Unconfirmed `input.sessionID` on a `ToolStatus::Error` call without `metadata.sessionID`.
+    Unconfirmed(String),
+    /// A `ToolStatus::Error` call with neither `metadata.sessionID` nor `input.sessionID`:
+    /// no child session was created, so title-prefix fallback must not guess a sibling.
+    Rejected,
+}
+
+/// Borrowed view of how a subagent event resolves its child session against its parent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SubagentTarget<'a> {
+    Confirmed(&'a str),
+    Unconfirmed(&'a str),
+    ByTitle(&'a str),
+    None,
+}
+
+impl<'a> SubagentTarget<'a> {
+    pub fn confirmed(self) -> Option<&'a str> {
+        match self {
+            Self::Confirmed(id) => Some(id),
+            Self::Unconfirmed(_) | Self::ByTitle(_) | Self::None => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Event {
     pub verb: Verb,
@@ -31,9 +62,35 @@ pub struct Event {
     /// What opening the row lists: a subagent's task or a shell's command.
     pub title: Option<String>,
     pub agent: Option<String>,
-    pub session: Option<String>,
+    pub session: Option<EventSession>,
+    pub error: Option<String>,
     pub shell: Option<String>,
     pub count: Option<u64>,
+}
+
+impl Event {
+    pub fn confirmed_session(&self) -> Option<&str> {
+        match &self.session {
+            Some(EventSession::Confirmed(id)) => Some(id),
+            Some(EventSession::Unconfirmed(_) | EventSession::Rejected) | None => None,
+        }
+    }
+
+    pub fn subagent_target(&self) -> SubagentTarget<'_> {
+        match &self.session {
+            Some(EventSession::Confirmed(id)) => SubagentTarget::Confirmed(id),
+            Some(EventSession::Unconfirmed(id)) => SubagentTarget::Unconfirmed(id),
+            Some(EventSession::Rejected) => SubagentTarget::None,
+            None if self.failed => SubagentTarget::None,
+            None => SubagentTarget::ByTitle(self.title.as_deref().unwrap_or("")),
+        }
+    }
+}
+
+fn clean_error(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    let body = trimmed.strip_prefix("Error:").unwrap_or(trimmed).trim();
+    (!body.is_empty()).then(|| body.to_owned())
 }
 
 /// What a subagent or background shell call says happened (`toolEvent`), without expanding raw
@@ -50,8 +107,16 @@ pub fn tool_event_summary(
     let subagent = kind == Kind::Subagent;
     let follow_up = subagent && summary.input_session_id().is_some();
     let running = *status == ToolStatus::Running;
+    let errored = *status == ToolStatus::Error;
     let non_empty = |s: Option<&str>| s.filter(|x| !x.is_empty()).map(str::to_owned);
-    let item = |verb, failed| Event {
+    let subagent_session = || match (non_empty(summary.meta_session_id()), non_empty(summary.input_session_id())) {
+        (Some(id), _) => Some(EventSession::Confirmed(id)),
+        (None, Some(id)) if errored => Some(EventSession::Unconfirmed(id)),
+        (None, Some(id)) => Some(EventSession::Confirmed(id)),
+        (None, None) if errored => Some(EventSession::Rejected),
+        (None, None) => None,
+    };
+    let item = |verb, failed: bool| Event {
         verb,
         kind,
         failed,
@@ -59,7 +124,8 @@ pub fn tool_event_summary(
         title: non_empty(if subagent { summary.input.description() } else { summary.input.command() })
             .or_else(|| subagent.then(|| summary.title(name)).filter(|t| !t.is_empty())),
         agent: if subagent { summary.agent_non_empty().map(str::to_owned) } else { None },
-        session: if subagent { summary.subagent_session().map(str::to_owned) } else { None },
+        session: if subagent { subagent_session() } else { None },
+        error: failed.then(|| clean_error(summary.error())).flatten(),
         shell: if subagent { None } else { non_empty(summary.shell_id()) },
         count: summary.repeat_count(),
     };
@@ -72,7 +138,7 @@ pub fn tool_event_summary(
         summary.meta_status() == Some("running") || summary.input.input_background == Some(true)
     };
     let verb = if background { Verb::Started } else { Verb::Ran };
-    if *status == ToolStatus::Error {
+    if errored {
         if super::rules::stopped_summary(status, summary) {
             return Some(item(Verb::Stopped, false));
         }
@@ -99,7 +165,8 @@ pub fn notice_event(n: &Notice) -> Option<Event> {
         running: false,
         title: f.data.clone().filter(|t| !t.is_empty()),
         agent: f.agent.clone(),
-        session: f.child.clone(),
+        session: f.child.as_deref().filter(|id| !id.is_empty()).map(|id| EventSession::Confirmed(id.to_owned())),
+        error: None,
         shell: f.shell.clone(),
         count: None,
     })
@@ -109,7 +176,7 @@ pub fn notice_event(n: &Notice) -> Option<Event> {
 pub fn work_key(e: &Event) -> Option<(Kind, &str)> {
     match e.kind {
         Kind::Shell => e.shell.as_deref(),
-        Kind::Subagent => e.session.as_deref(),
+        Kind::Subagent => e.confirmed_session(),
     }
     .map(|id| (e.kind, id))
 }

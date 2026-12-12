@@ -43,7 +43,15 @@ fn react_heard(s: &mut App, h: &crate::events::Heard, motion_wanted: bool, need_
                         return None;
                     }
                     let sid = e.data["sessionID"].as_str()?;
-                    (open == sid || e.done.deleted.iter().any(|d| d == open)).then(|| open.clone())
+                    if open != sid && !e.done.deleted.iter().any(|d| d == open) {
+                        return None;
+                    }
+                    let surviving_parent = s
+                        .ancestors(open)
+                        .skip(1)
+                        .find(|anc| *anc != sid && !e.done.deleted.iter().any(|d| d == anc))
+                        .map(str::to_owned);
+                    Some((open.clone(), surviving_parent))
                 })
                 .flatten();
             let gone = open_deleted.is_some();
@@ -71,8 +79,8 @@ fn react_heard(s: &mut App, h: &crate::events::Heard, motion_wanted: bool, need_
                 moved = s.on_server_inbox_removed(&server, id, &[], true, tx);
             }
             if moved { *need_heard_check = true; }
-            if let Some(open_id) = open_deleted && !moved && s.route == Route::here(open_id.clone()) {
-                crate::session_state::missing(s, &open_id, tx);
+            if let Some((open_id, surviving_parent)) = open_deleted && !moved && s.route == Route::here(open_id.clone()) {
+                crate::session_state::missing_with_parent(s, &open_id, surviving_parent.as_deref(), tx);
             }
             // A session deleted or archived elsewhere leaves the sidebar on its springs, as an
             // archive here does (`tabs::strip_motion`), unless its page was showing: that

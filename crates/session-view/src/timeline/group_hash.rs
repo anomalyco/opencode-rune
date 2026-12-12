@@ -755,13 +755,11 @@ pub(super) fn subagent_row_stamp<S: TimelineHost>(s: &S, session: &str, step: &S
         let resolved = can_open
             .then(|| crate::activity::label::step_event(step))
             .flatten()
-            .and_then(|e| s.resolve_subagent(session, e.session.as_deref(), e.title.as_deref().unwrap_or("")).map(str::to_owned));
+            .and_then(|e| s.resolve_subagent(session, e.subagent_target()).map(str::to_owned));
         return (resolved, can_open, None);
     }
     let event = crate::activity::label::step_event(step);
-    let resolved = event
-        .as_ref()
-        .and_then(|e| s.resolve_subagent(session, e.session.as_deref(), e.title.as_deref().unwrap_or("")).map(str::to_owned));
+    let resolved = event.as_ref().and_then(|e| s.resolve_subagent(session, e.subagent_target()).map(str::to_owned));
     if let Some(t) = step.tool_ref() {
         let run = s.subagent_run(session, t.id, resolved.as_deref(), t.status);
         let waiting = resolved.as_deref().is_some_and(|c| s.subagent_waiting(c));
