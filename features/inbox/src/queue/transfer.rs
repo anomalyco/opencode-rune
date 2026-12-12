@@ -26,8 +26,19 @@ pub enum Phase {
     Waiting,
     /// The launch is in the air (`chrome` held at `0` until Rune releases it on landing).
     Flying,
-    /// Landed (`chrome` released to `1`); `chrome_fade` eases the row's actions in until `until`.
-    Fading { until: f64 },
+    /// Landed (`chrome` released to `1`); `chrome_fade` eases the row's actions in until `until_t`
+    /// on the active window's animation clock (`until` on `clock()` for parked servers).
+    Fading {
+        until: f64,
+        until_t: f64,
+        last_t: f64,
+        scale: f32,
+    },
+}
+
+#[inline]
+fn wake_scale(scale: f32) -> f64 {
+    f64::from(scale).max(1e-3)
 }
 
 /// One Pending face travelling down into its new tray row.
@@ -137,15 +148,24 @@ pub fn expire(host: &mut dyn QueueHost) -> bool {
 
 /// Transitions landed flights (`chrome >= 1.0`) into their `0.14 s` action fade-in, then retires
 /// completed fades cleanly at `0 Hz` without snapping `.live_opacity` early.
-pub fn settle(host: &mut dyn QueueHost, now: f64) -> bool {
-    if !host.queue_ops().values().any(|q| q.descent_needs_settle(now)) {
+pub fn settle(host: &mut dyn QueueHost, now: f64, now_t: f64, scale: f32, active: bool) -> bool {
+    if !host
+        .queue_ops()
+        .values()
+        .any(|q| q.descent_needs_settle(now, now_t, scale, active))
+    {
         return false;
     }
     let sessions: Vec<String> = host.queue_ops().keys().cloned().collect();
     let mut ended = Vec::new();
     for session in sessions {
         let Some(queue) = host.queue_ops_mut().get_mut(&session) else { continue };
-        ended.extend(queue.settle_phase(now).into_iter().map(|serial| (session.clone(), serial)));
+        ended.extend(
+            queue
+                .settle_phase(now, now_t, scale, active)
+                .into_iter()
+                .map(|serial| (session.clone(), serial)),
+        );
     }
     for (session, serial) in &ended {
         release(host, session, *serial);
@@ -214,20 +234,41 @@ impl Queue {
         })
     }
 
-    /// Earliest post-landing `chrome_fade` completion timestamp across active descents.
+    /// Earliest post-landing `chrome_fade` `clock()` deadline across active descents.
     pub fn fading_due(&self) -> Option<f64> {
         self.descents
             .iter()
             .filter_map(|d| match d.phase {
-                Phase::Fading { until } => Some(until),
+                Phase::Fading { until, .. } => Some(until),
                 _ => None,
             })
             .reduce(f64::min)
     }
 
-    /// Earliest timer or post-landing `chrome_fade` deadline for scheduling the next poll wake.
+    /// Earliest active-window `chrome_fade` wake deadline (`None` while paused at `0×` so a
+    /// stopped animation clock never arms a spurious wake).
+    pub fn active_fading_due(&self, now: f64, scale: f32) -> Option<f64> {
+        if !scale.is_finite() || scale <= 0.0 {
+            return None;
+        }
+        self.descents
+            .iter()
+            .filter_map(|d| match d.phase {
+                Phase::Fading { until, .. } if until.is_finite() && until > now + 1e-6 => Some(until),
+                _ => None,
+            })
+            .reduce(f64::min)
+    }
+
+    /// Earliest timer or post-landing `chrome_fade` deadline on `clock()` (used for parked servers).
     pub fn wake_due(&self) -> Option<f64> {
         self.due().into_iter().chain(self.fading_due()).reduce(f64::min)
+    }
+
+    /// Earliest timer or post-landing `chrome_fade` deadline on the active window (`None` for
+    /// paused `0×` fades while preserving `clock()` operation bounds in [`Self::due`]).
+    pub fn active_wake_due(&self, now: f64, scale: f32) -> Option<f64> {
+        self.due().into_iter().chain(self.active_fading_due(now, scale)).reduce(f64::min)
     }
 
     /// The id an optimistic Requeue has put in the tray while the write is out.
@@ -242,11 +283,16 @@ impl Queue {
         self.descents.iter().any(|d| d.phase == Phase::Waiting)
     }
 
-    pub(super) fn descent_needs_settle(&self, now: f64) -> bool {
+    pub(super) fn descent_needs_settle(&self, now: f64, now_t: f64, scale: f32, active: bool) -> bool {
         self.descents.iter().any(|d| match d.phase {
             Phase::Waiting => false,
             Phase::Flying => d.chrome.get() >= 1.0,
-            Phase::Fading { until } => now + 1e-6 >= until,
+            Phase::Fading { until, until_t, last_t, scale: prev_scale } if active => {
+                now_t + 1e-6 >= until_t
+                    || (scale - prev_scale).abs() > 1e-6
+                    || (scale > 0.0 && now + 1e-6 >= until && now_t > last_t + 1e-9)
+            }
+            Phase::Fading { until, .. } => now + 1e-6 >= until,
         })
     }
 
@@ -262,15 +308,37 @@ impl Queue {
     }
 
     /// Advances landed flights into [`Phase::Fading`] and returns serials whose `0.14 s` fade has
-    /// completed so `.live_opacity` detaches only after reaching `1.0`.
-    pub(super) fn settle_phase(&mut self, now: f64) -> Vec<u32> {
+    /// completed (`tx.t() >= until_t` on the active server, `clock() >= until` when parked) so
+    /// `.live_opacity` detaches only after reaching `1.0`.
+    pub(super) fn settle_phase(&mut self, now: f64, now_t: f64, scale: f32, active: bool) -> Vec<u32> {
+        let fade = f64::from(CHROME_FADE_SECS);
+        let denom = wake_scale(scale);
         let mut ended = Vec::new();
         for d in &mut self.descents {
-            match d.phase {
+            match &mut d.phase {
                 Phase::Flying if d.chrome.get() >= 1.0 => {
-                    d.phase = Phase::Fading { until: now + f64::from(CHROME_FADE_SECS) };
+                    d.phase = Phase::Fading {
+                        until: now + fade / denom,
+                        until_t: now_t + fade,
+                        last_t: now_t,
+                        scale,
+                    };
                 }
-                Phase::Fading { until } if now + 1e-6 >= until => ended.push(d.serial),
+                Phase::Fading { until, until_t, last_t, scale: prev_scale } if active => {
+                    if now_t + 1e-6 >= *until_t {
+                        ended.push(d.serial);
+                    } else if (scale - *prev_scale).abs() > 1e-6 {
+                        *prev_scale = scale;
+                        *last_t = now_t;
+                        *until = now + (*until_t - now_t).max(1e-3) / denom;
+                    } else if scale > 0.0 && now + 1e-6 >= *until && now_t > *last_t + 1e-9 {
+                        *last_t = now_t;
+                        *until = now + (*until_t - now_t).max(1e-3) / denom;
+                    }
+                }
+                Phase::Fading { until, .. } if !active && now + 1e-6 >= *until => {
+                    ended.push(d.serial);
+                }
                 _ => {}
             }
         }

@@ -5,6 +5,7 @@ pub use opencode_feature_inbox::queue::*;
 #[cfg(not(target_arch = "wasm32"))]
 mod story;
 
+use std::cell::Cell;
 use std::collections::HashMap;
 
 use opencode_feature_inbox::send_failed::SendFailedHost;
@@ -25,6 +26,8 @@ use crate::{App, Route, Source};
 pub(crate) struct ServerQueues {
     by_server: HashMap<ServerKey, HashMap<String, machine::Queue>>,
     empty: HashMap<String, machine::Queue>,
+    /// Window-scoped deadline currently armed under `QUEUE_TIMERS_WAKE_KEY`.
+    armed_wake: Cell<Option<f64>>,
 }
 
 impl ServerQueues {
@@ -156,6 +159,14 @@ impl QueueHost for App {
 
     fn hold_queue_replies(&self) -> bool {
         *self.kernel.slots.get(&QUEUE_HOLD)
+    }
+
+    fn time_scale(&self) -> f32 {
+        crate::knobs::time_scale(self)
+    }
+
+    fn timers_wake(&self) -> Option<&Cell<Option<f64>>> {
+        Some(&self.kernel.slots.untracked(&QUEUE_OPS).armed_wake)
     }
 
     fn queue_flights(&self, session: &str) -> bool {
@@ -480,11 +491,14 @@ impl App {
     }
 
     pub(crate) fn forget_server_queues(&mut self, server: &ServerKey) {
-        if let Some(runs) = self.kernel.slots.get_mut(&QUEUE_RUNS).by_server.remove(server) {
-            let mut runs = runs;
+        if let Some(mut runs) = self.kernel.slots.get_mut(&QUEUE_RUNS).by_server.remove(server) {
             runs.abort_all();
         }
-        self.kernel.slots.get_mut(&QUEUE_OPS).by_server.remove(server);
+        if let Some(ops) = self.kernel.slots.get_mut(&QUEUE_OPS).by_server.remove(server) {
+            for (session, mut queue) in ops {
+                leave_removed_queue(self, &session, &mut queue);
+            }
+        }
         self.kernel.slots.get_mut(&QUEUE_DRAG).by_server.remove(server);
     }
 

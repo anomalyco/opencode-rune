@@ -314,6 +314,14 @@ pub fn leave_edits(host: &mut dyn QueueHost) {
     }
 }
 
+/// Steps [`Event::Leave`] on a removed `(session, queue)` entry and applies any resulting
+/// [`Effect::Restore`] directly onto `host` (used when dropping a server's queue map).
+pub fn leave_removed_queue(host: &mut dyn QueueHost, session: &str, queue: &mut Queue) {
+    for effect in queue.step(Event::Leave, &[], &[]) {
+        let _ = apply_draft_effect(host, session, effect);
+    }
+}
+
 /// Escape cancels an open edit; Mod+Up opens the first queued prompt.
 pub fn key(host: &mut dyn QueueHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let plain = !ev.mods.shift && !ev.mods.alt;

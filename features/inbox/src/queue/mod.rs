@@ -4,6 +4,7 @@
 //! composer until the turn ends, where it can be steered (Send once the turn has stopped),
 //! taken back into the composer, or removed.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 
 use opencode_kit::client::{AgentInput, FileInput, PathAttachment, Prompt, SkillInput, Write};
@@ -21,7 +22,7 @@ pub mod run;
 pub mod transfer;
 pub mod view;
 
-pub use edit::{ConfirmedEdit, base_rows, composer_draft, confirm_edit, edit_queued, editing, key, leave_edit, leave_edits, park_edit, resume_edit, rows};
+pub use edit::{ConfirmedEdit, base_rows, composer_draft, confirm_edit, edit_queued, editing, key, leave_edit, leave_edits, leave_removed_queue, park_edit, resume_edit, rows};
 pub use restore::{Removed, RestoreTask, execute_restore, unwithdraw};
 pub use run::{QueueJob, QueueReply, RewriteTask, Run, Runs, apply_reply, execute_rewrite};
 pub use transfer::{Descent, flush as flush_descents};
@@ -43,9 +44,6 @@ pub struct EditWire {
     pub attachment_mentions: HashMap<String, Vec<opencode_kit::prompt::Mention>>,
 }
 
-/// Object-safe host boundary for the session prompt queue strip, edit-in-composer workflow,
-/// drag-to-reorder, and inbox SSE/listing reconciliation.
-///
 /// What became of a write offered quietly (`QueueHost::write_quiet`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Offered {
@@ -57,9 +55,9 @@ pub enum Offered {
     ReadOnly,
 }
 
-/// Every state transition, timer poll, key handler, and inbox event handler operates on
-/// `&dyn QueueHost` / `&mut dyn QueueHost`. Generic `H: QueueHost + 'static` bounds appear
-/// strictly on `rune::El` view wrappers in [`view`].
+/// Object-safe host boundary for the session prompt queue strip, edit-in-composer workflow,
+/// drag-to-reorder, and inbox SSE/listing reconciliation. Every state transition, timer poll,
+/// key handler, and inbox event handler operates on `&dyn QueueHost` / `&mut dyn QueueHost`.
 pub trait QueueHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     /// Per-session server inbox items and waiting notices.
     fn inboxes(&self) -> &HashMap<String, Inbox>;
@@ -87,19 +85,17 @@ pub trait QueueHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     fn queue_runs_mut(&mut self) -> &mut run::Runs;
 
     /// Whether the app is running against an offline fixture (mutates locally without a server).
-    fn is_fixture(&self) -> bool {
-        false
-    }
+    fn is_fixture(&self) -> bool { false }
     /// A story holds a fixture's reply to show a change while the server has not answered it.
-    fn hold_queue_replies(&self) -> bool {
-        false
-    }
+    fn hold_queue_replies(&self) -> bool { false }
     /// Whether this window may mutate live server state (live + `allow_send` + no storybook stage).
     fn can_write(&self) -> bool;
     /// Whether this live window is read-only (`--read-only` or unattended).
-    fn is_read_only(&self) -> bool {
-        false
-    }
+    fn is_read_only(&self) -> bool { false }
+    /// Window animation clock multiplier (`1.0` normal, `< 1.0` slow motion, `0.0` paused).
+    fn time_scale(&self) -> f32 { 1.0 }
+    /// Window-scoped cell tracking the deadline currently armed under `QUEUE_TIMERS_WAKE_KEY`.
+    fn timers_wake(&self) -> Option<&Cell<Option<f64>>> { None }
     /// Sends a server write; returns `false` when the write could not be queued.
     fn write(&mut self, write: Write) -> bool;
     /// [`Self::write`] without the host's own toast when the write can't go: the queue machine
@@ -109,24 +105,16 @@ pub trait QueueHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     }
     /// Whether a steered row in `session` flies out of the tray into its bubble (Smooth timeline
     /// while pinned at the tail so scrolled-up timelines never fly a bubble downward over the composer).
-    fn queue_flights(&self, session: &str) -> bool {
-        let _ = session;
-        false
-    }
+    fn queue_flights(&self, _session: &str) -> bool { false }
     /// Optional flight gate holding `Pending` invisible while a steered bubble flies into place.
-    fn pending_launch_gate(&self, prompt: &str) -> Option<rune::Live<f32>> {
-        let _ = prompt;
-        None
-    }
+    fn pending_launch_gate(&self, _prompt: &str) -> Option<rune::Live<f32>> { None }
     /// Builds the write used to send `prompt` to `session` (`Send`).
     fn send_write(&self, session: &str, prompt: Prompt) -> Write {
         Write::Send { session: session.to_owned(), prompt }
     }
 
     /// Whether `session`'s active draft has attachment blobs still hydrating from storage.
-    fn has_pending_draft_blobs(&self, _session: &str) -> bool {
-        false
-    }
+    fn has_pending_draft_blobs(&self, _session: &str) -> bool { false }
 
     /// Active composer text editor.
     fn composer(&self) -> &TextEdit;
@@ -145,37 +133,21 @@ pub trait QueueHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     /// Replaces staged composer file and path attachments (e.g. edit load/restore).
     fn set_composer_attachments(&mut self, files: Vec<Attachment>, paths: Vec<PathAttachment>);
     /// Selection context items currently staged on the composer.
-    fn composer_context(&self) -> &[opencode_runtime::ContextFile] {
-        &[]
-    }
+    fn composer_context(&self) -> &[opencode_runtime::ContextFile] { &[] }
     /// Replaces staged selection context items on the composer (edit load/restore).
-    fn set_composer_context(&mut self, context: Vec<opencode_runtime::ContextFile>) {
-        let _ = context;
-    }
+    fn set_composer_context(&mut self, _context: Vec<opencode_runtime::ContextFile>) {}
     /// Quote comments currently staged on the composer.
-    fn composer_quotes(&self) -> Vec<PromptComment> {
-        Vec::new()
-    }
+    fn composer_quotes(&self) -> Vec<PromptComment> { Vec::new() }
     /// Replaces staged quote comments on the composer (edit load/restore).
-    fn set_composer_quotes(&mut self, quotes: Vec<PromptComment>) {
-        let _ = quotes;
-    }
+    fn set_composer_quotes(&mut self, _quotes: Vec<PromptComment>) {}
     /// Whether the composer is currently in shell mode.
-    fn composer_shell(&self) -> bool {
-        false
-    }
+    fn composer_shell(&self) -> bool { false }
     /// Synchronizes the composer's shell mode when loading or restoring an edit stash.
-    fn sync_composer_shell(&mut self, shell: bool) {
-        let _ = shell;
-    }
+    fn sync_composer_shell(&mut self, _shell: bool) {}
     /// Takes all staged quote comments from the composer on admission.
-    fn take_composer_comments(&mut self) -> Vec<PromptComment> {
-        Vec::new()
-    }
+    fn take_composer_comments(&mut self) -> Vec<PromptComment> { Vec::new() }
     /// Clears pending code/diff line comments for `session` on admission.
-    fn clear_line_comments(&mut self, session: &str) {
-        let _ = session;
-    }
+    fn clear_line_comments(&mut self, _session: &str) {}
     /// Whether the active composer currently holds `session`'s draft (even mid-close before `show_draft` swaps).
     fn composer_holds_session(&self, session: &str) -> bool {
         self.active_session_id() == Some(session)
@@ -241,13 +213,9 @@ pub trait QueueHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     }
 
     /// Sibling durable-outbox host interface when the host also participates in `send_failed`.
-    fn send_failed(&self) -> Option<&dyn SendFailedHost> {
-        None
-    }
+    fn send_failed(&self) -> Option<&dyn SendFailedHost> { None }
     /// Mutable sibling durable-outbox host interface.
-    fn send_failed_mut(&mut self) -> Option<&mut dyn SendFailedHost> {
-        None
-    }
+    fn send_failed_mut(&mut self) -> Option<&mut dyn SendFailedHost> { None }
 }
 
 /// The open session's undelivered prompts.
@@ -524,7 +492,9 @@ pub fn poll_timers_parked(host: &mut dyn QueueHost, tx: &mut Tx) -> bool {
 
 fn poll_timers_inner(host: &mut dyn QueueHost, tx: &mut Tx, arm_wake: bool) -> bool {
     let now = host.clock();
-    let mut changed = transfer::settle(host, now) | transfer::expire(host);
+    let raw_scale = host.time_scale();
+    let scale = if raw_scale.is_finite() { raw_scale.max(0.0) } else { 1.0 };
+    let mut changed = transfer::settle(host, now, tx.t(), scale, arm_wake) | transfer::expire(host);
     let due: Vec<String> = host
         .queue_ops()
         .iter()
@@ -551,12 +521,39 @@ fn poll_timers_inner(host: &mut dyn QueueHost, tx: &mut Tx, arm_wake: bool) -> b
         }
     }
     changed |= transfer::flush(host, tx);
-    if arm_wake
-        && let Some(next) = host.queue_ops().values().filter_map(machine::Queue::wake_due).reduce(f64::min)
-    {
-        tx.wake_at_key(QUEUE_TIMERS_WAKE_KEY, next);
+    if arm_wake {
+        arm_timers_wake(host, now, scale, tx);
     }
     changed
+}
+
+fn arm_timers_wake(host: &dyn QueueHost, now: f64, scale: f32, tx: &mut Tx) {
+    let next = host
+        .queue_ops()
+        .values()
+        .filter_map(|q| q.active_wake_due(now, scale))
+        .filter(|d| d.is_finite())
+        .reduce(f64::min);
+    let Some(armed) = host.timers_wake() else {
+        if let Some(at) = next {
+            tx.wake_at_key(QUEUE_TIMERS_WAKE_KEY, at);
+        }
+        return;
+    };
+    let Some(at) = next else {
+        if armed.replace(None).is_some() {
+            tx.cancel_wake(QUEUE_TIMERS_WAKE_KEY);
+        }
+        return;
+    };
+    if let Some(prev) = armed.get()
+        && prev > now + 1e-9
+        && (prev - at).abs() <= 1e-9
+    {
+        return;
+    }
+    armed.set(Some(at));
+    tx.wake_at_key(QUEUE_TIMERS_WAKE_KEY, at);
 }
 
 /// `session.inbox.*` in the server's copy (`App::apply_shared`): a delivered prompt joins
