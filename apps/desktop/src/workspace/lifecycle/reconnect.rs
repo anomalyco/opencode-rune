@@ -418,15 +418,78 @@ pub fn unanswered(s: &mut App, e: opencode_kit::wire_error::WireError, tx: &mut 
     step_link(s, &server, Event::Unanswered { now, error: Some(e) }, tx);
 }
 
-/// Another call failed: one that failed on the link itself (no connection, no answer in time,
-/// dropped), not on the server's answer, makes the link suspect.
+fn server_base_url(s: &App, key: &opencode_kit::servers::ServerKey) -> Option<String> {
+    if let Some(listed) = crate::servers::runtime::listed().into_iter().find(|l| l.key == *key)
+        && let Some(http) = listed.conn.http()
+    {
+        return Some(http.url.clone());
+    }
+    if key.is_sidecar()
+        && let Source::Live { server, .. } = &*s.source
+    {
+        return Some(server.base.clone());
+    }
+    None
+}
+
+/// Another call failed: an auth refusal (`401`/`403`) or SSO/proxy redirect (`3xx` / HTML login
+/// wall) immediately transitions `Link` and nudges server health even while SSE is still open;
+/// link-level transport failures make the link suspect.
 pub fn call_failed(s: &mut App, e: &opencode_kit::wire_error::WireError, tx: &mut Tx) {
     use opencode_kit::wire_error::WireKind;
     let Some(server) = server_of(s) else { return };
-    if matches!(e.kind, WireKind::Unreachable(_) | WireKind::TimedOut | WireKind::Dropped(_)) {
-        let now = *s.clock;
-        step_link(s, &server, Event::CallFailed { now }, tx);
+    let key = opencode_kit::servers::ServerKey::new(&server);
+    match &e.kind {
+        WireKind::Status { status: 401 | 403, .. } => {
+            if let Some(url) = server_base_url(s, &key) {
+                opencode_kit::servers::probe::clear_intercepted(&url);
+            }
+            step_link(s, &server, Event::Unauthorized, tx);
+            crate::servers::health::nudge(s, &key, tx);
+        }
+        WireKind::Redirected { .. } => {
+            if let Some(url) = server_base_url(s, &key) {
+                opencode_kit::servers::probe::note_intercepted(&url);
+            }
+            let now = *s.clock;
+            step_link(s, &server, Event::StreamDown { now, error: Some(e.clone()) }, tx);
+            crate::servers::health::nudge(s, &key, tx);
+        }
+        WireKind::NotOpenCode { what, .. } if what.contains("text/html") => {
+            if let Some(url) = server_base_url(s, &key) {
+                opencode_kit::servers::probe::note_intercepted(&url);
+            }
+            let now = *s.clock;
+            step_link(s, &server, Event::StreamDown { now, error: Some(e.clone()) }, tx);
+            crate::servers::health::nudge(s, &key, tx);
+        }
+        WireKind::Unreachable(_) | WireKind::TimedOut | WireKind::Dropped(_) => {
+            let now = *s.clock;
+            step_link(s, &server, Event::CallFailed { now }, tx);
+        }
+        _ => {}
     }
+}
+
+/// An attachment upload hit `401`/`403` or an SSO/proxy redirect (`3xx`/HTML login wall) on
+/// `server`: transition that server's `Link` and nudge health immediately even while SSE is open.
+pub fn upload_auth_failed(s: &mut App, server: &opencode_kit::servers::ServerKey, status: u16, redirected: bool) {
+    use opencode_kit::wire_error::{WireError, WireKind};
+    let mut tx = Tx::default();
+    if redirected {
+        if let Some(url) = server_base_url(s, server) {
+            opencode_kit::servers::probe::note_intercepted(&url);
+        }
+        let now = *s.clock;
+        let err = WireError::new("POST", "/api/experimental/fs/write", WireKind::Redirected { status, location: None });
+        step_link(s, server.as_str(), Event::StreamDown { now, error: Some(err) }, &mut tx);
+    } else {
+        if let Some(url) = server_base_url(s, server) {
+            opencode_kit::servers::probe::clear_intercepted(&url);
+        }
+        step_link(s, server.as_str(), Event::Unauthorized, &mut tx);
+    }
+    crate::servers::health::nudge(s, server, &mut tx);
 }
 
 /// The stream is back.

@@ -128,6 +128,20 @@ pub fn step_menu(menu: &mut Menu, items: &[Item], event: MenuEvent) -> Option<Me
     }
 }
 
+/// In-flight `/command` or `!shell` submission held until the server confirms (`PromptAccepted`)
+/// or refuses (`SendFailed`), so auth/network failures restore draft text, shell mode, and
+/// inline attachments cleanly without losing user work.
+struct PendingExec {
+    server: opencode_kit::servers::ServerKey,
+    target: String,
+    from_draft: bool,
+    draft: crate::prompt_history::Entry,
+    files: Vec<opencode_kit::model::Attachment>,
+    shell: bool,
+}
+
+const MAX_PENDING_EXEC: usize = 32;
+
 #[derive(Default)]
 pub struct AddMenu {
     pub menu: Menu,
@@ -136,6 +150,8 @@ pub struct AddMenu {
     /// The other drafts' shell modes, by draft key: Desktop keeps the mode in each draft. Draft
     /// keys are the app's own ids, so Fx.
     parked: FxHashMap<String, Mode>,
+    /// Unconfirmed `/command` and `!shell` writes keyed by their request message ID.
+    pending_exec: FxHashMap<String, PendingExec>,
     pub slash: Slash,
 }
 
@@ -187,6 +203,11 @@ impl AddMenu {
         for key in self.parked.keys() {
             total = total.saturating_add(key.capacity());
         }
+        total = total.saturating_add(
+            self.pending_exec
+                .capacity()
+                .saturating_mul(size_of::<String>() + size_of::<PendingExec>() + 1),
+        );
         total
     }
 }
@@ -315,8 +336,13 @@ impl App {
     }
 
     /// Runs a `/command` prompt: in the open session (steered or queued while it works, by
-    /// the server), or in a new one from a draft.
+    /// the server), or in a new one from a draft. Preserves draft text and inline attachments
+    /// until the server confirms (`PromptAccepted`) so auth/network failures never wipe them.
     pub fn send_command(&mut self, mut prompt: Prompt, alternate: bool, tx: &mut Tx) {
+        let req_id = prompt.id.get_or_insert_with(opencode_kit::client::message_id).clone();
+        let target = crate::restore::draft_key(&self.route).unwrap_or_default();
+        let draft = crate::prompt_history::Entry::of(&self.composer);
+        let files = self.composer_ext.attach.files.clone();
         match (*self.route).clone() {
             Route::Session { .. } if matches!(*self.source, Source::Fixture) => {
                 crate::status_toast::say(self, t!("rune.composer.commandsNeedServer"), t!("rune.composer.needServer.description"));
@@ -363,13 +389,24 @@ impl App {
             tx.instant();
         }
         self.composer.clear();
-        self.composer_ext.attach.files.clear();
-        if let Some(key) = crate::restore::draft_key(&self.route) {
-            self.cancel_pending_draft_blobs(&key);
+        if self.fixture_run.stage.is_some() {
+            self.composer_ext.attach.files.clear();
+            if !target.is_empty() {
+                self.cancel_pending_draft_blobs(&target);
+            }
+        } else {
+            let server = crate::servers::runtime::active(self).clone();
+            let pending = &mut self.kernel.slots.get_mut(&ADD_MENU).pending_exec;
+            if pending.len() >= MAX_PENDING_EXEC {
+                pending.clear();
+            }
+            let from_draft = matches!(*self.route, Route::Draft(_));
+            pending.insert(req_id, PendingExec { server, target, from_draft, draft, files, shell: false });
         }
     }
 
-    /// Sends shell mode's command: now, in the open session, never queued.
+    /// Sends shell mode's command: now, in the open session, never queued. Preserves the shell
+    /// draft and shell mode until server confirmation so auth/network failures restore them.
     pub fn submit_shell(&mut self, alternate: bool, tx: &mut Tx) {
         let command = self.composer.text.trim().to_owned();
         if command.is_empty() {
@@ -387,7 +424,10 @@ impl App {
             crate::status_toast::say(self, t!("rune.composer.shell.needsServer"), t!("rune.composer.needServer.description"));
             return;
         }
-        let w = Write::Shell { session: id, id: Some(opencode_kit::client::message_id()), command };
+        let req_id = opencode_kit::client::message_id();
+        let draft = crate::prompt_history::Entry::of(&self.composer);
+        let target = id.clone();
+        let w = Write::Shell { session: id, id: Some(req_id.clone()), command };
         if self.write(w) {
             if session_view::TimelineHost::smooth_timeline(self) {
                 tx.animated();
@@ -396,9 +436,85 @@ impl App {
             } else {
                 tx.instant();
             }
+            if self.fixture_run.stage.is_none() {
+                let server = crate::servers::runtime::active(self).clone();
+                let pending = &mut self.kernel.slots.get_mut(&ADD_MENU).pending_exec;
+                if pending.len() >= MAX_PENDING_EXEC {
+                    pending.clear();
+                }
+                pending.insert(req_id, PendingExec { server, target, from_draft: false, draft, files: Vec::new(), shell: true });
+            }
             self.composer.clear();
             self.exit_shell();
         }
+    }
+
+    /// Server confirmed an in-flight `/command` or `!shell` request: now clear its deferred
+    /// inline attachments and pending draft blobs cleanly.
+    pub(crate) fn confirm_pending_exec(&mut self, id: &str) -> bool {
+        let Some(exec) = self.kernel.slots.get_mut(&ADD_MENU).pending_exec.remove(id) else {
+            return false;
+        };
+        if exec.server == *crate::servers::runtime::active(self) && !exec.files.is_empty() {
+            if (!exec.target.is_empty() && self.composer_holds(&exec.target)) || exec.from_draft {
+                self.composer_ext.attach.files.retain(|f| !exec.files.contains(f));
+            }
+            if !exec.target.is_empty() {
+                self.cancel_pending_draft_blobs(&exec.target);
+            }
+            if exec.from_draft
+                && let Some(cur) = crate::restore::draft_key(&self.route)
+                && cur != exec.target
+            {
+                self.cancel_pending_draft_blobs(&cur);
+            }
+        }
+        true
+    }
+
+    /// Server refused or failed an in-flight `/command` or `!shell` request: restore the draft
+    /// text, shell mode, and any inline attachments when the target draft is still empty.
+    pub(crate) fn fail_pending_exec(&mut self, id: &str, error: &opencode_kit::wire_error::WireError) -> bool {
+        let Some(exec) = self.kernel.slots.get_mut(&ADD_MENU).pending_exec.remove(id) else {
+            return false;
+        };
+        self.kernel.slots.get_mut(&crate::prompt_history::PROMPTS).remove(&exec.draft, exec.shell);
+        crate::status_toast::from_wire(self, error.clone());
+        if exec.server != *crate::servers::runtime::active(self) {
+            return true;
+        }
+        if !exec.target.is_empty() && self.composer_holds(&exec.target) {
+            if self.composer.text.is_empty() {
+                if exec.shell {
+                    self.composer_mode(Event::Shell);
+                }
+                let caret = exec.draft.text.len();
+                exec.draft.put(&mut self.composer, caret);
+            }
+            for file in exec.files {
+                self.composer_ext.attach.add(file);
+            }
+        } else if !exec.target.is_empty() {
+            if exec.shell {
+                self.kernel.slots.get_mut(&ADD_MENU).park(exec.target.clone(), Mode::Shell);
+            }
+            if self.capture_draft(&exec.target).is_empty() {
+                let caret = exec.draft.text.len();
+                self.apply_draft(
+                    &exec.target,
+                    crate::rewind::SavedDraft {
+                        entry: exec.draft,
+                        caret,
+                        files: exec.files,
+                        dehydrated: Vec::new(),
+                        paths: Vec::new(),
+                        context: Vec::new(),
+                        quotes: Vec::new(),
+                    },
+                );
+            }
+        }
+        true
     }
 }
 

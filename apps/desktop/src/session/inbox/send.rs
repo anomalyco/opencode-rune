@@ -255,6 +255,8 @@ impl App {
             crate::surfaces::browser::rpc::person_came(self, &id);
         }
         if prompt.command.is_some() {
+            // `send_command` defers clearing `composer_ext.attach.files` until server
+            // confirmation (`PromptAccepted`) so auth/network failures preserve draft & files.
             return self.send_command(prompt, alternate, tx);
         }
         let quotes = prompt.comments.clone();

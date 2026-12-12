@@ -3,6 +3,10 @@
 //! snapshot and the connect ticket are HTTP reads, made on `rune_core::task` work where a request
 //! waits without holding the page; the socket is the page's own `WebSocket`, whose listeners
 //! queue what arrives and wake the task (`SocketWait`).
+//!
+//! To keep browser `bfcache` unblocked, `pagehide` synchronously closes any open `WebSocket` and
+//! parks the worker in [`PageLifecycle::Suspended`]; `pageshow` transitions to
+//! [`PageLifecycle::ReattachPending`] so the task fetches a fresh snapshot/ticket and reattaches.
 
 #![forbid(unsafe_code)]
 
@@ -52,9 +56,9 @@ impl ClockSample {
     }
 }
 
-/// Dummy [`Link`] used while [`PageWsPhase::Connecting`] so `Worker::step` drains `cmd_rx`
-/// (reacting immediately to `WorkerCmd::Shutdown` / channel disconnect and buffering early
-/// resize/input commands in `Connection::Restoring`) without reading or writing the socket.
+/// Dummy [`Link`] used while [`PageWsPhase::Connecting`] or [`PageLifecycle::Suspended`] so
+/// `Worker::step` drains `cmd_rx` (reacting immediately to `WorkerCmd::Shutdown` / channel
+/// disconnect and buffering early resize/input commands) without reading or writing a socket.
 struct ConnectingLink;
 
 impl Link for ConnectingLink {
@@ -74,6 +78,7 @@ impl Link for ConnectingLink {
 /// Decision for one iteration of the bounded `Connecting` handshake wait.
 enum ConnectStep {
     Ready,
+    Suspended,
     Failed,
     Wait(Duration),
 }
@@ -81,9 +86,170 @@ enum ConnectStep {
 fn connect_step(phase: PageWsPhase, remaining: Duration) -> ConnectStep {
     match phase {
         PageWsPhase::Open | PageWsPhase::ClosedAfterOpen => ConnectStep::Ready,
+        PageWsPhase::Suspended => ConnectStep::Suspended,
         PageWsPhase::ClosedBeforeOpen => ConnectStep::Failed,
         PageWsPhase::Connecting if remaining.is_zero() => ConnectStep::Failed,
         PageWsPhase::Connecting => ConnectStep::Wait(remaining),
+    }
+}
+
+/// Explicit browser page lifecycle state machine for `bfcache`-safe PTY WebSocket suspension.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PageLifecycle {
+    /// Page is active; WebSocket may connect and stream normally.
+    #[default]
+    Active,
+    /// `pagehide` fired; any open WebSocket was synchronously closed to unblock `bfcache`.
+    Suspended,
+    /// `pageshow` fired after `Suspended`; the task must fetch a fresh ticket and reattach.
+    ReattachPending,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageLifecycleEvent {
+    PageHide,
+    PageShow,
+    ReattachStarted,
+}
+
+impl PageLifecycle {
+    fn step(&mut self, event: PageLifecycleEvent) -> bool {
+        let next = match (*self, event) {
+            (_, PageLifecycleEvent::PageHide) => Self::Suspended,
+            (Self::Suspended, PageLifecycleEvent::PageShow) => Self::ReattachPending,
+            (Self::ReattachPending, PageLifecycleEvent::ReattachStarted) => Self::Active,
+            (same, _) => same,
+        };
+        let changed = next != *self;
+        *self = next;
+        changed
+    }
+}
+
+/// Shared handle letting `pagehide` synchronously close the live `WebSocket` before the browser
+/// checks `bfcache` eligibility at the end of `pagehide` dispatch.
+#[derive(Default)]
+struct PageControl {
+    lifecycle: PageLifecycle,
+    active_ws: Option<(web_sys::WebSocket, Rc<RefCell<State>>)>,
+}
+
+impl PageControl {
+    fn set_active_socket(&mut self, socket: &PageSocket) {
+        self.active_ws = Some((socket.ws.clone(), socket.state.clone()));
+    }
+
+    fn clear_active_socket(&mut self) {
+        self.active_ws = None;
+    }
+
+    fn close_for_pagehide(&mut self) {
+        if let Some((ws, state)) = self.active_ws.take() {
+            state.borrow_mut().phase.step(PageWsEvent::Suspended);
+            close_ws_handle(&ws);
+        }
+    }
+}
+
+/// Registers `window` `pagehide` and `pageshow` listeners and removes both on drop.
+struct PageLifecycleGuard {
+    window: web_sys::Window,
+    on_pagehide: Closure<dyn FnMut(web_sys::Event)>,
+    on_pageshow: Closure<dyn FnMut(web_sys::Event)>,
+}
+
+impl PageLifecycleGuard {
+    fn attach(control: &Rc<RefCell<PageControl>>, wait: &Arc<SocketWait>) -> Option<Self> {
+        let window = web_sys::window()?;
+        let on_pagehide = {
+            let control = Rc::clone(control);
+            let wait = Arc::clone(wait);
+            Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
+                let mut ctrl = control.borrow_mut();
+                ctrl.lifecycle.step(PageLifecycleEvent::PageHide);
+                ctrl.close_for_pagehide();
+                drop(ctrl);
+                wait.notify();
+            })
+        };
+        let on_pageshow = {
+            let control = Rc::clone(control);
+            let wait = Arc::clone(wait);
+            Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
+                let changed = control.borrow_mut().lifecycle.step(PageLifecycleEvent::PageShow);
+                if changed {
+                    wait.notify();
+                }
+            })
+        };
+        window.add_event_listener_with_callback("pagehide", on_pagehide.as_ref().unchecked_ref()).ok();
+        window.add_event_listener_with_callback("pageshow", on_pageshow.as_ref().unchecked_ref()).ok();
+        Some(Self { window, on_pagehide, on_pageshow })
+    }
+}
+
+impl Drop for PageLifecycleGuard {
+    fn drop(&mut self) {
+        self.window.remove_event_listener_with_callback("pagehide", self.on_pagehide.as_ref().unchecked_ref()).ok();
+        self.window.remove_event_listener_with_callback("pageshow", self.on_pageshow.as_ref().unchecked_ref()).ok();
+    }
+}
+
+/// Waits while [`PageLifecycle::Suspended`] (with no open `WebSocket`), returning `false` if the
+/// terminal was shut down while hidden so the task exits cleanly.
+async fn wait_while_suspended(
+    control: &Rc<RefCell<PageControl>>,
+    cmd_rx: &Receiver<WorkerCmd>,
+    wait: &Arc<SocketWait>,
+) -> bool {
+    loop {
+        match cmd_rx.try_recv() {
+            Ok(WorkerCmd::Shutdown) | Err(TryRecvError::Disconnected) => return false,
+            Ok(_) => continue,
+            Err(TryRecvError::Empty) => {}
+        }
+        let lifecycle = control.borrow().lifecycle;
+        match lifecycle {
+            PageLifecycle::Suspended => wait.wait(None).await,
+            PageLifecycle::ReattachPending => {
+                control.borrow_mut().lifecycle.step(PageLifecycleEvent::ReattachStarted);
+                return true;
+            }
+            PageLifecycle::Active => return true,
+        }
+    }
+}
+
+/// Fetches a fresh snapshot and one-use connect ticket on a background task while remaining
+/// responsive to `WorkerCmd::Shutdown` and `pagehide`.
+async fn fetch_ticket(
+    server: &Server,
+    pty_id: &str,
+    id: &str,
+    observer: bool,
+    cmd_rx: &Receiver<WorkerCmd>,
+    wait: &Arc<SocketWait>,
+) -> Option<Result<(opencode_kit::persistent_pty::PersistentPtySnapshot, String), SessionStatus>> {
+    let (tx, rx) = channel();
+    let (srv, pty, read_id, read_wait) = (server.clone(), pty_id.to_owned(), id.to_owned(), Arc::clone(wait));
+    let started = rune_core::task::spawn("terminal-snapshot", move || {
+        tx.send(fetch(&srv, &pty, &read_id, observer)).ok();
+        read_wait.notify();
+    });
+    if started.is_err() {
+        return Some(Err(failed(Failure::Failed)));
+    }
+    loop {
+        match rx.try_recv() {
+            Ok(fetched) => return Some(fetched),
+            Err(TryRecvError::Disconnected) => return Some(Err(failed(Failure::Failed))),
+            Err(TryRecvError::Empty) => {}
+        }
+        match cmd_rx.try_recv() {
+            Ok(WorkerCmd::Shutdown) | Err(TryRecvError::Disconnected) => return None,
+            Ok(_) => continue,
+            Err(TryRecvError::Empty) => wait.wait(None).await,
+        }
     }
 }
 
@@ -100,70 +266,108 @@ pub(crate) fn start(
     waker: Waker,
 ) {
     wasm_bindgen_futures::spawn_local(async move {
-        let id = attachment_id();
-        // The reads, on task work; their answer comes back with a wake.
-        let (tx, rx) = channel();
-        let (read_id, read_wait) = (id.clone(), wait.clone());
-        let started = rune_core::task::spawn("terminal-snapshot", move || {
-            tx.send(fetch(&server, &pty_id, &read_id, observer)).ok();
-            read_wait.notify();
-        });
-        if started.is_err() {
-            return finish(&shared, &waker, failed(Failure::Failed));
-        }
-        let fetched = loop {
-            match rx.try_recv() {
-                Ok(fetched) => break fetched,
-                Err(TryRecvError::Disconnected) => return finish(&shared, &waker, failed(Failure::Failed)),
-                Err(TryRecvError::Empty) => wait.wait(None).await,
+        let control = Rc::new(RefCell::new(PageControl::default()));
+        let _lifecycle_guard = PageLifecycleGuard::attach(&control, &wait);
+
+        'attach: loop {
+            let lifecycle = control.borrow().lifecycle;
+            if lifecycle == PageLifecycle::Suspended
+                && !wait_while_suspended(&control, &cmd_rx, &wait).await
+            {
+                return;
             }
-        };
-        let (snapshot, url) = match fetched {
-            Ok(start) => start,
-            Err(status) => return finish(&shared, &waker, status),
-        };
-        let Some(mut worker) = Worker::new(&config, &snapshot, &shared, &waker, &id) else { return };
-        let mut connecting = ConnectingLink;
-        if let Flow::End(status) = worker.step(&cmd_rx, &mut connecting) {
-            if let Some(status) = status {
+            control.borrow_mut().lifecycle.step(PageLifecycleEvent::ReattachStarted);
+            let id = attachment_id();
+            let Some(fetched) = fetch_ticket(&server, &pty_id, &id, observer, &cmd_rx, &wait).await else {
+                return;
+            };
+            let (snapshot, url) = match fetched {
+                Ok(start) => start,
+                Err(status) => {
+                    if control.borrow().lifecycle == PageLifecycle::Suspended {
+                        continue 'attach;
+                    }
+                    return finish(&shared, &waker, status);
+                }
+            };
+            let Some(mut worker) = Worker::new(&config, &snapshot, &shared, &waker, &id) else { return };
+            let mut connecting = ConnectingLink;
+            if let Flow::End(status) = worker.step(&cmd_rx, &mut connecting) {
+                if let Some(status) = status {
+                    finish(&shared, &waker, status);
+                }
+                return;
+            }
+            if control.borrow().lifecycle == PageLifecycle::Suspended {
+                continue 'attach;
+            }
+            let Some(mut socket) = PageSocket::open(&url, wait.clone()) else {
+                if control.borrow().lifecycle == PageLifecycle::Suspended {
+                    continue 'attach;
+                }
+                return worker.errored();
+            };
+            control.borrow_mut().set_active_socket(&socket);
+            let connect_started = ClockSample::now();
+            loop {
+                let worker_timeout = match worker.step(&cmd_rx, &mut connecting) {
+                    Flow::Wait(timeout) => timeout,
+                    Flow::End(status) => {
+                        control.borrow_mut().clear_active_socket();
+                        drop(socket);
+                        if let Some(status) = status {
+                            finish(&shared, &waker, status);
+                        }
+                        return;
+                    }
+                };
+                let remaining = CONNECT_TIMEOUT.saturating_sub(ClockSample::now().elapsed_since(connect_started));
+                match connect_step(socket.phase(), remaining) {
+                    ConnectStep::Ready => break,
+                    ConnectStep::Suspended => {
+                        control.borrow_mut().clear_active_socket();
+                        drop(socket);
+                        continue 'attach;
+                    }
+                    ConnectStep::Failed => {
+                        control.borrow_mut().clear_active_socket();
+                        drop(socket);
+                        if control.borrow().lifecycle == PageLifecycle::Suspended {
+                            continue 'attach;
+                        }
+                        return worker.errored();
+                    }
+                    ConnectStep::Wait(remaining) => {
+                        let delay = worker_timeout.map_or(remaining, |t| t.min(remaining));
+                        wait.wait(Some(delay)).await;
+                    }
+                }
+            }
+            finish(&shared, &waker, SessionStatus::Connected);
+            let end = loop {
+                if control.borrow().lifecycle == PageLifecycle::Suspended
+                    || socket.phase() == PageWsPhase::Suspended
+                {
+                    control.borrow_mut().clear_active_socket();
+                    drop(socket);
+                    continue 'attach;
+                }
+                // Until the socket has data, a command or a read of the snapshot wakes the task, or
+                // a deadline passes; output left over from the last budget, at once.
+                match worker.step(&cmd_rx, &mut socket) {
+                    Flow::Wait(timeout) => wait.wait(timeout).await,
+                    Flow::End(status) => break status,
+                }
+            };
+            control.borrow_mut().clear_active_socket();
+            drop(socket);
+            if control.borrow().lifecycle == PageLifecycle::Suspended {
+                continue 'attach;
+            }
+            if let Some(status) = end {
                 finish(&shared, &waker, status);
             }
             return;
-        }
-        let Some(mut socket) = PageSocket::open(&url, wait.clone()) else { return worker.errored() };
-        let connect_started = ClockSample::now();
-        loop {
-            let worker_timeout = match worker.step(&cmd_rx, &mut connecting) {
-                Flow::Wait(timeout) => timeout,
-                Flow::End(status) => {
-                    if let Some(status) = status {
-                        finish(&shared, &waker, status);
-                    }
-                    return;
-                }
-            };
-            let remaining = CONNECT_TIMEOUT.saturating_sub(ClockSample::now().elapsed_since(connect_started));
-            match connect_step(socket.phase(), remaining) {
-                ConnectStep::Ready => break,
-                ConnectStep::Failed => return worker.errored(),
-                ConnectStep::Wait(remaining) => {
-                    let delay = worker_timeout.map_or(remaining, |t| t.min(remaining));
-                    wait.wait(Some(delay)).await;
-                }
-            }
-        }
-        finish(&shared, &waker, SessionStatus::Connected);
-        let end = loop {
-            // Until the socket has data, a command or a read of the snapshot wakes the task, or
-            // a deadline passes; output left over from the last budget, at once.
-            match worker.step(&cmd_rx, &mut socket) {
-                Flow::Wait(timeout) => wait.wait(timeout).await,
-                Flow::End(status) => break status,
-            }
-        };
-        drop(socket);
-        if let Some(status) = end {
-            finish(&shared, &waker, status);
         }
     });
 }
@@ -174,6 +378,8 @@ enum PageWsPhase {
     #[default]
     Connecting,
     Open,
+    /// Closed intentionally on `pagehide` to unblock `bfcache`; reattaches on `pageshow`.
+    Suspended,
     ClosedBeforeOpen,
     ClosedAfterOpen,
 }
@@ -181,6 +387,7 @@ enum PageWsPhase {
 #[derive(Clone, Copy)]
 enum PageWsEvent {
     Opened,
+    Suspended,
     Closed,
 }
 
@@ -189,6 +396,7 @@ impl PageWsPhase {
     fn step(&mut self, event: PageWsEvent) -> bool {
         let (next, emit_close) = match (*self, event) {
             (Self::Connecting, PageWsEvent::Opened) => (Self::Open, false),
+            (Self::Connecting | Self::Open, PageWsEvent::Suspended) => (Self::Suspended, false),
             (Self::Connecting, PageWsEvent::Closed) => (Self::ClosedBeforeOpen, true),
             (Self::Open, PageWsEvent::Closed) => (Self::ClosedAfterOpen, true),
             (same, _) => (same, false),
@@ -207,6 +415,20 @@ impl PageWsPhase {
 struct State {
     phase: PageWsPhase,
     messages: VecDeque<WsMsg>,
+}
+
+fn close_ws_handle(ws: &web_sys::WebSocket) {
+    ws.set_onopen(None);
+    ws.set_onmessage(None);
+    ws.set_onerror(None);
+    ws.set_onclose(None);
+    if matches!(
+        ws.ready_state(),
+        web_sys::WebSocket::CONNECTING | web_sys::WebSocket::OPEN
+    ) && ws.close_with_code(1000).is_err()
+    {
+        ws.close().ok();
+    }
 }
 
 /// The page's `WebSocket`, read through [`Link`]: messages in arrival order, then the close.
@@ -263,17 +485,7 @@ impl PageSocket {
     }
 
     fn close(&self) {
-        self.ws.set_onopen(None);
-        self.ws.set_onmessage(None);
-        self.ws.set_onerror(None);
-        self.ws.set_onclose(None);
-        if matches!(
-            self.ws.ready_state(),
-            web_sys::WebSocket::CONNECTING | web_sys::WebSocket::OPEN
-        ) && self.ws.close_with_code(1000).is_err()
-        {
-            self.ws.close().ok();
-        }
+        close_ws_handle(&self.ws);
     }
 }
 
@@ -288,6 +500,7 @@ impl Link for PageSocket {
         let mut state = self.state.borrow_mut();
         match state.messages.pop_front() {
             Some(message) => Ok(message),
+            None if state.phase == PageWsPhase::Suspended => Err(WsError::WouldBlock),
             None if state.phase.is_closed() => Err(WsError::Closed),
             None => Err(WsError::WouldBlock),
         }

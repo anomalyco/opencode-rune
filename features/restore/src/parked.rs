@@ -570,15 +570,20 @@ pub fn drop_shown_draft(host: &mut dyn RestoreHost) {
     composer.focused = focused;
 }
 
-/// A finished upload lands in the draft that started it, shown or not.
-pub fn land_upload(host: &mut dyn RestoreHost, key: Option<&str>, r: PathAttachment) {
+/// A finished upload lands in the draft that started it on `server`, shown or not.
+/// Never lands a remote upload path from Server A into Server B's active composer after a switch.
+pub fn land_upload(host: &mut dyn RestoreHost, server: &opencode_kit::servers::ServerKey, key: Option<&str>, r: PathAttachment) {
+    let same_server = host.active_server() == *server;
     match key {
-        Some(k) if !composer_holds(host, k) => {
+        Some(k) if same_server && composer_holds(host, k) => host.add_attach_path(r),
+        Some(k) if same_server || host.tabs().iter().any(|t| t.id == k && t.server == *server) => {
             let paths = &mut host.restore_mut().parked.entry(k.to_owned()).or_default().paths;
             if !paths.iter().any(|x| x.path == r.path) {
                 paths.push(r);
             }
         }
-        _ => host.add_attach_path(r),
+        Some(_) => {}
+        None if same_server => host.add_attach_path(r),
+        None => {}
     }
 }

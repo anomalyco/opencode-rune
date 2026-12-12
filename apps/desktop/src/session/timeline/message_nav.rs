@@ -77,17 +77,24 @@ impl MessageNavHost for App {
         App::read_toward_place(self, session, tx);
     }
 
+    fn active_server(&self) -> opencode_kit::servers::ServerKey {
+        crate::servers::runtime::active(self).clone()
+    }
+
     fn spawn_history_load(&mut self, request: jump::HistoryRequest) -> bool {
-        let Source::Live { server, .. } = &*self.source else { return false };
-        let server = server.clone();
-        let deliver = self.deliverer();
-        rune::task::spawn("jump-history", move || {
-            let reply = jump::fetch_history(&server, &request);
-            deliver(Box::new(move |s: &mut App, tx: &mut Tx| {
-                jump::apply_history_reply(s, reply, tx);
-            }));
-        })
-        .is_ok()
+        if !matches!(&*self.source, Source::Live { .. }) {
+            return false;
+        }
+        let expected_server = request.server.clone();
+        self.job(move |server| {
+            let reply = jump::fetch_history(server, &request);
+            Box::new(move |s: &mut App, tx: &mut Tx| {
+                if *crate::servers::runtime::active(s) == expected_server {
+                    jump::apply_history_reply(s, reply, tx);
+                }
+            })
+        });
+        true
     }
 
     fn announce(&mut self, words: String, region: LiveRegion) {
