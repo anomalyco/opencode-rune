@@ -126,10 +126,10 @@ impl Disclosures {
     #[inline]
     pub fn session_stamp(&self, session: &str) -> (u64, u64) { self.2.stamp(session) }
     #[inline]
-    pub fn has_session_scope(&self, session: &str) -> bool { self.2.has_session(session, &self.0) }
-    pub fn forget_session(&mut self, session: &str) { self.2.forget_session(session, &self.0); }
-    pub fn has_prunable_sessions(&self, keep: &dyn Fn(&str) -> bool) -> bool { self.2.has_prunable(keep) }
-    pub fn retain_sessions(&mut self, keep: &dyn Fn(&str) -> bool) { let _ = self.2.retain_sessions(keep); }
+    pub fn has_session_scope(&self, session: &str) -> bool { self.2.has_session(session, &self.0, self.3.has_timed()) }
+    pub fn forget_session(&mut self, session: &str) { self.2.forget_session(session, &mut self.0, &self.1, &mut self.3); }
+    pub fn has_prunable_sessions(&self, keep: &dyn Fn(&str) -> bool) -> bool { self.2.has_prunable(keep, &self.0, self.3.has_timed()) }
+    pub fn retain_sessions(&mut self, keep: &dyn Fn(&str) -> bool) { let _ = self.2.retain_sessions_with(keep, &mut self.0, &self.1, &mut self.3); }
     pub fn has_prunable_maintenance(&self, keep: &dyn Fn(&str) -> bool) -> bool { retain::has_prunable_maintenance(self, keep) }
     pub fn prune_maintenance(&mut self, keep: &dyn Fn(&str) -> bool) -> bool { retain::prune_maintenance(self, keep) }
     pub fn estimated_bytes(&self) -> usize { retain::estimated_bytes(self) }
@@ -373,12 +373,12 @@ fn apply_effects<S: TimelineHost>(s: &mut S, mut tx: Option<&mut Tx>, now: Optio
             Effect::WakeAt(_) => if let Some(tx) = tx.as_deref_mut() { s.expanded().sync_wake(now, tx); },
             Effect::StartTail { session, group } => s.ends().recall.marks(&session).start_group_contact(&group),
             Effect::ClearTail { session, group, drop_contact } => {
-                let marks = s.ends().recall.marks(&session);
+                let Some(marks) = s.ends().recall.get(&session) else { continue };
                 marks.clear_tail_anchor(&group);
                 if drop_contact { marks.clear_group_contact(&group); } else { marks.release_group_trigger(&group); }
             }
             Effect::SettleTail { session, group, rise } => {
-                let marks = s.ends().recall.marks(&session);
+                let Some(marks) = s.ends().recall.get(&session) else { continue };
                 let anchor = marks.take_tail_anchor(&session, &group, rise);
                 let detached = s.active_session_id() == Some(&*session) && !s.ends().at_end(&session);
                 if detached && marks.group_spans_sticky_top(&group) && let (Some(tx), Some(anchor)) = (tx.as_deref_mut(), anchor) {
@@ -431,7 +431,7 @@ pub fn springing<S: TimelineHost>(s: &S) -> bool {
 /// row's drawn rect (`recall::Marks`, written by `drawn_rect_into`), which answers in a press
 /// handler where `rune::memo::layout_with` is always `None`.
 fn travel<S: TimelineHost>(s: &S, row: &str, hint: f32) -> f32 {
-    let Some(marks) = s.active_session_id().map(|id| s.ends().recall.marks(id)) else {
+    let Some(marks) = s.active_session_id().and_then(|id| s.ends().recall.get(id)) else {
         return hint;
     };
     let head = if row.starts_with("cmp-") {
@@ -457,7 +457,7 @@ fn sticky_header(row: &str, header: &str) -> bool {
 /// `sticky_top` inset on the last drawn frame, so pinned-end closes should hold it.
 fn sticky_header_stuck<S: TimelineHost>(s: &S, row: &str, header: &str) -> bool {
     sticky_header(row, header)
-        && s.active_session_id().is_some_and(|id| s.ends().recall.marks(id).is_header_stuck(header))
+        && s.active_session_id().and_then(|id| s.ends().recall.get(id)).is_some_and(|m| m.is_header_stuck(header))
 }
 
 /// Whether closing an open fold `row` at the timeline's pinned end would sweep rows above it by
@@ -478,7 +478,7 @@ pub fn sweeps_end<S: TimelineHost>(s: &S, row: &str, hint: f32) -> bool {
     // Closing at the pinned end only pulls rows above down as far as the timeline is scrolled
     // past its top: in a short or barely-overflowing session, collapsing a fold sweeps little
     // or nothing above it and still folds smoothly on its spring.
-    let sweep = s.ends().recall.marks(id).scrolled_above().map_or(dist, |above| dist.min(above));
+    let sweep = s.ends().recall.get(id).and_then(|m| m.scrolled_above()).map_or(dist, |above| dist.min(above));
     sweep > cap
 }
 
@@ -489,7 +489,7 @@ const TAIL_ROW_H: f32 = 32.0;
 /// Drawn viewport height of the active session when it is pinned to the timeline's end.
 fn pinned_end_viewport<S: TimelineHost>(s: &S) -> Option<f32> {
     let id = s.active_session_id().filter(|id| s.ends().at_end(id))?;
-    s.ends().recall.marks(id).viewport_height().filter(|&vh| vh > 0.0)
+    s.ends().recall.get(id)?.viewport_height().filter(|&vh| vh > 0.0)
 }
 
 /// Leading planned-row count to withhold while a tall group of `rows` items rises open at the
@@ -781,8 +781,8 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
     // drawn_rect_into follows springs every frame. on_drawn_layout only
     // reports once they rest, which is too late to brake at the sticky line.
     for (key, d) in &expanded.0 {
-        if let Disclosure::OpeningTail { session, .. } = d {
-            s.ends().recall.marks(session).sample_group_trigger(key);
+        if let Disclosure::OpeningTail { session, .. } = d && let Some(m) = s.ends().recall.get(session) {
+            m.sample_group_trigger(key);
         }
     }
     if now + 1e-9 < due {

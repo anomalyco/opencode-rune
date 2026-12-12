@@ -267,6 +267,21 @@ impl Recall {
         created
     }
 
+    pub(crate) fn get(&self, session: &str) -> Option<Rc<Marks>> {
+        self.marks.borrow().get(session).cloned()
+    }
+
+    /// Clears transient sticky-contact tracks and staged `tail_sight` on `session` if retained.
+    pub fn clear_contacts(&self, session: &str) {
+        if let Some(m) = self.get(session) { m.clear_contacts(); }
+    }
+
+    pub(crate) fn clear_closed_contacts(&self, keep: &dyn Fn(&str) -> bool) {
+        for (id, m) in self.marks.borrow().iter() {
+            if !keep(id) { m.clear_contacts(); }
+        }
+    }
+
     /// Row `key` and where its top stood below the viewport's top (negative when above it):
     /// the first row showing on `session`'s last drawn frame.
     pub fn place(&self, session: &str) -> Option<(String, f32)> {
@@ -604,6 +619,14 @@ impl Marks {
 
     pub(crate) fn clear_group_contact(&self, group: &str) {
         if let Some(mark) = self.sticky.borrow_mut().get_mut(&format!("{group}/trigger")) {
+            mark.contact = None;
+        }
+    }
+
+    fn clear_contacts(&self) {
+        *self.tail_sight.borrow_mut() = None;
+        self.tail_generation.set(self.tail_generation.get().wrapping_add(1));
+        for mark in self.sticky.borrow_mut().values_mut() {
             mark.contact = None;
         }
     }

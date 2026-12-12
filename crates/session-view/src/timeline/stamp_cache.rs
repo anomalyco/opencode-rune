@@ -105,7 +105,7 @@ pub(super) struct TimelineRowCtx {
     pub(super) flatten_cm: bool,
     pub(super) fold: [u32; 4],
     pub(super) fold_bounce_bits: u32,
-    pub(super) turn_flags: [bool; 6],
+    pub(super) turn_flags: [bool; 7],
     pub(super) tile_knobs: u16,
     pub(super) working_shimmer_knobs: u64,
     pub(super) experiments_ver: (bool, u32, u32),
@@ -155,10 +155,10 @@ impl TimelineRowCtx {
         let fold_bounce_bits = fold_sp.bounce.to_bits();
         let tile_knobs = if tiles { crate::activity::tiles::knobs_stamp(k) } else { 0 };
         let working_shimmer_knobs = crate::knobs::working_shimmer_knobs(k);
-        let turn_flags = [script_diffs, flatten_cm, wrap_code, reduced_motion, smooth_timeline, tiles];
+        let (fold_user, assistive, springing) = (s.fold_user_messages(), s.assistive(), crate::disclosure::springing(s));
+        let turn_flags = [script_diffs, flatten_cm, wrap_code, reduced_motion, smooth_timeline, tiles, springing];
         let experiments_ver = crate::experiments::version_key(k);
         let table_knobs = TableKnobs::read(k, reduced_motion, render_tier);
-        let (fold_user, assistive, springing) = (s.fold_user_messages(), s.assistive(), crate::disclosure::springing(s));
         let (sources_enabled, sources_icons) = (k.get(&crate::knobs::SOURCES_ENABLED) > 0.5, k.get(&crate::knobs::SOURCES_ICONS) > 0.5);
         let media_cfg = crate::media::Config::read(s.transcript_media(), k).stamp();
         let narrow = crate::style::narrow();
