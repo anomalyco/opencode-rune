@@ -240,8 +240,8 @@ fn setup_prepend_while_stuck(s: &mut App, id: &str) {
     s.timeline_fx.expanded.insert(crate::compaction::Piece::Quiet.key(LONG));
 }
 
-/// Clean open -> settle -> close -> settle scenario (`Over::Above`) with a compact summary that
-/// glides in one fold without mid-flight retarget reversals.
+/// Clean open -> settle -> close -> settle scenario (`Over::Above`) whose total height stays
+/// within the viewport both shut and open, so the fold glides without crossing scroll overflow.
 fn setup_expand_and_collapse(s: &mut App, id: &str) {
     let msgs = vec![
         Message::User { id: "msg_zzexp_u0".into(), text: "Audit the reconnect watchdog before compacting.".into() },
@@ -251,7 +251,7 @@ fn setup_expand_and_collapse(s: &mut App, id: &str) {
             parts: vec![Part::Text { text: "Verified backoff reset and sidebar re-read across sleep/wake.".into() }].into(),
             ..Default::default()
         }),
-        compaction_msg(summary_sections(&[("Done so far", 3)])),
+        compaction_msg(summary_sections(&[("Done so far", 1)])),
         Message::User { id: "msg_zzexp_u1".into(), text: "Summarize the remaining steps.".into() },
         Message::Assistant(Assistant {
             id: "msg_zzexp_a1".into(),
@@ -301,6 +301,7 @@ fn long_open(s: &mut App, tx: &mut Play<App>) {
     let id = sid(s);
     match *s.fixture_run.variant {
         1 => {
+            tx.instant();
             setup_prepend_while_stuck(s, &id);
             let scroll_id = scroll_key(s);
             tx.after(0.12, move |s, tx| {
@@ -309,14 +310,17 @@ fn long_open(s: &mut App, tx: &mut Play<App>) {
                 tx.instant();
                 tx.scroll_to_y(scroll_id.clone(), 220.0);
             });
-            tx.after(0.45, prepend_older_page);
-            tx.after(0.95, |s, tx| crate::compaction::press(s, tx, LONG));
+            tx.after(0.75, prepend_older_page);
+            tx.after(1.35, |s, tx| crate::compaction::press(s, tx, LONG));
             return;
         }
         2 => {
+            tx.instant();
             setup_expand_and_collapse(s, &id);
-            tx.after(0.35, |s, tx| crate::compaction::press(s, tx, LONG));
-            tx.after(1.45, |s, tx| crate::compaction::press(s, tx, LONG));
+            let scroll_id = scroll_key(s);
+            tx.scroll_to_y(scroll_id, 0.0);
+            tx.after(0.90, |s, tx| crate::compaction::press(s, tx, LONG));
+            tx.after(2.00, |s, tx| crate::compaction::press(s, tx, LONG));
             return;
         }
         _ => {}
