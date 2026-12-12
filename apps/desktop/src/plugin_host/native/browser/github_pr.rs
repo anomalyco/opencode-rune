@@ -84,16 +84,8 @@ pub struct PullRequestRef {
 /// holds positive or negative (private repo / error) results for `TTL`, bounded to `MAX_ENTRIES`
 /// in LRU order via `last_used`.
 enum PrEntry {
-    Fetching { last_used: u64 },
+    Fetching,
     Cached { fetched_at: Instant, last_used: u64, info: Option<PullRequestInfo> },
-}
-
-impl PrEntry {
-    fn last_used(&self) -> u64 {
-        match *self {
-            Self::Fetching { last_used } | Self::Cached { last_used, .. } => last_used,
-        }
-    }
 }
 
 #[derive(Default)]
@@ -109,25 +101,38 @@ impl PrCache {
     }
 
     fn evict_excess(&mut self, now: Instant) {
-        if self.entries.len() <= MAX_ENTRIES {
+        let mut cached_count = self
+            .entries
+            .values()
+            .filter(|e| matches!(e, PrEntry::Cached { .. }))
+            .count();
+        if cached_count <= MAX_ENTRIES {
             return;
         }
         self.entries.retain(|_, entry| match entry {
-            PrEntry::Fetching { .. } => true,
+            PrEntry::Fetching => true,
             PrEntry::Cached { fetched_at, .. } => now.saturating_duration_since(*fetched_at) < TTL,
         });
-        while self.entries.len() > MAX_ENTRIES {
+        cached_count = self
+            .entries
+            .values()
+            .filter(|e| matches!(e, PrEntry::Cached { .. }))
+            .count();
+        while cached_count > MAX_ENTRIES {
             let victim = self
                 .entries
                 .iter()
-                .filter(|(_, e)| matches!(e, PrEntry::Cached { .. }))
-                .min_by_key(|(_, e)| e.last_used())
-                .or_else(|| self.entries.iter().min_by_key(|(_, e)| e.last_used()))
+                .filter_map(|(k, e)| match *e {
+                    PrEntry::Cached { last_used, .. } => Some((k, last_used)),
+                    PrEntry::Fetching => None,
+                })
+                .min_by_key(|&(_, last_used)| last_used)
                 .map(|(k, _)| k.clone());
             let Some(k) = victim else { break };
             self.entries.remove(&k);
+            cached_count -= 1;
         }
-        if self.entries.capacity() > MAX_ENTRIES.saturating_mul(2) {
+        if self.entries.capacity() > self.entries.len().max(MAX_ENTRIES).saturating_mul(2) {
             let len = self.entries.len();
             self.entries.shrink_to(len);
         }
@@ -149,27 +154,20 @@ enum CacheEffect {
 
 fn step(store: &mut PrCache, event: CacheEvent) -> CacheEffect {
     match event {
-        CacheEvent::Load { key, now } => {
-            let fresh = match store.entries.get(&key) {
-                Some(PrEntry::Fetching { .. }) => true,
-                Some(PrEntry::Cached { fetched_at, .. }) => now.saturating_duration_since(*fetched_at) < TTL,
-                None => false,
-            };
-            if fresh {
+        CacheEvent::Load { key, now } => match store.entries.get(&key) {
+            Some(PrEntry::Fetching) => CacheEffect::None,
+            Some(PrEntry::Cached { fetched_at, .. }) if now.saturating_duration_since(*fetched_at) < TTL => {
                 let t = store.next_tick();
-                if let Some(PrEntry::Cached { last_used, .. } | PrEntry::Fetching { last_used }) =
-                    store.entries.get_mut(&key)
-                {
+                if let Some(PrEntry::Cached { last_used, .. }) = store.entries.get_mut(&key) {
                     *last_used = t;
                 }
                 CacheEffect::None
-            } else {
-                let last_used = store.next_tick();
-                store.entries.insert(key, PrEntry::Fetching { last_used });
-                store.evict_excess(now);
+            }
+            _ => {
+                store.entries.insert(key, PrEntry::Fetching);
                 CacheEffect::SpawnFetch
             }
-        }
+        },
         CacheEvent::Finished { key, now, info } => {
             let last_used = store.next_tick();
             store.entries.insert(key, PrEntry::Cached { fetched_at: now, last_used, info });
@@ -184,7 +182,7 @@ fn step(store: &mut PrCache, event: CacheEvent) -> CacheEffect {
         }
         CacheEvent::Prune { now } => {
             store.entries.retain(|_, entry| match entry {
-                PrEntry::Fetching { .. } => true,
+                PrEntry::Fetching => true,
                 PrEntry::Cached { fetched_at, .. } => now.saturating_duration_since(*fetched_at) < TTL,
             });
             if store.entries.is_empty() {

@@ -334,6 +334,9 @@ impl Mentions {
             if !keep_server(srv) && self.search_server.as_ref() != Some(srv) {
                 return true;
             }
+            if !idle && self.search_server.as_ref() == Some(srv) {
+                continue;
+            }
             if entry.found.capacity() > entry.found.len().max(16).saturating_mul(2)
                 || entry.found.iter().filter(|s| !keep_session(&s.id)).count() > closed_cap
             {
@@ -363,7 +366,10 @@ impl Mentions {
             self.by_server.shrink_to(len);
         }
         let closed_cap = if idle { MAINTENANCE_CLOSED_FOUND } else { MAX_FOUND_PER_SERVER };
-        for entry in self.by_server.values_mut() {
+        for (srv, entry) in &mut self.by_server {
+            if !idle && active_search_srv.as_ref() == Some(srv) {
+                continue;
+            }
             let before = entry.found.len();
             let closed = entry.found.iter().filter(|s| !keep_session(&s.id)).count();
             if closed > closed_cap {
@@ -391,11 +397,26 @@ impl Mentions {
     }
 }
 
-/// Bounds `found` to at most `max` entries, preserving the most recently updated sessions.
-pub(crate) fn cap_found(found: &mut Vec<SessionInfo>, max: usize) {
+/// Bounds `found` toward `max` entries, preserving 100% of `protect` entries (the active
+/// search reply) and evicting historical non-matching entries oldest-`updated` first.
+pub(crate) fn cap_found(found: &mut Vec<SessionInfo>, max: usize, protect: &dyn Fn(&str) -> bool) {
     if found.len() > max {
-        found.sort_by(|a, b| b.updated.cmp(&a.updated));
-        found.truncate(max);
+        let mut protected = Vec::new();
+        let mut historical = Vec::new();
+        for s in found.drain(..) {
+            if protect(&s.id) {
+                protected.push(s);
+            } else {
+                historical.push(s);
+            }
+        }
+        let room = max.saturating_sub(protected.len());
+        if historical.len() > room {
+            historical.sort_by(|a, b| b.updated.cmp(&a.updated));
+            historical.truncate(room);
+        }
+        protected.extend(historical);
+        *found = protected;
     }
     if found.capacity() > found.len().max(max).saturating_mul(2) {
         found.shrink_to_fit();

@@ -301,9 +301,19 @@ pub fn settled(s: &mut App, root: &str, attempt: u32, result: Result<Option<Sess
     dispatch(s, root, event);
 }
 
-/// Prunes settled/unreported entries for closed sessions (and dead servers) on maintenance sweeps,
-/// preserving every in-flight `Reporting` entry, live-server `Failed` retry, and kept session.
-pub(crate) fn prune_settled(keep_server: &dyn Fn(&ServerKey) -> bool, keep_session: &dyn Fn(&str) -> bool) {
+/// Prunes settled/unreported entries for closed sessions (and dead servers when `single_window`)
+/// on maintenance sweeps, preserving every in-flight `Reporting` entry, any live window's `Failed`
+/// retry or server watermark, and every kept session.
+pub(crate) fn prune_settled(
+    single_window: bool,
+    keep_server: &dyn Fn(&ServerKey) -> bool,
+    keep_session: &dyn Fn(&str) -> bool,
+) {
+    if !single_window {
+        // Multi-window mode: another live window may hold background tabs or server retries not
+        // listed in this window's checkouts, so leave shared REPORTS entries intact until single-window.
+        return;
+    }
     REPORTS.with_borrow_mut(|reports| {
         reports.retain(|(srv, sid), report| {
             matches!(report, Report::Reporting { .. })

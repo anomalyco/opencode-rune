@@ -234,28 +234,56 @@ impl PluginHostFeature {
             shrink_map_slack(&mut command_answers);
         }
         {
+            let active_sid = match rune::Tracked::untracked(&s.route) {
+                crate::Route::Session { id, .. } => Some(id.as_str()),
+                _ => None,
+            };
             let mut drag_sizes = plugins.panel_drag_sizes.borrow_mut();
             let before = drag_sizes.len();
             if before > 0 {
-                drag_sizes.retain(|key, _| {
-                    let sid = plugins.list.iter().find_map(|p| {
+                let key_sid = |key: &str| {
+                    plugins.list.iter().find_map(|p| {
                         let contribs = p.half.contribs.borrow();
                         surface_key_session(key, &contribs)
-                    });
-                    sid.is_none_or(keep)
-                });
+                    })
+                };
+                drag_sizes.retain(|key, _| key_sid(key).is_none_or(keep));
                 if drag_sizes.len() > MAX_PANEL_DRAG_SIZES {
-                    drag_sizes.clear();
+                    // Evict only unrecognized/non-session keys first, preserving every live kept session.
+                    drag_sizes.retain(|key, _| key_sid(key).is_some());
+                }
+                if drag_sizes.len() > MAX_PANEL_DRAG_SIZES {
+                    // If still over cap, retain active-route entries and trim non-active overflow.
+                    let mut excess = drag_sizes.len() - MAX_PANEL_DRAG_SIZES;
+                    drag_sizes.retain(|key, _| {
+                        if excess == 0 || key_sid(key) == active_sid {
+                            true
+                        } else {
+                            excess -= 1;
+                            false
+                        }
+                    });
                 }
                 pruned |= drag_sizes.len() != before;
             }
             shrink_map_slack(&mut drag_sizes);
         }
         let prune_seen = mode != CachePruneMode::Active;
-        let live_sessions: rustc_hash::FxHashSet<&str> = if prune_seen
+        let live_sessions: rustc_hash::FxHashSet<String> = if prune_seen
             && plugins.list.iter().any(|p| p.half.seen.borrow().keys().any(|k| k.starts_with("Sessions.Changed:")))
         {
-            rune::Tracked::untracked(&s.sessions).iter().map(|info| info.id.as_str()).collect()
+            let mut live: rustc_hash::FxHashSet<String> = rune::Tracked::untracked(&s.sessions)
+                .iter()
+                .map(|info| info.id.to_string())
+                .collect();
+            s.checkout.for_each_parked(|link, _, _, _| {
+                let _ = link.with_home_data(|_, parked_sessions, _, _, _| {
+                    for info in parked_sessions {
+                        live.insert(info.id.to_string());
+                    }
+                });
+            });
+            live
         } else {
             rustc_hash::FxHashSet::default()
         };

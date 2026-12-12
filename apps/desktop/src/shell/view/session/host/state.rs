@@ -39,8 +39,13 @@ impl CodeWrapState {
         let sid_opt = session.filter(|s| !s.is_empty());
         let changed = match value {
             Some(v) => {
-                if let Some(sid) = sid_opt {
-                    self.key_sessions.insert(key.clone(), sid.to_owned());
+                match sid_opt {
+                    Some(sid) => {
+                        self.key_sessions.insert(key.clone(), sid.to_owned());
+                    }
+                    None => {
+                        self.key_sessions.remove(&key);
+                    }
                 }
                 self.overrides.insert(key, v) != Some(v)
             }

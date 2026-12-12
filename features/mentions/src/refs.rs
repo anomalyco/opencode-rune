@@ -28,13 +28,17 @@ pub struct ContextMenuSpec {
     pub items: Vec<ContextMenuItem>,
 }
 
-/// Hard upper bound on session-lookup miss/hit IDs held in memory between maintenance sweeps.
+/// Soft upper bound on session-lookup IDs held in memory between maintenance sweeps; entries
+/// already resolved or from prior epochs evict first so outstanding lookups never re-storm.
 const MAX_ASKED: usize = 512;
+/// Hard safety ceiling if a single epoch dispatches a pathological burst of unresolved lookups.
+const HARD_MAX_ASKED: usize = 2048;
 
 #[derive(Default)]
 struct LookupsInner {
     asked: HashSet<String>,
-    order: VecDeque<String>,
+    order: VecDeque<(String, u64)>,
+    epoch: u64,
 }
 
 /// The ids asked about once (a row asks on every build, even after a miss), bounded in FIFO order.
@@ -46,27 +50,56 @@ pub struct Lookups {
 impl Lookups {
     /// Marks `id` as looked up; returns `true` the first time `id` is seen.
     pub fn mark_asked(&self, id: &str) -> bool {
+        self.mark_asked_with(id, |_| false)
+    }
+
+    /// Like [`Self::mark_asked`], reclaiming already-resolved entries and older-epoch entries
+    /// before enforcing the soft cap so in-flight current-epoch lookups stay deduplicated.
+    pub fn mark_asked_with(&self, id: &str, is_resolved: impl Fn(&str) -> bool) -> bool {
         let mut inner = self.inner.borrow_mut();
         if inner.asked.contains(id) {
             return false;
         }
-        while inner.order.len() >= MAX_ASKED
-            && let Some(oldest) = inner.order.pop_front()
-        {
-            inner.asked.remove(&oldest);
+        if inner.order.len() >= MAX_ASKED {
+            let mut resolved = Vec::new();
+            inner.order.retain(|(old, _)| {
+                if is_resolved(old) {
+                    resolved.push(old.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            for old in resolved {
+                inner.asked.remove(&old);
+            }
+            let cur_epoch = inner.epoch;
+            while inner.order.len() >= MAX_ASKED
+                && inner.order.front().is_some_and(|(_, ep)| *ep < cur_epoch)
+                && let Some((oldest, _)) = inner.order.pop_front()
+            {
+                inner.asked.remove(&oldest);
+            }
+            while inner.order.len() >= HARD_MAX_ASKED
+                && let Some((oldest, _)) = inner.order.pop_front()
+            {
+                inner.asked.remove(&oldest);
+            }
         }
         let owned = id.to_owned();
+        let ep = inner.epoch;
         inner.asked.insert(owned.clone());
-        inner.order.push_back(owned);
+        inner.order.push_back((owned, ep));
         true
     }
 
     /// Prunes recorded lookups to `keep` sessions plus up to `max_closed` most-recently-asked IDs
-    /// so visible missing-session chips stay deduplicated without monotonic multi-hour growth.
+    /// (and advances the epoch so previously dispatched lookups become eligible for cap eviction).
     pub fn prune(&self, keep: &dyn Fn(&str) -> bool, max_closed: usize) -> bool {
         let Ok(mut inner) = self.inner.try_borrow_mut() else {
             return false;
         };
+        inner.epoch = inner.epoch.wrapping_add(1);
         let before = inner.asked.len();
         if before == 0 {
             if inner.asked.capacity() > 0 {
@@ -77,11 +110,11 @@ impl Lookups {
             }
             return false;
         }
-        let closed_count = inner.order.iter().filter(|id| !keep(id)).count();
+        let closed_count = inner.order.iter().filter(|(id, _)| !keep(id)).count();
         if closed_count > max_closed {
             let mut drop_closed = closed_count - max_closed;
             let mut removed = Vec::with_capacity(drop_closed);
-            inner.order.retain(|id| {
+            inner.order.retain(|(id, _)| {
                 if drop_closed > 0 && !keep(id) {
                     drop_closed -= 1;
                     removed.push(id.clone());
@@ -125,11 +158,11 @@ impl Lookups {
             .asked
             .capacity()
             .saturating_mul(size_of::<String>() + 1)
-            .saturating_add(inner.order.capacity().saturating_mul(size_of::<String>()));
+            .saturating_add(inner.order.capacity().saturating_mul(size_of::<(String, u64)>()));
         for id in &inner.asked {
             total = total.saturating_add(id.capacity());
         }
-        for id in &inner.order {
+        for (id, _) in &inner.order {
             total = total.saturating_add(id.capacity());
         }
         total
@@ -157,7 +190,10 @@ pub fn session_ref_of(host: &dyn MentionsHost, id: &str) -> Option<SessionRef> {
 }
 
 fn look_up_session(host: &dyn MentionsHost, id: &str) {
-    if !host.session_refs().mark_asked(id) {
+    let server = host.server_key();
+    if !host.session_refs().mark_asked_with(id, |old| {
+        host.session_info(old).is_some() || host.mentions().found_session(&server, old).is_some()
+    }) {
         return;
     }
     host.send_request(Request::Lookup(id.to_owned()));
