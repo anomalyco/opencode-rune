@@ -395,8 +395,8 @@ fn build_memory_json(
         let delta = p.last_rest_drop_bytes.and_then(|d| i64::try_from(d).ok())?;
         Some(json!({ "atMs": finite(at), "deltaBytes": delta }))
     });
-    let last_maint = perf::process::latest_maintenance_reclaim().and_then(|r| {
-        let at_ms = finite(r.at_ms)?;
+    let last_maint = perf::maintenance_reclaim_for_window(app).and_then(|r| {
+        let at_ms = finite(r.at_ms_since(launch_origin()))?;
         Some(json!({
             "atMs": at_ms,
             "deltaBytes": r.delta_bytes,

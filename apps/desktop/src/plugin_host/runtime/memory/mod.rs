@@ -379,6 +379,10 @@ fn collect_garbage_sweep(
         return false;
     }
     next_slot.vms.retain(|id, _| live_win.contains(id));
+    step_oversized_cursor(
+        &mut next_slot.oversized_cursor,
+        OversizedCursorEvent::Clamp { total: total_vms },
+    );
 
     let started = rune::time::Instant::now();
     let mut pre_visited = Vec::new();

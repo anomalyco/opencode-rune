@@ -269,14 +269,19 @@ fn any_page_work_in_flight(s: &App) -> bool {
 /// Explicit safety and intensity classification for one `UserRetainEvent::Sweep`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum UserRetainEligibility {
-    /// `App::on_rest` (`FullRest` / `HiddenRest`): runs `FullRetain` when all windows reported.
-    FullRest { all_windows_reported: bool },
+    /// `App::on_rest` (`FullRest` / `HiddenRest`): runs `FullRetain` when `safe` (all windows
+    /// reported and zero page workers in flight), else defers to `Pending`.
+    FullRest { safe: bool },
     /// 5-minute `SweepMode::Maintenance` while single-window, `!input_waiting`, and zero page
     /// workers are in flight across active/parked pools: safely runs full `retain_global_user_messages`.
     MaintenanceFull,
-    /// Active 30 s sweep (or `Maintenance` when multi-window / page worker is in flight): runs
-    /// two-sweep `USER_FILES` grace retention when `single_window_quiet` is true.
-    ActiveGrace { single_window_quiet: bool },
+    /// Non-destructive deferral while any page fetch/channel result is in flight (or multi-window /
+    /// `input_waiting` / unreported window prevents destructive retention): preserves any active
+    /// `Gracing` deadline without confirming eviction and marks due cleanups `Pending`.
+    Defer { force_pending: bool },
+    /// Single-window active 30 s sweep with `!input_waiting` and zero page workers in flight:
+    /// safely runs two-sweep `USER_FILES` grace retention.
+    ActiveGrace,
 }
 
 pub(super) enum UserRetainEvent {
@@ -306,13 +311,16 @@ pub(super) fn run_user_retain(
     s: &mut App, current: Vec<u64>, removed_any: bool, mode: SweepMode, other_unreported: bool, input_waiting: bool,
 ) {
     let now = *s.clock;
+    let page_in_flight = any_page_work_in_flight(s);
     let single_window_quiet = !other_unreported && !s.any_other_live_window() && !input_waiting;
     let eligibility = if mode.is_full_rest() {
-        UserRetainEligibility::FullRest { all_windows_reported: !other_unreported }
-    } else if mode == SweepMode::Maintenance && single_window_quiet && !any_page_work_in_flight(s) {
+        UserRetainEligibility::FullRest { safe: !other_unreported && !page_in_flight }
+    } else if !single_window_quiet || page_in_flight {
+        UserRetainEligibility::Defer { force_pending: mode == SweepMode::Maintenance }
+    } else if mode == SweepMode::Maintenance {
         UserRetainEligibility::MaintenanceFull
     } else {
-        UserRetainEligibility::ActiveGrace { single_window_quiet }
+        UserRetainEligibility::ActiveGrace
     };
     let ev = UserRetainEvent::Sweep { current, removed_any, eligibility, now };
     match step_user_retain(&mut s.kernel.slots.get_or_default(&super::SWEEP).user_retain, ev) {
@@ -357,29 +365,52 @@ pub(super) fn step_user_retain(state: &mut UserRetainState, event: UserRetainEve
             current.sort_unstable();
             current.dedup();
             let prev = std::mem::take(state);
-            let safe = match eligibility {
-                UserRetainEligibility::FullRest { all_windows_reported } => {
-                    return retain_due(state, current, all_windows_reported, UserRetainAction::FullRetain);
+            match eligibility {
+                UserRetainEligibility::FullRest { safe } => {
+                    return retain_due(state, current, safe, UserRetainAction::FullRetain);
                 }
                 UserRetainEligibility::MaintenanceFull => {
                     return retain_due(state, current, true, UserRetainAction::FullRetain);
                 }
-                UserRetainEligibility::ActiveGrace { single_window_quiet } => single_window_quiet,
-            };
+                UserRetainEligibility::Defer { force_pending } => {
+                    *state = match prev {
+                        UserRetainState::Gracing { since, .. } => {
+                            UserRetainState::Gracing { seen: current, since }
+                        }
+                        UserRetainState::Unprimed | UserRetainState::Pending => {
+                            UserRetainState::Pending
+                        }
+                        UserRetainState::Clean { seen, quiet_sweeps } => {
+                            let dropped =
+                                removed_any || seen.iter().any(|h| current.binary_search(h).is_err());
+                            let elapsed = quiet_sweeps.saturating_add(1);
+                            if force_pending || dropped || elapsed >= PERIODIC_USER_RETAIN_SWEEPS {
+                                UserRetainState::Pending
+                            } else {
+                                UserRetainState::Clean { seen: current, quiet_sweeps: elapsed }
+                            }
+                        }
+                    };
+                    return UserRetainAction::None;
+                }
+                UserRetainEligibility::ActiveGrace => {}
+            }
             match prev {
-                UserRetainState::Gracing { since, .. } if now - since >= GRACE_MIN_SECS - 1e-6 && safe => {
-                    retain_due(state, current, safe, UserRetainAction::GraceRetain)
+                UserRetainState::Gracing { since, .. } if now - since >= GRACE_MIN_SECS - 1e-6 => {
+                    retain_due(state, current, true, UserRetainAction::GraceRetain)
                 }
                 UserRetainState::Gracing { since, .. } => {
                     *state = UserRetainState::Gracing { seen: current, since };
                     UserRetainAction::None
                 }
-                UserRetainState::Unprimed | UserRetainState::Pending => retain_due(state, current, safe, UserRetainAction::GraceRetain),
+                UserRetainState::Unprimed | UserRetainState::Pending => {
+                    retain_due(state, current, true, UserRetainAction::GraceRetain)
+                }
                 UserRetainState::Clean { seen, quiet_sweeps } => {
                     let dropped = removed_any || seen.iter().any(|h| current.binary_search(h).is_err());
                     let elapsed = quiet_sweeps.saturating_add(1);
                     if dropped || elapsed >= PERIODIC_USER_RETAIN_SWEEPS {
-                        return retain_due(state, current, safe, UserRetainAction::GraceRetain);
+                        return retain_due(state, current, true, UserRetainAction::GraceRetain);
                     }
                     *state = UserRetainState::Clean { seen: current, quiet_sweeps: elapsed };
                     UserRetainAction::None

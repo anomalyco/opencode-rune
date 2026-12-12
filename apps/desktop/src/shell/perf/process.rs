@@ -34,10 +34,10 @@ static HAS_ACTIVE_LEASE: AtomicBool = AtomicBool::new(false);
 ///
 /// Kept strictly separate from `lastRestReclaim` (`App::on_rest`) so idle-rest reclaim semantics
 /// stay accurate and backward-compatible. Positive deltas indicate bytes reclaimed (`before - after`).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MaintenanceReclaim {
-    /// Monotonic milliseconds since `launch_origin()` of the post-reclaim OS sample.
-    pub at_ms: f64,
+    /// Monotonic acquisition timestamp (`MemorySample::at`) of the post-reclaim OS sample.
+    pub at: Instant,
     /// Signed resident memory drop (`before_rss - after_rss`).
     pub delta_bytes: i64,
     /// Signed platform-primary memory drop (`footprint` on macOS, `Private WS` on Windows,
@@ -49,6 +49,26 @@ pub struct MaintenanceReclaim {
     pub heap_live_delta_bytes: Option<i64>,
     /// Cumulative bracketed maintenance/compaction reclaims recorded during this capture session.
     pub count: u32,
+}
+
+impl MaintenanceReclaim {
+    /// Signed milliseconds elapsed between `origin` and `self.at` (matching
+    /// `ProcessMetrics::from_history_with_origin` for `Export Logs` snapshots).
+    pub fn at_ms_since(self, origin: Instant) -> f64 {
+        if self.at >= origin {
+            self.at.saturating_duration_since(origin).as_secs_f64() * 1_000.0
+        } else {
+            -(origin.saturating_duration_since(self.at).as_secs_f64() * 1_000.0)
+        }
+    }
+}
+
+/// Export-projected `MaintenanceReclaim` aligned onto a window capture's `reclaim_origin`
+/// (`monitor_epoch.or(first_sample_at)`, matching `rune-perf-monitor`'s `lastRestReclaim`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct MaintenanceReclaimExport {
+    pub(super) at_us_signed: i128,
+    pub(super) reclaim: MaintenanceReclaim,
 }
 
 /// Optional allocator arena counters sampled alongside the latest OS memory sample.
@@ -283,7 +303,6 @@ fn signed_u64_drop(before: Option<u64>, after: Option<u64>) -> Option<i64> {
 fn build_maintenance_reclaim(
     before: rune_perf_monitor::MemorySample,
     after: rune_perf_monitor::MemorySample,
-    origin: Instant,
     prev_count: u32,
 ) -> Option<MaintenanceReclaim> {
     let primary_of = |u: &procwatch::Usage| -> Option<u64> {
@@ -304,9 +323,8 @@ fn build_maintenance_reclaim(
         .heap_live_bytes
         .zip(after.heap_live_bytes)
         .and_then(|(b, a)| i64::try_from(i128::from(b) - i128::from(a)).ok());
-    let at_ms = after.at.saturating_duration_since(origin).as_secs_f64() * 1_000.0;
     Some(MaintenanceReclaim {
-        at_ms,
+        at: after.at,
         delta_bytes,
         primary_delta_bytes,
         commit_delta_bytes,
@@ -468,7 +486,7 @@ pub(super) fn ingest_outside_lock() {
             MaintenanceReclaimEvent::Sample { after: pending },
         ) {
             let prev_count = st.last_maintenance_reclaim.map_or(0, |r| r.count);
-            if let Some(rec) = build_maintenance_reclaim(before, after, st.feed.origin(), prev_count) {
+            if let Some(rec) = build_maintenance_reclaim(before, after, prev_count) {
                 st.last_maintenance_reclaim = Some(rec);
             }
         }
@@ -595,6 +613,46 @@ pub(crate) fn note_compact_finished(finished_at: Instant) {
     }
 }
 
+fn dur_us_round(d: std::time::Duration) -> u64 {
+    u64::try_from(d.as_nanos().saturating_add(500) / 1_000).unwrap_or(u64::MAX)
+}
+
+fn signed_relative_us(at: Instant, origin: Instant) -> i128 {
+    let us = |a: Instant, b: Instant| i128::from(dur_us_round(a.saturating_duration_since(b)));
+    us(at, origin) - us(origin, at)
+}
+
+/// Projects `reclaim.at` onto a window capture's `origin` (`monitor_epoch.or(first_sample_at)`),
+/// matching `rune-perf-monitor/src/export.rs`'s `lastRestReclaim` projection.
+pub(super) fn project_maintenance_export(
+    reclaim: MaintenanceReclaim,
+    origin: Option<Instant>,
+) -> MaintenanceReclaimExport {
+    MaintenanceReclaimExport {
+        at_us_signed: origin.map_or(0, |base| signed_relative_us(reclaim.at, base)),
+        reclaim,
+    }
+}
+
+fn write_signed_us_as_ms(out: &mut Vec<u8>, us: i128) -> std::io::Result<()> {
+    use std::io::Write as _;
+    if us < 0 {
+        out.write_all(b"-")?;
+    }
+    let abs_us = us.unsigned_abs().min(u128::from(u64::MAX)) as u64;
+    let (whole, frac) = (abs_us / 1_000, (abs_us % 1_000) as u16);
+    write!(out, "{whole}")?;
+    if frac != 0 {
+        let (mut f, mut digits) = (frac, 3usize);
+        while f.is_multiple_of(10) {
+            f /= 10;
+            digits -= 1;
+        }
+        write!(out, ".{f:0digits$}")?;
+    }
+    Ok(())
+}
+
 fn write_opt_i64_json(out: &mut Vec<u8>, val: Option<i64>) -> std::io::Result<()> {
     use std::io::Write as _;
     match val {
@@ -605,7 +663,10 @@ fn write_opt_i64_json(out: &mut Vec<u8>, val: Option<i64>) -> std::io::Result<()
 
 /// Splices additive `"lastMaintenanceReclaim"` immediately after `"lastRestReclaim"` inside the
 /// `memory` object emitted by `CaptureExport::write_json`, preserving `lastRestReclaim` verbatim.
-pub(super) fn splice_maintenance_reclaim(buf: &mut Vec<u8>, reclaim: Option<MaintenanceReclaim>) {
+pub(super) fn splice_maintenance_reclaim(
+    buf: &mut Vec<u8>,
+    export: Option<MaintenanceReclaimExport>,
+) {
     use std::io::Write as _;
     const KEY: &[u8] = b"\n    \"lastRestReclaim\": ";
     const NEXT_FIELD: &[u8] = b",\n    \"";
@@ -618,15 +679,14 @@ pub(super) fn splice_maintenance_reclaim(buf: &mut Vec<u8>, reclaim: Option<Main
     let at = val_start + rel_next;
     let mut extra = Vec::with_capacity(192);
     extra.extend_from_slice(b",\n    \"lastMaintenanceReclaim\": ");
-    match reclaim.filter(|r| r.at_ms.is_finite()) {
+    match export {
         None => extra.extend_from_slice(b"null"),
-        Some(r) => {
-            if write!(
-                extra,
-                "{{ \"atMs\": {:.3}, \"deltaBytes\": {}, \"primaryDeltaBytes\": ",
-                r.at_ms, r.delta_bytes
-            )
-            .is_err()
+        Some(exp) => {
+            let r = exp.reclaim;
+            if extra.write_all(b"{ \"atMs\": ").is_err()
+                || write_signed_us_as_ms(&mut extra, exp.at_us_signed).is_err()
+                || write!(extra, ", \"deltaBytes\": {}, \"primaryDeltaBytes\": ", r.delta_bytes)
+                    .is_err()
                 || write_opt_i64_json(&mut extra, r.primary_delta_bytes).is_err()
                 || extra.write_all(b", \"commitDeltaBytes\": ").is_err()
                 || write_opt_i64_json(&mut extra, r.commit_delta_bytes).is_err()

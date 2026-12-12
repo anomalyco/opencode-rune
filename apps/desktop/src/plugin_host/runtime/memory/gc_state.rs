@@ -183,17 +183,24 @@ impl OversizedCursor {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum OversizedCursorEvent {
     Stepped { visited: usize, total: usize },
+    Clamp { total: usize },
     FullRest,
 }
 
 pub(super) fn step_oversized_cursor(state: &mut OversizedCursor, event: OversizedCursorEvent) {
-    *state = match event {
-        OversizedCursorEvent::Stepped { visited, total } if total > 0 => {
+    *state = match (*state, event) {
+        (_, OversizedCursorEvent::Stepped { visited, total }) if total > 0 => {
             OversizedCursor::At { index: (visited + 1) % total }
         }
-        OversizedCursorEvent::FullRest | OversizedCursorEvent::Stepped { .. } => {
-            OversizedCursor::Idle
+        (OversizedCursor::At { index }, OversizedCursorEvent::Clamp { total }) if index < total => {
+            OversizedCursor::At { index }
         }
+        (
+            _,
+            OversizedCursorEvent::FullRest
+            | OversizedCursorEvent::Stepped { .. }
+            | OversizedCursorEvent::Clamp { .. },
+        ) => OversizedCursor::Idle,
     };
 }
 

@@ -103,8 +103,9 @@ pub fn apply_control(app: &mut App, control: Control, tx: &mut Tx) {
     let unfreeze = matches!(control, Control::Clear | Control::Resume | Control::Arm);
     let outcome = process::with_feed(|shared| {
         if visible && !was_frozen && matches!(control, Control::Freeze) {
+            slot.frozen_at.set(Some(now));
             slot.frozen_allocator = shared.latest_allocator_for_history();
-            slot.frozen_maintenance_reclaim = shared.latest_maintenance_reclaim();
+            slot.freeze_maintenance_if_live(shared);
             slot.frozen_residency = res_snap.map(Box::new);
             slot.pose_telemetry.freeze_if_unset();
             slot.timeline_veto.freeze_if_unset();
@@ -112,6 +113,13 @@ pub fn apply_control(app: &mut App, control: Control, tx: &mut Tx) {
             slot.clear_frozen();
         }
         slot.state.control(control, now, &shared.feed);
+        if matches!(control, Control::Clear) && slot.state.is_frozen() {
+            slot.frozen_at.set(Some(now));
+            slot.captured_maintenance = super::CapturedMaintenance::Frozen {
+                reclaim: None,
+                origin: None,
+            };
+        }
         let out = if visible {
             slot.state.poll_with_clock(&mut shared.feed, now, clock, true)
         } else {
@@ -128,6 +136,7 @@ pub fn apply_control(app: &mut App, control: Control, tx: &mut Tx) {
         slot.cached_allocator.set(None);
     }
     if matches!(control, Control::Clear) {
+        slot.monitor_epoch.set(None);
         slot.timeline_veto.reset_live();
         crate::plugin_host::ui::dep_stamps::reset();
     }
@@ -201,18 +210,12 @@ pub fn poll(app: &mut App, app_changed: bool, tx: &mut Tx) -> bool {
     slot.flush_cache_delta(caches);
     let outcome = process::with_feed(|shared| {
         if slot.state.is_frozen() {
-            slot.fill_frozen(
-                || shared.latest_allocator_for_history(),
-                || shared.latest_maintenance_reclaim(),
-                res_snap,
-            );
+            slot.fill_frozen(shared, res_snap);
         }
         let out = slot.state.poll_with_clock(&mut shared.feed, now, clock, app_changed);
         if slot.state.is_frozen() {
             if slot.frozen_allocator.is_none() { slot.frozen_allocator = shared.latest_allocator_for_history(); }
-            if slot.frozen_maintenance_reclaim.is_none() {
-                slot.frozen_maintenance_reclaim = shared.latest_maintenance_reclaim();
-            }
+            slot.freeze_maintenance_if_live(shared);
             slot.pose_telemetry.freeze_if_unset();
             slot.timeline_veto.freeze_if_unset();
         }

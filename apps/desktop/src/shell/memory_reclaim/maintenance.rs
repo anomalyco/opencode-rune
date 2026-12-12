@@ -66,7 +66,7 @@
 //! 11. **Safe `FullRest` cold cleanups & single-window `retain_global_user_messages`** — shrinks
 //!     oversized `opencode_code_view::prepared::rest_band_keys` (`> 256` bands), prunes inactive
 //!     theme/palette tables (`opencode_ui::themes::prune_inactive_on_rest`, while Settings is
-//!     closed), trims unmounted virtual Markdown plans (`files::markdown::rest_trim_cache`), and
+//!     closed across all open windows), trims unmounted virtual Markdown plans (`files::markdown::rest_trim_cache`), and
 //!     runs full `retain_global_user_messages` (in `keep::run_user_retain`) when single-window,
 //!     `!input_waiting`, and zero `session_pages` workers are in flight.
 //! 12. **Windows `win_optimize`** (`#[cfg(target_os = "windows")]`) — paces off-UI
@@ -406,7 +406,7 @@ fn run_quiet_cleanups(s: &mut App) {
     }
     crate::view::tab_preview::trim_idle(s);
     opencode_code_view::prepared::rest_band_keys();
-    if !s.settings_open() && !s.window.is_settings() {
+    if !crate::windows::any_window_settings_open(s) {
         opencode_ui::themes::prune_inactive_on_rest();
     }
     if crate::files::markdown::has_trimmable_cache() {
