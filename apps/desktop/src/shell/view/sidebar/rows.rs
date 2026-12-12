@@ -68,6 +68,7 @@ pub(super) fn session_row(s: &App, p: &Pal, key: String, r: SessionRow) -> El {
         .radius(6.0)
         .focus_inset(p)
         .hover(if highlighted { Color::TRANSPARENT } else { p.hover })
+        .on_key(crate::session_menu::sidebar_delete_key(Target::on(r.server, &id, Spot::Row)))
         .on_press(move |s: &mut App, tx: &mut Tx| {
             if super::selection::handle_press(s, &sel_press, tx) {
                 return;

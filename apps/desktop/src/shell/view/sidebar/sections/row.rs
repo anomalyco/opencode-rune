@@ -40,6 +40,7 @@ struct PillBuilt {
     active: bool,
     marked: bool,
     is_editing: bool,
+    can_delete: bool,
     muted: bool,
     raw_mark: Option<TabItemStatus>,
     selection_ring: Color,
@@ -145,6 +146,7 @@ fn build_pill(
         active,
         marked,
         is_editing,
+        can_delete: face.session_title.is_some(),
         muted,
         raw_mark,
         selection_ring,
@@ -207,6 +209,9 @@ pub(super) fn tab_row(s: &App, p: &Pal, t: &crate::tabs::Tab, index: usize, nav_
             s.kernel.slots.untracked(&LIVE).rects.borrow_mut().insert(layout_key.clone(), r);
         });
     if !built.is_editing {
+        if built.can_delete {
+            r = r.on_key(crate::session_menu::sidebar_delete_key(target.clone()));
+        }
         r = r
             .on_press(move |s: &mut App, tx: &mut Tx| sec::press(s, &press_uid, tx))
             .closable_tab(move |s: &mut App, tx: &mut Tx| s.close_tab_animated(&middle_uid, tx))
