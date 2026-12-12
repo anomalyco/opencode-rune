@@ -70,13 +70,13 @@ pub(super) fn nudge(s: &mut impl PickerHost, index: usize, delta: i32, tx: &mut 
 pub(super) enum State {
     #[default]
     Idle,
-    Pressed(Box<Group>),
+    Pressed { group: Box<Group>, pointer_y: f32 },
     Lifted { group: Box<Group>, dy: f32, pointer_y: f32 },
 }
 
 enum Event {
-    Down(Box<Group>),
-    Move { dy: f32, pointer_y: f32 },
+    Down { group: Box<Group>, pointer_y: f32 },
+    Move { travel: f32, dy: f32, pointer_y: f32 },
     Drop(f32),
     Cancel,
 }
@@ -84,9 +84,12 @@ enum Event {
 impl State {
     fn step(&mut self, event: Event) -> Option<(Box<Group>, usize)> {
         *self = match (std::mem::take(self), event) {
-            (_, Event::Down(group)) => Self::Pressed(group),
-            (Self::Pressed(group), Event::Move { dy, .. }) if dy.abs() <= SLOP => Self::Pressed(group),
-            (Self::Pressed(group) | Self::Lifted { group, .. }, Event::Move { dy, pointer_y }) => {
+            (_, Event::Down { group, pointer_y }) => Self::Pressed { group, pointer_y },
+            // Only physical pointer travel lifts a row, never scroll movement underneath it.
+            (Self::Pressed { group, .. }, Event::Move { travel, pointer_y, .. }) if travel.abs() <= SLOP => {
+                Self::Pressed { group, pointer_y }
+            }
+            (Self::Pressed { group, .. } | Self::Lifted { group, .. }, Event::Move { dy, pointer_y, .. }) => {
                 let first = -(group.from as f32) * ROW_H;
                 let last = (group.slots.len() - 1 - group.from) as f32 * ROW_H;
                 Self::Lifted { group, dy: dy.clamp(first, last), pointer_y }
@@ -113,10 +116,13 @@ impl State {
     pub(super) fn can_scroll(&self) -> bool {
         // Rune checks the viewport before dispatching a move, so the first move from
         // the grip must already be able to start scrolling.
-        let Self::Lifted { group, pointer_y, .. } = self else { return self.engaged() };
+        let (group, pointer) = match self {
+            Self::Idle => return false,
+            Self::Pressed { group, pointer_y } | Self::Lifted { group, pointer_y, .. } => (group, *pointer_y),
+        };
         let Some([_, top, _, height]) = rune::memo::window_layout("model-presets-scroll") else { return false };
         let key = format!("preset-grip-{}", group.slots[group.from].0);
-        let (from, count, pointer) = (group.from, group.slots.len(), *pointer_y);
+        let (from, count) = (group.from, group.slots.len());
         rune::memo::window_layout_with(&key, move |[_, y, _, h]| {
             let above = y - from as f32 * h < top;
             let below = y + (count - from) as f32 * h > top + height;
@@ -163,9 +169,9 @@ pub(super) fn pointer(s: &mut impl PickerHost, index: usize, d: &Drag, tx: &mut 
     let event = match d.phase {
         Phase::Down => {
             let Some(group) = Group::read(s, index) else { return };
-            Event::Down(Box::new(group))
+            Event::Down { group: Box::new(group), pointer_y: d.y }
         }
-        Phase::Move => Event::Move { dy, pointer_y: d.y },
+        Phase::Move => Event::Move { travel: d.dy, dy, pointer_y: d.y },
         Phase::Up if d.cancelled() => Event::Cancel,
         Phase::Up => Event::Drop(dy),
     };
