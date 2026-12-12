@@ -527,25 +527,34 @@ pub(crate) struct Marks {
 }
 
 fn entry_bytes(img: &Image, canvas_px: u32) -> usize {
-    let actual = img.decoded_bytes();
-    if actual > 0 {
-        return actual;
-    }
     let base = (canvas_px as usize).saturating_mul(canvas_px as usize).saturating_mul(4);
-    base.saturating_add(base / 3)
+    let mip_reserve = base.saturating_add(base / 3).saturating_add(16);
+    img.decoded_bytes().max(mip_reserve)
 }
 
 impl Marks {
     pub(crate) fn touch(&mut self, key: &MarkKey) -> Option<Image> {
-        let entry = self.entries.get_mut(key)?;
-        self.tick = self.tick.wrapping_add(1);
-        entry.last_used = self.tick;
-        let actual = entry.image.decoded_bytes();
-        if actual > 0 && actual != entry.bytes {
-            self.total_bytes = self.total_bytes.saturating_sub(entry.bytes).saturating_add(actual);
-            entry.bytes = actual;
+        let (image, grew) = {
+            let entry = self.entries.get_mut(key)?;
+            self.tick = self.tick.wrapping_add(1);
+            entry.last_used = self.tick;
+            let actual = entry.image.decoded_bytes();
+            let grew = actual > entry.bytes;
+            if grew {
+                self.total_bytes = self.total_bytes.saturating_sub(entry.bytes).saturating_add(actual);
+                entry.bytes = actual;
+            }
+            (entry.image.clone(), grew)
+        };
+        if grew && self.total_bytes > crate::MAX_MARKS_BYTES {
+            self.evict_lru(crate::MAX_MARKS, crate::MAX_MARKS_BYTES * 3 / 4);
+            if self.total_bytes > crate::MAX_MARKS_BYTES {
+                self.entries.clear();
+                self.total_bytes = 0;
+            }
+            self.shrink_excess();
         }
-        Some(entry.image.clone())
+        Some(image)
     }
 
     pub(crate) fn insert(&mut self, key: MarkKey, image: Image, canvas_px: u32) {
