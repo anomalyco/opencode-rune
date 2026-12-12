@@ -30,6 +30,8 @@ pub(crate) type CopyKey = (String, u64, usize);
 
 /// Rows copied a frame (`find_shape`): ~4 ms at 100,000 messages.
 pub(crate) const COPY_BUDGET: usize = 16_384;
+/// Maximum UTF-8 bytes copied per UI frame in [`copy_rows`] so giant prose/code turns never stall a frame.
+pub(crate) const COPY_BYTE_BUDGET: usize = 256 * 1024;
 
 /// Find's copy of the open transcript's rows: none under way; under way, `done` messages read
 /// and hashed as it goes; or done.
@@ -86,7 +88,7 @@ pub(crate) fn target_waits(s: &dyn FindHost) -> bool {
     let (Target::Message(message), Some(id)) = (&open.target, s.active_session_id()) else {
         return false;
     };
-    let loaded = s.transcript(id).is_some_and(|t| t.messages.iter().any(|m| m.id() == message));
+    let loaded = s.transcript(id).is_some_and(|t| t.contains_hot_id(message));
     !loaded && s.has_unloaded_older_messages(id)
 }
 
@@ -331,16 +333,17 @@ fn copy_rows(s: &dyn FindHost, current: &str, key: &CopyKey, copying: Copying, l
         }
     };
     let last_reply = live
-        .then(|| t.messages[..shown].iter().rposition(|m| matches!(m, Message::Assistant(_))))
-        .flatten()
-        .filter(|&i| t.messages[i + 1..shown].iter().all(|m| matches!(m, Message::Assistant(_))));
-    let push = |next: &mut Source, hash: &mut DefaultHasher, id: &str, n: u32, kind: Kind, body: &str| {
+        .then(|| shown.checked_sub(1).filter(|&i| matches!(t.messages[i], Message::Assistant(_))))
+        .flatten();
+    let mut copied_bytes = 0usize;
+    let push = |next: &mut Source, hash: &mut DefaultHasher, bytes: &mut usize, id: &str, n: u32, kind: Kind, body: &str| {
         let sig = str_sig(body);
         (id, n, kind as u8, sig).hash(hash);
+        *bytes = bytes.saturating_add(body.len());
         next.push(id, n, kind, body, sig);
     };
     let budget = next.len() + COPY_BUDGET;
-    while done < shown && next.len() < budget {
+    while done < shown && next.len() < budget && copied_bytes < COPY_BYTE_BUDGET {
         match &t.messages[done] {
             Message::Assistant(a) => {
                 let mut texts = 0u32;
@@ -353,16 +356,16 @@ fn copy_rows(s: &dyn FindHost, current: &str, key: &CopyKey, copying: Copying, l
                     }
                     let text_cow = text.as_cow();
                     let kind = if outlines && text.may_have_fence() && (text_cow.contains("```ui") || text_cow.contains("~~~ui")) { Kind::Outline } else { Kind::Reply };
-                    push(&mut next, &mut hash, &a.id, n, kind, &text_cow);
+                    push(&mut next, &mut hash, &mut copied_bytes, &a.id, n, kind, &text_cow);
                 }
             }
             Message::User { id, text } if !text.is_blank() || !opencode_kit::model::user_comments(id).is_empty() => {
                 let text_cow = text.as_cow();
                 if user_md && session_view::user_markdown::has_markdown(&text_cow) {
-                    push(&mut next, &mut hash, id, 0, Kind::UserMarkdown, &text_cow);
+                    push(&mut next, &mut hash, &mut copied_bytes, id, 0, Kind::UserMarkdown, &text_cow);
                 } else {
                     let shown = s.bubble_text(id, &text_cow);
-                    push(&mut next, &mut hash, id, 0, Kind::Bubble, &shown);
+                    push(&mut next, &mut hash, &mut copied_bytes, id, 0, Kind::Bubble, &shown);
                 }
             }
             _ => {}
