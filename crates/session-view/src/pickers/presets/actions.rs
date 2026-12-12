@@ -230,6 +230,7 @@ pub fn next_provider<S: PickerHost>(s: &mut S) {
         Some((row.id, row.kind, row.preset, next))
     });
     if let Some((id, kind, cur, next)) = change {
+        s.pickers_mut().preset_menu.speed_menu.step(SpeedEvent::Close);
         adjust_row(s, &id, kind, &cur, next, false);
     }
 }
@@ -323,6 +324,7 @@ fn favorite_at<S: PickerHost>(s: &mut S, preset: Preset) {
     let key = preset.key();
     let already = is_favorite_model(s.pickers(), &preset);
     let pk = s.pickers_mut();
+    pk.preset_menu.speed_menu.step(SpeedEvent::Close);
     pk.presets_store.save(list);
     if !already {
         pk.toggle_favorite_key(&key);
@@ -337,6 +339,7 @@ fn unfavorite_at<S: PickerHost>(s: &mut S, index: usize) {
     let key = removed.key();
     let was_fav = is_favorite_model(s.pickers(), &removed);
     let pk = s.pickers_mut();
+    pk.preset_menu.speed_menu.step(SpeedEvent::Close);
     pk.presets_store.save(rest);
     if !still_has && was_fav {
         pk.toggle_favorite_key(&key);

@@ -70,8 +70,12 @@ pub fn handle<S: PickerHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if let SpeedMenu::Open(speed_idx) = s.pickers().preset_menu.speed_menu
         && !any_mod
     {
-        let speeds = active_row(s).map(|row| ordered_speeds(&s.pickers().speeds_for(&row.model.key)));
-        if let Some(speeds) = speeds {
+        // A catalog refresh can remove the submenu while search still has focus.
+        let offered = active_row(s).map(|row| s.pickers().speeds_for(&row.model.key)).unwrap_or_default();
+        if offered.len() < 2 {
+            open_speeds(s, false);
+        } else {
+            let speeds = ordered_speeds(&offered);
             match ev.key {
                 Key::Down | Key::Up => {
                     let delta = if ev.key == Key::Down { 1 } else { -1 };
@@ -84,8 +88,12 @@ pub fn handle<S: PickerHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     return true;
                 }
                 Key::Enter => {
-                    let chosen = speeds.get(speed_idx).cloned().flatten();
-                    set_speed(s, chosen, false);
+                    if let Some(chosen) = speeds.get(speed_idx) {
+                        set_speed(s, chosen.clone(), false);
+                    } else {
+                        // A vanished tier isn't a selection of Standard.
+                        open_speeds(s, false);
+                    }
                     return true;
                 }
                 Key::Escape => {

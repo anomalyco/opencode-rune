@@ -170,13 +170,19 @@ pub(super) fn option_key(speed: Option<&str>) -> String {
 // The official overlay (packages/app/src/providers/models/preset-menu.css) covers the
 // selected row. Keep it beside the whole picker whenever at least the compact list fits.
 // Rune flips Right to Left and tracks the bottom edge as the picker moves.
-fn speed_placement(menu_w: f32, preferred: f32) -> (&'static str, Side, f32) {
+fn speed_placement(menu_w: f32, win_w: f32, preferred: f32) -> (&'static str, Side, f32) {
     if let Some([x, _, w, _]) = rune::memo::window_layout("picker-presets-dismiss") {
         let [_, right, _, left] = crate::style::safe_area();
+        // Match anchored_in: intersect the scrim with the safe viewport, then mirror
+        // the preferred side just as Rune mirrors Side::Right in RTL.
+        let min_x = x.max(left);
+        let max_x = (x + w).min(win_w - right);
+        let rtl = opencode_i18n::direction() == opencode_i18n::Direction::Rtl;
         let width = rune::memo::window_layout_with("model-presets", move |[px, _, pw, _]| {
-            let end = x + w - right - px - pw - MARGIN - SPEED_GAP;
-            let start = px - x - left - MARGIN - SPEED_GAP;
-            let room = if end >= SPEED_MENU_W { end } else { start.max(end) };
+            let right = max_x - px - pw - MARGIN - SPEED_GAP;
+            let left = px - min_x - MARGIN - SPEED_GAP;
+            let primary = if rtl { left } else { right };
+            let room = if primary >= SPEED_MENU_W { primary } else { left.max(right) };
             if room >= SPEED_MENU_W {
                 Some(preferred.min(room.floor()))
             } else {
@@ -197,6 +203,7 @@ pub(super) fn speed_submenu<S: PickerHost>(
     offered: &[Speed],
     active_idx: usize,
     menu_w: f32,
+    win_w: f32,
 ) -> El {
     let pk = s.pickers();
     // Leave space for “Fastest” beside a dated promotion, within the parent menu.
@@ -205,7 +212,7 @@ pub(super) fn speed_submenu<S: PickerHost>(
     } else {
         SPEED_MENU_W
     };
-    let (anchor, side, width) = speed_placement(menu_w, preferred);
+    let (anchor, side, width) = speed_placement(menu_w, win_w, preferred);
     let compact = width < SPEED_MENU_W;
     let pad = if compact { 7.0 } else { 10.0 };
     let title = opencode_i18n::t!("model.presets.speeds.title", model = &*row_item.model.name);
@@ -225,13 +232,16 @@ pub(super) fn speed_submenu<S: PickerHost>(
         // Observe instead of adding another scrim: the same press can still choose a
         // different model, change effort or dismiss the picker. The bolt handles its own tap.
         .on_any_press(|_: &mut S, _, point, tx| {
+            tx.live_only();
             if (0.0..point.w).contains(&point.x) && (0.0..point.h).contains(&point.y) {
                 return;
             }
-            tx.read_presented("model-presets-speed", move |s: &mut S, rect, _| {
-                if !rect.is_some_and(|([x, y, w, h], _)| {
+            tx.read_presented("model-presets-speed", move |s: &mut S, rect, tx| {
+                if rect.is_some_and(|([x, y, w, h], _)| {
                     (x..x + w).contains(&point.window_x) && (y..y + h).contains(&point.window_y)
                 }) {
+                    tx.live_only();
+                } else {
                     open_speeds(s, false);
                 }
             });

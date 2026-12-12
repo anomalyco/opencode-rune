@@ -245,7 +245,7 @@ pub fn layer<S: PickerHost>(s: &S, p: &Pal) -> Vec<El> {
     if let (SpeedMenu::Open(sel_idx), Some(row)) = (pk.preset_menu.speed_menu, active.as_ref())
         && active_speeds.len() >= 2
     {
-        out.push(super::tune::speed_submenu::<S>(s, p, row, &active_speeds, sel_idx, menu_w));
+        out.push(super::tune::speed_submenu::<S>(s, p, row, &active_speeds, sel_idx, menu_w, win_w));
     }
     out
 }
