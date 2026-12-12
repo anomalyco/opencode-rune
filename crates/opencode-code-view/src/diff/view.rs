@@ -342,7 +342,7 @@ impl<S: 'static> DiffRowRenderer<S> {
                 let commented = self.notes.as_ref().is_some_and(|n| line_no.is_some_and(|ln| n.commented(s, path, side, ln)));
                 let nver = self.notes.as_ref().map(|n| (n.version(s, path), n.plus_quiet_on(s, path)));
                 let hl_ver = line_no.map_or(0, |n| doc.syntax.line_version(meta.file, LineRef::new(side, n)));
-                memo(&key, (self.viewer_key.as_str(), self.look.version, locale, doc.rev(), sel, commented, nver, hl_ver), || {
+                memo(&key, (self.viewer_key.as_str(), self.look.version, locale, doc.rev(), doc.wrap(), sel, commented, nver, hl_ver), || {
                     build_narrow_line(self, s, doc, path, meta, idx, raw, gutter, side, line_no, sel || commented)
                 })
             }
@@ -394,9 +394,12 @@ fn build_narrow_line<S: 'static>(
     } else {
         let (shown, spans) = expand_tabs(line_text, l.spans(line_text.len(), &hl.runs, &bgs, tint.map(|t| (t.word, t.word_text))));
         rich(shown, spans)
-    }.font(l.mono).color(l.plain).span_radius(3.0).w_full().wrap_anywhere().selectable(true).selection_color(l.selection);
+    }.font(l.mono).color(l.plain).span_radius(3.0).selectable(true).selection_color(l.selection);
+    let wrap = doc.wrap();
+    ct = if wrap { ct.w_full().wrap_anywhere() } else { ct.single_line() };
     if let Some(n) = line_no { ct = ct.key(crate::notes::text_key(meta.file, Some(side), n)); }
-    let code = col().key("code").grow(1.0).min_w(0.0).px(l.adv).child(ct).children(no_nl.then(|| text(opencode_i18n::t!("rune.diff.noNewline")).font(l.mono).color(l.plain).opacity(0.6).key("eof")));
+    let mut code = col().key("code").grow(1.0).px(l.adv).child(ct).children(no_nl.then(|| text(opencode_i18n::t!("rune.diff.noNewline")).font(l.mono).color(l.plain).opacity(0.6).key("eof")));
+    if wrap { code = code.min_w(0.0); }
     let mut line_el = row().w_full().min_h(LINE_H).items_start().fill(bg).child(num).child(code);
     if let (Some(nc), Some(ln)) = (&r.notes, line_no) && !nc.plus_quiet_on(s, path) {
         let (nc, po) = (nc.clone(), path.to_owned());

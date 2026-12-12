@@ -365,7 +365,7 @@ pub fn overlay<S: TimelineHost>(s: &S, p: &Pal, cx: &Cx<S>) -> Vec<El> {
         .shrink()
         .min_h(0.0)
         .clip_rounded(RADIUS)
-        .child(build_header(p, &sp, &d, close))
+        .child(build_header(p, &sp, d, close))
         .child(el().key("head-rule").w_full().h(hairline).fill(p.border))
         .child(zone(
             s,

@@ -310,7 +310,13 @@ fn chunk_key(i: usize) -> Cow<'static, str> {
 
 fn exceeds_inline_console(raw: &str) -> bool {
     raw.len() > VIRTUAL_CONSOLE_BYTES
-        || raw.bytes().filter(|&b| b == b'\n').take(VIRTUAL_CONSOLE_LINES + 1).count() > VIRTUAL_CONSOLE_LINES
+        || raw
+            .strip_suffix('\n')
+            .unwrap_or(raw)
+            .lines()
+            .take(VIRTUAL_CONSOLE_LINES + 1)
+            .count()
+            > VIRTUAL_CONSOLE_LINES
 }
 
 fn chunk_ends(raw: &str) -> Vec<u32> {
