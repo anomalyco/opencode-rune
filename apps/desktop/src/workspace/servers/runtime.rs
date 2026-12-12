@@ -83,32 +83,38 @@ thread_local! {
 
 #[cfg(target_arch = "wasm32")]
 impl Runtime {
-    /// On `wasm32`, maps any listed `servers.json` alias whose canonical
-    /// `(scheme://host[:port][/trimmed-path], auth)` endpoint matches `"sidecar"` onto
-    /// `"sidecar"` without native filesystem syscalls so shared peers stay pinned to the primary
-    /// slot across alias add/remove cycles.
+    /// On `wasm32`, maps any listed alias whose canonical endpoint matches `"sidecar"` onto
+    /// `"sidecar"` so shared peers stay pinned to the primary slot across alias add/remove cycles.
     fn canonical_peer_key<'a>(&'a self, key: &'a ServerKey) -> &'a ServerKey {
-        if key.is_sidecar() {
-            return key;
-        }
-        let Some(target) = self.listed.iter().find(|l| l.key == *key) else {
-            return key;
-        };
-        self.listed
-            .iter()
-            .find(|o| {
-                o.key.is_sidecar()
-                    && super::registry::same_server_endpoint(&o.server, &target.server)
-            })
-            .map_or(key, |o| &o.key)
+        if key.is_sidecar() { return key; }
+        let Some(t) = self.listed.iter().find(|l| l.key == *key) else { return key };
+        self.listed.iter().find(|o| o.key.is_sidecar() && super::registry::same_server_endpoint(&o.server, &t.server)).map_or(key, |o| &o.key)
     }
+
+    /// Reconciles alias-keyed peers onto `"sidecar"` once `"sidecar"` is listed with the same endpoint.
+    fn reconcile_alias_peers(&mut self) {
+        let aliases: Vec<_> = self.peers.keys().filter_map(|k| {
+            let c = self.canonical_peer_key(k);
+            (c != k).then(|| (k.clone(), c.clone()))
+        }).collect();
+        for (alias, canon) in aliases {
+            if let Some(p) = self.peers.remove(&alias) { self.peers.entry(canon).or_insert(p); }
+        }
+    }
+}
+
+/// Canonical URL comparison on `wasm32` (`canonical_endpoint_url`); exact raw-base equality on native.
+pub(crate) fn same_endpoint_base(a: &str, b: &str) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(ca) = super::registry::canonical_endpoint_url(a) && super::registry::canonical_endpoint_url(b).as_deref() == Some(ca.as_str()) {
+        return true;
+    }
+    a == b
 }
 
 fn same_endpoint(a: &Server, b: &Server) -> bool {
     #[cfg(target_arch = "wasm32")]
-    if super::registry::same_server_endpoint(a, b) {
-        return true;
-    }
+    if super::registry::same_server_endpoint(a, b) { return true; }
     a.base == b.base && a.auth_header() == b.auth_header()
 }
 fn strip_scheme(url: &str) -> String { url.trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/').to_owned() }
@@ -327,6 +333,8 @@ fn sync(s: &App) {
             l.name = name.clone();
         }
         sort_listed(&mut r.listed, &inputs);
+        #[cfg(target_arch = "wasm32")]
+        r.reconcile_alias_peers();
     });
 }
 
@@ -354,6 +362,8 @@ fn apply(r: &mut Runtime, fx: rune::machine::Effects<controllers::Effect>, own: 
         }
     }
     sort_listed(&mut r.listed, &r.inputs);
+    #[cfg(target_arch = "wasm32")]
+    r.reconcile_alias_peers();
 }
 
 /// A health probe answered (`health.reported`): a server that rejects its credentials stops its

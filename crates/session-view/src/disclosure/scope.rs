@@ -11,9 +11,29 @@ use rune::machine::Effects;
 
 use super::{Disclosure, Effect, Event};
 
+/// Ownership of a disclosure key for per-session memo isolation and maintenance pruning.
+///
+/// Forked sessions share `tool:{id}` / `c-*` keys; touching a key under a second distinct
+/// session promotes it to [`Owner::Shared`] so closing one session never prunes the other's
+/// explicit override.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Owner {
+    Single(String),
+    Shared,
+}
+
+impl Owner {
+    /// Whether this key belongs exclusively to one session outside `keep` (never true for
+    /// [`Owner::Shared`]).
+    #[inline]
+    pub(super) fn is_prunable(&self, keep: &dyn Fn(&str) -> bool) -> bool {
+        matches!(self, Self::Single(sid) if !keep(sid))
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct SessionScope {
-    owners: HashMap<String, String>,
+    owners: HashMap<String, Owner>,
     session_revs: HashMap<String, u64>,
     global_rev: u64,
 }
@@ -33,18 +53,29 @@ impl SessionScope {
             Some(sid) => {
                 self.bump_session(sid);
                 if removed {
-                    if let Some(prev) = self.owners.remove(key)
-                        && prev != sid
-                    {
-                        self.bump_session(&prev);
-                    }
-                } else if let Some(prev) = self.owners.get_mut(key) {
-                    if prev != sid {
-                        let old = std::mem::replace(prev, sid.to_owned());
-                        self.bump_session(&old);
+                    match self.owners.remove(key) {
+                        Some(Owner::Single(prev)) if prev != sid => self.bump_session(&prev),
+                        Some(Owner::Shared) => {
+                            self.global_rev = self.global_rev.wrapping_add(1);
+                        }
+                        _ => {}
                     }
                 } else {
-                    self.owners.insert(key.to_owned(), sid.to_owned());
+                    match self.owners.get_mut(key) {
+                        Some(Owner::Shared) => {
+                            self.global_rev = self.global_rev.wrapping_add(1);
+                        }
+                        Some(owner) => {
+                            if matches!(owner, Owner::Single(prev) if prev != sid)
+                                && let Owner::Single(old) = std::mem::replace(owner, Owner::Shared)
+                            {
+                                self.bump_session(&old);
+                            }
+                        }
+                        None => {
+                            self.owners.insert(key.to_owned(), Owner::Single(sid.to_owned()));
+                        }
+                    }
                 }
             }
             None => {
@@ -53,10 +84,11 @@ impl SessionScope {
                 } else {
                     self.owners.get(key).cloned()
                 };
-                if let Some(sid) = owner {
-                    self.bump_session(&sid);
-                } else {
-                    self.global_rev = self.global_rev.wrapping_add(1);
+                match owner {
+                    Some(Owner::Single(sid)) => self.bump_session(&sid),
+                    Some(Owner::Shared) | None => {
+                        self.global_rev = self.global_rev.wrapping_add(1);
+                    }
                 }
             }
         }
@@ -84,26 +116,28 @@ impl SessionScope {
     }
 
     #[inline]
-    pub(super) fn owner_of(&self, key: &str) -> Option<&str> {
-        self.owners.get(key).map(String::as_str)
+    pub(super) fn owner_of(&self, key: &str) -> Option<&Owner> {
+        self.owners.get(key)
     }
 
     pub(super) fn has_session(&self, session: &str, map: &HashMap<String, Disclosure>) -> bool {
         self.session_revs.contains_key(session)
-            || self
-                .owners
-                .iter()
-                .any(|(k, s)| s == session && !matches!(map.get(k), Some(Disclosure::Shut)))
+            || self.owners.iter().any(|(k, o)| {
+                matches!(o, Owner::Single(s) if s == session)
+                    && !matches!(map.get(k), Some(Disclosure::Shut))
+            })
     }
 
-    /// Drops `session`'s revision entry and non-`Shut` ownership tags immediately on tab close,
+    /// Drops `session`'s revision entry and non-`Shut` single-owner tags immediately on tab close,
     /// retaining `Shut` ownership tags until 5-minute `Maintenance` / `Rest` so
     /// `Disclosures::prune_maintenance` can reclaim closed disclosures for evicted sessions.
     pub(super) fn forget_session(&mut self, session: &str, map: &HashMap<String, Disclosure>) {
         let removed_rev = self.session_revs.remove(session).is_some();
         let before_owners = self.owners.len();
-        self.owners
-            .retain(|k, s| s != session || matches!(map.get(k), Some(Disclosure::Shut)));
+        self.owners.retain(|k, o| {
+            !matches!(o, Owner::Single(s) if s == session)
+                || matches!(map.get(k), Some(Disclosure::Shut))
+        });
         if removed_rev && self.session_revs.is_empty() {
             self.session_revs.shrink_to_fit();
         }
@@ -115,7 +149,7 @@ impl SessionScope {
     pub(super) fn has_prunable(&self, keep: &dyn Fn(&str) -> bool) -> bool {
         let slack = |len: usize, cap: usize| (len == 0 && cap > 0) || cap > len.max(16).saturating_mul(2);
         self.session_revs.keys().any(|s| !keep(s))
-            || self.owners.values().any(|s| !keep(s))
+            || self.owners.values().any(|o| o.is_prunable(keep))
             || slack(self.session_revs.len(), self.session_revs.capacity())
             || slack(self.owners.len(), self.owners.capacity())
     }
@@ -131,7 +165,7 @@ impl SessionScope {
             self.session_revs.shrink_to(self.session_revs.len());
         }
         let before_owners = self.owners.len();
-        self.owners.retain(|_, s| keep(s));
+        self.owners.retain(|_, o| !o.is_prunable(keep));
         if self.owners.is_empty() {
             if self.owners.capacity() > 0 {
                 self.owners.shrink_to_fit();
@@ -146,9 +180,13 @@ impl SessionScope {
         let owners_table = self
             .owners
             .capacity()
-            .saturating_mul(size_of::<String>() * 2 + 1);
-        let owners = self.owners.iter().fold(owners_table, |acc, (k, v)| {
-            acc.saturating_add(k.capacity()).saturating_add(v.capacity())
+            .saturating_mul(size_of::<String>() + size_of::<Owner>() + 1);
+        let owners = self.owners.iter().fold(owners_table, |acc, (k, o)| {
+            let owner_cap = match o {
+                Owner::Single(s) => s.capacity(),
+                Owner::Shared => 0,
+            };
+            acc.saturating_add(k.capacity()).saturating_add(owner_cap)
         });
         let revs_table = self
             .session_revs

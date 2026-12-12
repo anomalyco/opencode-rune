@@ -28,7 +28,7 @@ pub use pool::{
 pub use queue::register_syntax_waker;
 #[cfg(target_arch = "wasm32")]
 pub use worker::step_wasm_slice;
-pub(crate) use pool::{remove_diff_doc, remove_file_doc, remove_if_content};
+pub(crate) use pool::{remove_diff_doc, remove_file_doc, remove_if_content, remove_session};
 pub(crate) use queue::{
     has_any_diff_job, has_job_for, queue_has_capacity, settled_epoch, worker_available,
 };

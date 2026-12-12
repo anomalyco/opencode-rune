@@ -201,6 +201,11 @@ impl PoolState {
                     self.sync_evicted(evicted, dropped);
                     self.pool.compact_capacity();
                 }
+                CancelFilter::Key(key) => {
+                    if let Some(old) = self.take_session(key) {
+                        dropped.push(old);
+                    }
+                }
                 CancelFilter::Exact(key, content_id) => {
                     if self.meta.get(&key).is_some_and(|m| m.content_id == content_id)
                         && let Some(old) = self.take_session(key)
@@ -411,6 +416,9 @@ pub(crate) fn remove_file_doc(doc_id: u64) { cancel_and_flush(CancelFilter::File
 
 /// Non-blocking removal of all `(file, side)` pooled syntax sessions for `diff_doc_id`.
 pub(crate) fn remove_diff_doc(diff_doc_id: u64) { cancel_and_flush(CancelFilter::DiffDoc(diff_doc_id)); }
+
+/// Non-blocking removal of one pooled syntax session by exact [`SessionKey`].
+pub(crate) fn remove_session(key: SessionKey) { cancel_and_flush(CancelFilter::Key(key)); }
 
 /// Non-blocking removal of an unapplied `Prepared` session lease matching `(key, content_id)`.
 pub(crate) fn remove_if_content(key: SessionKey, content_id: u64) { cancel_and_flush(CancelFilter::Exact(key, content_id)); }

@@ -14,7 +14,8 @@ use rune_kit::diff::{
 use crate::highlight::{
     ChunkQuery, DiffDocGuard, PendingFlag, RefreshOutcome, SessionKey, has_any_diff_job,
     has_job_for, next_content_id, prewarm_diff_chunk, queue_has_capacity, remove_diff_doc,
-    request_recovery, request_settle, settled_epoch, try_refresh_chunk, ui_chunk, worker_available,
+    remove_session, request_recovery, request_settle, settled_epoch, try_refresh_chunk, ui_chunk,
+    worker_available,
 };
 use crate::{CHUNK_LINES, ChunkMap, HighlightChunk, lang_for_path};
 
@@ -98,14 +99,28 @@ impl DiffSyntaxData {
             return false;
         }
         self.last_web_gen = ready_gen;
-        if !self.has_fallback_auto_chunks() {
+        let mut stale_sessions: Vec<(u32, Side)> = Vec::new();
+        let before = self.chunks.len();
+        self.chunks.retain(|&(file, side, _), ch| {
+            if ch.is_fallback_auto() {
+                if !stale_sessions.contains(&(file, side)) {
+                    stale_sessions.push((file, side));
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if self.chunks.len() == before {
             return false;
         }
-        self.has_pending.set(false);
-        remove_diff_doc(self.doc.id());
-        let had = !self.chunks.is_empty();
-        self.chunks.clear();
-        had
+        let doc = self.doc.id();
+        for (file, side) in stale_sessions {
+            remove_session(SessionKey::Diff { doc, file, side });
+        }
+        self.has_pending
+            .set(self.chunks.values().any(|ch| ch.is_pending()));
+        true
     }
 
     pub(crate) fn attached_src(&self, f: usize) -> Option<&SharedLines> { self.attached.iter().find(|(i, _)| *i == f).map(|(_, s)| s) }

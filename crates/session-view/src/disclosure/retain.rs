@@ -1,8 +1,9 @@
 //! Conservative maintenance retention and owner-local heap accounting for [`super::Disclosures`].
 //!
 //! Runs on the 5-minute `Maintenance` / `Rest` pass: prunes closed/settled disclosures
-//! ([`Disclosure::Shut`]) and settled fold-mask tracks owned by sessions outside the kept set
-//! while never touching open, animating, shutting, unowned, or kept-session disclosures.
+//! ([`Disclosure::Shut`]) and settled fold-mask tracks owned exclusively by sessions outside the
+//! kept set while never touching open, animating, shutting, unowned, shared (forked), or
+//! kept-session disclosures.
 
 #![forbid(unsafe_code)]
 
@@ -33,18 +34,20 @@ pub(super) fn has_prunable_maintenance(d: &Disclosures, keep: &dyn Fn(&str) -> b
         return true;
     }
     if d.0.iter().any(|(k, state)| {
-        matches!(state, Disclosure::Shut) && d.2.owner_of(k).is_some_and(|sid| !keep(sid))
+        matches!(state, Disclosure::Shut) && d.2.owner_of(k).is_some_and(|o| o.is_prunable(keep))
     }) {
         return true;
     }
-    d.1.try_lock()
-        .is_ok_and(|masks| masks.has_prunable_settled(&d.0, |k| d.2.owner_of(k).is_some_and(keep)))
+    d.1.try_lock().is_ok_and(|masks| {
+        masks.has_prunable_settled(&d.0, |k| d.2.owner_of(k).is_none_or(|o| !o.is_prunable(keep)))
+    })
 }
 
 pub(super) fn prune_maintenance(d: &mut Disclosures, keep: &dyn Fn(&str) -> bool) -> bool {
     let before_map = d.0.len();
     d.0.retain(|k, state| {
-        !(matches!(state, Disclosure::Shut) && d.2.owner_of(k).is_some_and(|sid| !keep(sid)))
+        !(matches!(state, Disclosure::Shut)
+            && d.2.owner_of(k).is_some_and(|o| o.is_prunable(keep)))
     });
     let removed_map = d.0.len() != before_map;
     shrink_map_slack(&mut d.0);
@@ -53,7 +56,7 @@ pub(super) fn prune_maintenance(d: &mut Disclosures, keep: &dyn Fn(&str) -> bool
         .1
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .prune_settled(&d.0, |k| d.2.owner_of(k).is_some_and(keep));
+        .prune_settled(&d.0, |k| d.2.owner_of(k).is_none_or(|o| !o.is_prunable(keep)));
 
     let removed_scope = d.2.retain_sessions(keep);
     removed_map || removed_masks || removed_scope

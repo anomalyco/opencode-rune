@@ -91,6 +91,7 @@ impl CodeDocState {
     /// anything was freed.
     pub fn clear_highlights_off_ui(&mut self) -> bool {
         self.last_web_gen.set(rune_kit::syntax::web_ready_generation());
+        self.reset_fallback_count();
         self.has_pending.set(false);
         remove_file_doc(self.syntax_doc.id());
         let mut cache = self.chunks.borrow_mut();
@@ -126,6 +127,7 @@ impl CodeDocState {
     /// Find matches) onto the background drop worker when large, resetting this doc to empty
     /// `Loading` state before removal.
     pub fn release_buffers_off_ui(&mut self) {
+        self.reset_fallback_count();
         self.has_pending.set(false);
         remove_file_doc(self.syntax_doc.id());
         let large = self.source.text().len() >= OFF_UI_MIN_BYTES
@@ -155,6 +157,7 @@ impl CodeDocState {
 
     pub(super) fn reset_syntax_state(&mut self, floor: usize) {
         self.last_web_gen.set(rune_kit::syntax::web_ready_generation());
+        self.reset_fallback_count();
         self.has_pending.set(false);
         remove_file_doc(self.syntax_doc.id());
         self.content_id = next_content_id();
@@ -196,16 +199,43 @@ impl CodeDocState {
         );
     }
 
+    #[inline]
+    pub(super) fn reset_fallback_count(&self) {
+        #[cfg(target_arch = "wasm32")]
+        self.fallback_count.set(0);
+    }
+
+    #[inline]
+    pub(super) fn sync_fallback_count(&self, cache: &crate::ChunkMap<u32>) {
+        #[cfg(target_arch = "wasm32")]
+        self.fallback_count
+            .set(cache.values().filter(|ch| ch.is_fallback_auto()).count());
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = cache;
+    }
+
+    #[inline]
     fn has_fallback_auto_chunks(&self) -> bool {
-        self.chunks
-            .try_borrow()
-            .is_ok_and(|cache| cache.values().any(|ch| ch.is_fallback_auto()))
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.fallback_count.get() > 0
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            false
+        }
     }
 
     /// Web syntax generation scoped to documents that actually hold temporary `Engine::Auto`
     /// fallback chunks, so unrelated RW01 Web Worker completions never invalidate settled files.
+    #[inline]
     pub(crate) fn web_syntax_version(&self) -> u64 {
-        if self.has_fallback_auto_chunks() {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            0
+        }
+        #[cfg(target_arch = "wasm32")]
+        if self.fallback_count.get() > 0 {
             rune_kit::syntax::web_ready_generation()
         } else {
             0
@@ -223,6 +253,7 @@ impl CodeDocState {
         if !self.has_fallback_auto_chunks() {
             return false;
         }
+        self.reset_fallback_count();
         self.has_pending.set(false);
         remove_file_doc(self.syntax_doc.id());
         let mut cache = self.chunks.borrow_mut();
@@ -273,6 +304,7 @@ impl CodeDocState {
         crate::insert_chunk(&mut cache, c, Arc::clone(&built), |&k| {
             k.abs_diff(c) <= crate::KEEP_CHUNK_RADIUS
         });
+        self.sync_fallback_count(&cache);
         if !built.is_pending() && self.has_pending.get() {
             self.has_pending.set(cache.values().any(|ch| ch.is_pending()));
         }
@@ -383,6 +415,7 @@ impl CodeDocState {
                 }
             }
         }
+        self.sync_fallback_count(&cache);
         drop(cache);
         if !any_busy {
             self.last_hl_epoch.set(epoch);
