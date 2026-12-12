@@ -32,7 +32,6 @@ fn wait_win_launch_target(
     is_current: impl Fn() -> bool,
 ) -> Option<(bool, Option<(i32, u32)>)> {
     use crate::client::{WinStartupTier, win_startup_tier_gate};
-    const UNTRACKED_GRACE: Duration = Duration::from_millis(250);
     const HANDOVER_TIMEOUT: Duration = Duration::from_secs(10);
     const POLL_SLICE: Duration = Duration::from_millis(16);
 
@@ -52,18 +51,17 @@ fn wait_win_launch_target(
         if let Some(luid) = rune::native_surface::windows::adapter_luid() {
             return Some((false, Some(luid)));
         }
-        let elapsed = started.elapsed();
         match *state {
             WinStartupTier::Software => return Some((true, None)),
             WinStartupTier::HardwareGpu => {
                 let luid = rune::native_surface::windows::adapter_luid();
                 return Some((luid.is_none(), luid));
             }
-            WinStartupTier::Untracked if elapsed >= UNTRACKED_GRACE => {
-                return Some((false, rune::native_surface::windows::adapter_luid()));
-            }
-            WinStartupTier::AwaitingHandover if elapsed >= HANDOVER_TIMEOUT => {
+            WinStartupTier::Untracked | WinStartupTier::AwaitingHandover
+                if started.elapsed() >= HANDOVER_TIMEOUT =>
+            {
                 let luid = rune::native_surface::windows::adapter_luid();
+                // Never spawn accelerated D3D11 mode without a settled DX12 adapter LUID.
                 return Some((luid.is_none(), luid));
             }
             WinStartupTier::Untracked | WinStartupTier::AwaitingHandover => {

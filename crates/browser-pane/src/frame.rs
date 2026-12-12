@@ -454,23 +454,6 @@ pub(crate) fn push_bgra(
     publish_cpu_frame(surface, width, height, bgra, frame_id, downscaled)
 }
 
-/// Clones the currently latched `NativeSurface` BGRA8 baseline frame when a delta `CpuShmFrame`
-/// follows a zero-copy full-frame handoff; returns `None` on size/format mismatch or empty surface.
-#[cfg(feature = "engine")]
-pub(crate) fn copy_latest_bgra(surface: &TabSurface, width: u32, height: u32) -> Option<Vec<u8>> {
-    let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
-    let vf = surface.surface.latest_video_frame()?;
-    let bf = vf.as_bytes()?;
-    if bf.width != width
-        || bf.height != height
-        || bf.format != rune::native_surface::Format::Bgra
-        || bf.planes[0].len() != expected
-    {
-        return None;
-    }
-    Some(bf.planes[0].clone())
-}
-
 /// Publishes a software-fallback BGRA8 SHM frame (`Arc<Vec<u8>>`) without cloning when uniquely
 /// owned (`Arc::unwrap_or_clone`), preserving `(rects, full)` ready to wire into `ByteFrame`
 /// dirty-rect uploads once `W7-R1` lands in `rune`.

@@ -215,42 +215,47 @@ impl EngineManager {
         }
         #[cfg(windows)]
         {
+            use crate::d3d_frames::TabDelivery;
             if self.gpu.is_none() {
                 return;
             }
-            let mut failed = false;
+            let mut fail_reason: Option<&'static str> = None;
             for t in self.tabs.values_mut() {
                 let has_layout_rect = {
                     let v = t.view_state.lock().unwrap();
                     v.width_pt > 1.0 && v.height_pt > 1.0
                 };
-                let (emitted, accepted) = t
-                    .frames
-                    .as_ref()
-                    .map_or((false, false), |ring| ring.lock().unwrap().poll_delivery());
-                // Arm `FirstFrameWatchdog` only after `TabFrames::copy` has produced and emitted
-                // a real non-degenerate `SharedFrame` for a laid-out (`> 0x0`) visible viewport.
-                let visible_accel = t.frames.is_some()
+                let delivery = t.frames.as_ref().map_or(TabDelivery::AwaitingPaint, |ring| {
+                    ring.lock().unwrap().poll_delivery(now)
+                });
+                let is_visible_tab = t.frames.is_some()
                     && !t.is_popup
                     && t.awake.load(Ordering::Acquire)
                     && t.render_mode == TabRenderMode::Visible
-                    && has_layout_rect
-                    && emitted;
+                    && has_layout_rect;
+                if is_visible_tab && delivery == TabDelivery::CopyFailed {
+                    fail_reason = Some(
+                        "Windows D3D11 failed to open/share CEF accelerated texture; recovering to software OSR",
+                    );
+                    break;
+                }
+                let accepted = delivery == TabDelivery::Accepted;
+                let visible_accel = is_visible_tab && delivery == TabDelivery::PendingHostAccept;
                 match t.accel_watchdog.poll(now, visible_accel, generation, accepted) {
                     WatchdogEffect::None => {}
                     WatchdogEffect::NudgeInvalidate => {
                         t.host.invalidate(PaintElementType::default());
                     }
                     WatchdogEffect::DowngradeToSoftware => {
-                        failed = true;
+                        fail_reason = Some(
+                            "Windows D3D11 delivered no host-accepted accelerated frame within 3s",
+                        );
                         break;
                     }
                 }
             }
-            if failed {
-                self.downgrade_to_software_mode(
-                    "Windows D3D11 delivered no host-accepted accelerated frame within 3s",
-                );
+            if let Some(reason) = fail_reason {
+                self.downgrade_to_software_mode(reason);
             }
         }
         #[cfg(target_os = "macos")]

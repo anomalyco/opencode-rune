@@ -16,24 +16,29 @@ impl BrowserHost {
         &self.visible_tabs
     }
 
-    /// Whether any hidden tab currently holds a retained last-frame surface snapshot.
+    /// Whether any non-focused background tab currently holds a retained hidden surface snapshot.
     pub fn has_retained_hidden_surfaces(&self) -> bool {
-        !self.retained_hidden.is_empty()
+        self.retained_hidden.iter().any(|&id| self.focused_tab != Some(id))
             || self.tabs.iter().any(|t| {
-                matches!(
-                    t.residency,
-                    crate::residency::TabResidency::Hidden {
-                        snapshot: crate::residency::HiddenSnapshot::Retained,
-                        ..
-                    }
-                )
+                self.focused_tab != Some(t.id)
+                    && matches!(
+                        t.residency,
+                        crate::residency::TabResidency::Hidden {
+                            snapshot: crate::residency::HiddenSnapshot::Retained,
+                            ..
+                        }
+                    )
             })
     }
 
-    /// Drops one hidden tab's retained last-frame surface snapshot, releasing its host surface,
-    /// CPU SHM slots, Linux dmabuf pool, and engine-side retained GPU texture (`DropHiddenFrame`).
+    /// Drops one non-active background tab's retained last-frame surface snapshot, releasing its
+    /// host surface, CPU SHM slots, Linux dmabuf pool, and engine-side retained GPU texture.
+    /// Preserves `self.focused_tab` so temporarily occluded active tabs never flash blank on return.
     pub fn drop_hidden_surface(&mut self, tab_id: u64) -> bool {
-        if self.visible_tabs.contains(&tab_id) || self.unthrottled_tabs.contains(&tab_id) {
+        if self.visible_tabs.contains(&tab_id)
+            || self.unthrottled_tabs.contains(&tab_id)
+            || self.focused_tab == Some(tab_id)
+        {
             return false;
         }
         let was_queued = self.retained_hidden.contains(&tab_id);
