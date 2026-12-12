@@ -249,6 +249,25 @@ pub(crate) fn current_panel_width(app: &App) -> f32 {
     app.side_width(laid_w)
 }
 
+/// Expected logical width of Review's rendered diff pane inside a `ui.panelSidebar` panel of
+/// width `panel_w`, subtracting any open file tree sidebar (`plugins/review/panel.js`).
+/// Returns `0.0` when `panel_w` is unknown or the narrow single-pane sidebar covers the diff.
+pub(crate) fn review_diff_pane_width(app: &App, panel_w: f32) -> f32 {
+    if !panel_w.is_finite() || panel_w <= 0.0 {
+        return 0.0;
+    }
+    let st = rune::Tracked::untracked(&app.workspace_panes.panel_sidebar);
+    if PanelSidebar::is_single_pane(panel_w) {
+        return if st.is_opened(Tree::Review, panel_w) { 0.0 } else { panel_w };
+    }
+    if !st.opened(Tree::Review) {
+        return panel_w;
+    }
+    let max_w = (panel_w * 0.6).clamp(MIN_W, MAX_W);
+    let sidebar_w = st.width.unwrap_or(DEFAULT_W).clamp(MIN_W, max_w);
+    (panel_w - sidebar_w).max(0.0)
+}
+
 fn toggle(s: &mut App, tree: Tree, tx: &mut Tx) {
     let pane_w = current_panel_width(s);
     toggle_for_width(s, tree, pane_w, tx);

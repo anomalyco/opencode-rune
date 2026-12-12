@@ -111,6 +111,7 @@ pub fn side_region<H: PanelsHost + 'static>(
         || cx.layout_with("side-region", move |r| r[2] + 0.5 < slot_w).unwrap_or(false);
 
     let side = host.side();
+    let flying = side.edge_flight.is_flying();
     let resizing_w = side.chat_resize.dragging() || host.sidebar_resizing();
     let resizing_split = side.split_resize.dragging();
     let resizing_bottom = side.bottom_resize.dragging();
@@ -167,6 +168,11 @@ pub fn side_region<H: PanelsHost + 'static>(
             .no_focus_ring()
             .grow(1.0)
             .min_h(0.0);
+        // Apply `instant_changes` on `card` rather than inside `"side-body"` so `side.edge_flight`
+        // transitions (`t=0` and `t=0.61s`) never invalidate `"side-body"`'s region cache.
+        if !flying {
+            card = card.instant_changes();
+        }
         if shown && side_mounted(host) {
             let body = if !col_open {
                 // Closing flight (`CLOSE_FADE`): validate the cached `ResolvedRegion` against the
@@ -221,7 +227,6 @@ pub fn side_region<H: PanelsHost + 'static>(
                     compact.is_some() || w < 96.0,
                     bucket_step,
                 );
-                let flying = side.edge_flight.is_flying();
                 let ratio = split_ratio(host);
                 let live_col_h = if resizing_bottom {
                     side.col_base_h
@@ -250,13 +255,15 @@ pub fn side_region<H: PanelsHost + 'static>(
                     ratio.to_bits()
                 };
                 let pose_scroll = crate::menus::launcher_pose_scroll(host.knobs());
+                let pose_chrome = host.pose_chrome_stamp();
+                let flying_pose = (pose_scroll || pose_chrome != 0) && flying;
                 let clip_rounded = !sliding;
                 let body_inputs = (
                     (p.theme, p.generation, p.dark),
                     (opencode_i18n::locale().id(), opencode_ui::keymap::overrides::version(), pose_scroll, rune_kit::syntax::web_ready_generation(), rune_kit::mermaid::web_ready_generation()),
-                    (col_open, in_strip, compact, compact_bar, resizing_w, resizing_split, resizing_bottom, flying, clip_rounded),
+                    (col_open, in_strip, compact, compact_bar, resizing_w, resizing_split, resizing_bottom, flying_pose, clip_rounded),
                     (body_w.to_bits(), split_key, body_col_key, scale.to_bits()),
-                    (host.panel_tabs_stamp(), host.pose_chrome_stamp()),
+                    (host.panel_tabs_stamp(), pose_chrome),
                     host.plugin_surfaces_version(),
                     host.plugin_tooltip_version(),
                     (host.composer_focused_untracked(), opencode_ui::style::a11y_active()),
@@ -284,7 +291,7 @@ pub fn side_region<H: PanelsHost + 'static>(
                     let geom_known = !resizing_w
                         && !resizing_split
                         && !resizing_bottom
-                        && !flying
+                        && !flying_pose
                         && zoomed_w.is_finite()
                         && zoomed_w > 0.0
                         && body_w.is_finite()
@@ -352,6 +359,7 @@ pub fn story_card<H: PanelsHost + 'static>(host: &H, p: &Pal, width: f32, height
     let geom_known = width.is_finite() && width > 0.0 && height.is_finite() && height > 0.0;
     let ratio = split_ratio(host);
     card_frame(p)
+        .instant_changes()
         .child(region_body(host, p, &reg, width, height, height, 2.0, geom_known, ratio, true))
         .key("side-panel")
         .size(width, height)
@@ -374,11 +382,7 @@ fn region_body<H: PanelsHost + 'static>(
     ratio: f32,
     clip_rounded: bool,
 ) -> El {
-    // A tab switch lands the contents at once. While the sidebar's flight moves the region's edge
-    // they glide with it instead (`App::toggle_sidebar`): what keeps to the start rides the edge,
-    // what keeps to the end stays, as Desktop's holdLandingWidth "blocks" does (`screen.tsx:171`).
     let side = host.side();
-    let flying = side.edge_flight.is_flying();
     let split_dragging = side.split_resize.dragging();
     let bottom_dragging = side.bottom_resize.dragging();
     let live_split = split_dragging || bottom_dragging;
@@ -484,7 +488,7 @@ fn region_body<H: PanelsHost + 'static>(
         );
     }
 
-    if flying { body } else { body.instant_changes() }
+    body
 }
 
 pub(crate) fn visible_side_panes(host: &dyn PanelsHost, reg: &ResolvedRegion) -> &'static [SessionPane] {
