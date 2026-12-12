@@ -57,18 +57,17 @@ pub(super) fn reveal_reply_file(host: &mut dyn FilesHost, sid: &str, href: &str)
 /// A file outside the session's folder opens in the viewer as Desktop's does (`file/renderer.tsx`
 /// `open` -> `openSource`): read through the server with its own folder as the Location, so it
 /// works on a remote server too and nothing is handed to the OS. Refused before the server is
-/// asked anything: a UNC or device path, and one `~` could not expand; an HTML file gets
-/// Desktop's words (`preview.outside`). A video stays with the file manager, where a file
-/// outside the folder plays.
+/// asked anything: a UNC or device path, and one `~` could not expand. A video stays with
+/// the file manager, where a file outside the folder plays.
 pub(super) fn open_outside_file(host: &mut dyn FilesHost, sid: &str, path: &str, tx: &mut Tx) {
     let drive = path.as_bytes().get(1) == Some(&b':');
     if !is_absolute(path) || browser_policy::is_unc_or_device_path_for(path, drive) {
         host.toast_say(opencode_i18n::t!("rune.files.link.outside").to_owned(), path.to_owned());
         return;
     }
-    let ext = path.rsplit_once('.').map_or("", |(_, e)| e);
-    if ["html", "htm"].iter().any(|e| ext.eq_ignore_ascii_case(e)) {
-        host.toast_fail(opencode_i18n::t!("plugin.file.preview.outside").to_owned(), String::new());
+    // packages/gui-plugins/src/file/renderer.tsx rejects even readable temp reports.
+    // Open just the clicked document, or use the same viewer as other outside files.
+    if !crate::data::is_virtual(path) && host.try_open_outside_html(sid, path, tx) {
         return;
     }
     if crate::video::is_video(path) {
