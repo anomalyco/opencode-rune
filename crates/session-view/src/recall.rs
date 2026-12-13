@@ -305,12 +305,12 @@ impl Recall {
         })
     }
 
-    /// Both ends of the drawn stack fit below the header, including bottom-aligned short pages.
+    /// Match Rune’s 1 pt at-bottom tolerance: even scrolling to zero can’t detach a page that short.
     pub fn fits_viewport(&self, session: &str) -> bool {
         let Some(m) = self.get(session) else { return false };
         let [_, y, _, h] = m.view.get();
         let [_, top, _, height] = m.stack.get();
-        h > 0.0 && height > 0.0 && top >= y + m.header_h.get() - 0.5 && top + height <= y + h + 0.5
+        h > 0.0 && height > 0.0 && top >= y + m.header_h.get() - 1.0 && top + height <= y + h + 1.0
     }
 
     /// Current vertical scroll offset of `session`'s timeline from quiet `drawn_rect_into` rects.
