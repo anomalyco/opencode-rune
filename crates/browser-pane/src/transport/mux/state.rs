@@ -744,6 +744,9 @@ fn step_process_exited(st: &mut MuxState, ended: Option<Ended>, fx: &mut MuxEffe
 }
 
 fn step_terminate_all(st: &mut MuxState, caller_client_id: Option<u64>, graceful: bool, fx: &mut MuxEffects) {
+    if st.preserved {
+        return;
+    }
     fx.evict_and_unlink = Some(true);
     fx.clear_all_shared_surfaces = true;
     let prev = std::mem::replace(&mut st.phase, MuxPhase::Closed);

@@ -71,7 +71,9 @@ pub(super) fn has_live_session(key: &MuxKey) -> bool {
 }
 
 pub(super) fn register_session(session: &Arc<MuxSession>) {
-    preserved_keys().lock().unwrap_or_else(PoisonError::into_inner).remove(&session.key);
+    if is_key_preserved(&session.key) {
+        return;
+    }
     registry().lock().unwrap_or_else(PoisonError::into_inner).insert(session.key.clone(), session.clone());
 }
 
@@ -421,16 +423,21 @@ impl MuxSession {
                     signal_tx_done(&tx_done, TxState::ShutdownSent);
                 }
                 LastClientTeardown::Preserve { raw_tx, close_tabs, had_preserve_closes, tx_done } => {
-                    self.preserve_disconnect.store(true, Ordering::Release);
                     let tx_live = self.tx_started.load(Ordering::Acquire);
                     let mut sent_any = false;
                     if tx_live {
+                        // Enqueue all `CloseTab`s BEFORE arming `preserve_disconnect` (Release ->
+                        // Acquire) and follow with a wake fence so `rune-browser-tx` flushes every
+                        // `CloseTab` in strict FIFO order before calling `writer.shutdown(Both)`.
                         for tab_id in &close_tabs {
                             sent_any |= raw_tx.send(HostMsg::CloseTab { tab_id: *tab_id }).is_ok();
                         }
-                        if !sent_any && had_preserve_closes {
-                            sent_any = raw_tx.send(HostMsg::SetVisibleTabs { tab_ids: Vec::new() }).is_ok();
+                        self.preserve_disconnect.store(true, Ordering::Release);
+                        if sent_any || had_preserve_closes {
+                            sent_any |= raw_tx.send(HostMsg::SetVisibleTabs { tab_ids: Vec::new() }).is_ok();
                         }
+                    } else {
+                        self.preserve_disconnect.store(true, Ordering::Release);
                     }
                     #[cfg(target_os = "linux")]
                     replace_slot(&self.dmabuf_pools, None);
