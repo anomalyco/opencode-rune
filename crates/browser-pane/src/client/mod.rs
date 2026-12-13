@@ -261,6 +261,7 @@ const MAX_QUEUED_CDP_EVENTS: usize = 2_048;
 #[cfg(feature = "engine")]
 pub(crate) use ids::bump_global_tab_id;
 pub(crate) use ids::{claim_preferred_tab_id, note_claimed_tab_id, release_claimed_tab_id};
+pub use residency::RestoredTab;
 
 pub struct BrowserHost {
     pub(crate) tabs: Vec<BrowserTab>,
@@ -733,6 +734,9 @@ impl Drop for BrowserHost {
     fn drop(&mut self) {
         if !self.tabs.is_empty() {
             ids::release_claimed_tab_ids(self.tabs.iter().map(|t| t.id));
+        }
+        if let crate::extensions::PopupState::Open { tab_id, .. } = &self.extensions.popup {
+            ids::release_claimed_tab_id(*tab_id);
         }
         #[cfg(feature = "engine")]
         {

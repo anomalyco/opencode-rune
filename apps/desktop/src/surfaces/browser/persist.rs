@@ -24,10 +24,10 @@ mod web {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
-    use std::collections::{BTreeMap, HashSet};
+    use std::collections::{BTreeMap, HashMap, HashSet};
     use std::hash::{DefaultHasher, Hash, Hasher};
 
-    use browser_pane::{BrowserTab, ContextKind};
+    use browser_pane::{BrowserTab, ContextKind, RestoredTab};
     use serde::{Deserialize, Serialize};
     use serde_json::Value;
 
@@ -40,6 +40,10 @@ mod native {
     const MAX_PERSISTED_TABS: usize = 200;
     const MAX_PERSISTED_ICONS: usize = 64;
     const MAX_ICON_BYTES: usize = 8192;
+
+    fn is_false(b: &bool) -> bool {
+        !*b
+    }
 
     #[derive(Clone, Debug, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -64,6 +68,8 @@ mod native {
         zoom: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         remote_server_id: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        agent_driven: bool,
     }
 
     #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -83,11 +89,15 @@ mod native {
     }
 
     #[inline]
-    fn is_browser_tab_key(key: &str, tab_id: u64) -> bool {
+    fn parse_browser_tab_key(key: &str) -> Option<u64> {
         key.strip_prefix(PLUGIN)
             .and_then(|rest| rest.strip_prefix(':'))
             .and_then(|raw| raw.parse::<u64>().ok())
-            == Some(tab_id)
+    }
+
+    #[inline]
+    fn is_browser_tab_key(key: &str, tab_id: u64) -> bool {
+        parse_browser_tab_key(key) == Some(tab_id)
     }
 
     fn tab_state_has_browser_key(tab_state: &SessionTabState, tab_id: u64) -> bool {
@@ -97,6 +107,33 @@ mod native {
             || t.selected.values().any(|k| is_browser_tab_key(k, tab_id))
             || t.panes.keys().any(|k| is_browser_tab_key(k, tab_id))
             || tab_state.preview.as_deref().is_some_and(|k| is_browser_tab_key(k, tab_id))
+    }
+
+    /// Deterministic `browser_tab_id -> actual SideState strip session id` lookup built across all
+    /// sessions in `SideState` (recovers cold child-session tabs whose parent closed and fell out
+    /// of `App::panel_root`).
+    fn build_browser_strip_map(side: &SideState) -> HashMap<u64, &str> {
+        let mut sids: Vec<&str> = side.sessions.keys().map(String::as_str).collect();
+        sids.sort_unstable();
+        let mut map = HashMap::new();
+        for sid in sids {
+            let st = &side.sessions[sid];
+            let t = &st.tab_state.tabs;
+            let keys = t
+                .all
+                .iter()
+                .map(String::as_str)
+                .chain(t.active.as_deref())
+                .chain(t.selected.values().map(String::as_str))
+                .chain(t.panes.keys().map(String::as_str))
+                .chain(st.tab_state.preview.as_deref());
+            for key in keys {
+                if let Some(id) = parse_browser_tab_key(key) {
+                    map.entry(id).or_insert(sid);
+                }
+            }
+        }
+        map
     }
 
     fn is_persistable_tab(tab: &BrowserTab) -> bool {
@@ -144,10 +181,11 @@ mod native {
         {
             return Some(owner_sid.to_owned());
         }
-        side.sessions
-            .iter()
-            .find(|(_, st)| tab_state_has_browser_key(&st.tab_state, tab_id))
-            .map(|(sid, _)| sid.clone())
+        let mut sids: Vec<&str> = side.sessions.keys().map(String::as_str).collect();
+        sids.sort_unstable();
+        sids.into_iter()
+            .find(|&sid| tab_state_has_browser_key(&side.sessions[sid].tab_state, tab_id))
+            .map(str::to_owned)
     }
 
     impl App {
@@ -164,19 +202,15 @@ mod native {
             let side = self.kernel.slots.untracked(&SIDE);
             let mut owners: Vec<&str> = browser.session_tabs.keys().map(String::as_str).collect();
             owners.sort_unstable();
+            let mut strip_map: Option<HashMap<u64, &'a str>> = None;
             let mut seen: HashSet<u64> = HashSet::new();
             let mut count = 0usize;
             for owner_sid in owners {
-                let strip_sid = self.panel_root(owner_sid);
-                if !pred(strip_sid) {
-                    continue;
-                }
-                let Some(side_st) = side.sessions.get(strip_sid) else {
-                    continue;
-                };
                 let Some(ids) = browser.session_tabs.get(owner_sid) else {
                     continue;
                 };
+                let root = self.panel_root(owner_sid);
+                let root_st = side.sessions.get(root);
                 for &tab_id in ids {
                     if count >= limit {
                         return;
@@ -187,10 +221,22 @@ mod native {
                     let Some(tab) = browser.host.tab(tab_id) else {
                         continue;
                     };
-                    if !is_persistable_tab(tab) || !tab_state_has_browser_key(&side_st.tab_state, tab_id) {
+                    if !is_persistable_tab(tab) {
                         continue;
                     }
-                    visit(owner_sid, strip_sid, tab);
+                    let actual_strip_sid = if root_st.is_some_and(|st| tab_state_has_browser_key(&st.tab_state, tab_id)) {
+                        root
+                    } else {
+                        let map = strip_map.get_or_insert_with(|| build_browser_strip_map(side));
+                        let Some(&sid) = map.get(&tab_id) else {
+                            continue;
+                        };
+                        sid
+                    };
+                    if !pred(actual_strip_sid) {
+                        continue;
+                    }
+                    visit(owner_sid, actual_strip_sid, tab);
                     count += 1;
                 }
             }
@@ -206,10 +252,17 @@ mod native {
             if doc.v != SCHEMA_VERSION || doc.tabs.is_empty() {
                 return false;
             }
-            let mut rekeyed = false;
+            struct PendingRestore {
+                entry: PersistedBrowserTab,
+                strip_sid: String,
+                claimed_id: Option<u64>,
+            }
+            let mut seen_ids: HashSet<u64> = HashSet::new();
+            let mut pending: Vec<PendingRestore> = Vec::new();
             for entry in doc.tabs.into_iter().take(MAX_PERSISTED_TABS) {
                 if entry.id == 0
                     || entry.session_id.is_empty()
+                    || !seen_ids.insert(entry.id)
                     || browser_pane::destination_origin(&entry.url).is_none()
                 {
                     continue;
@@ -227,40 +280,64 @@ mod native {
                     let side = self.kernel.slots.untracked(&SIDE);
                     find_strip_session(self, side, &entry.session_id, entry.strip_session_id.as_deref(), entry.id)
                 };
-                let Some(strip_sid) = strip_sid else {
-                    continue;
-                };
-                let context = match entry.remote_server_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(strip_sid) = strip_sid {
+                    pending.push(PendingRestore { entry, strip_sid, claimed_id: None });
+                }
+            }
+            if pending.is_empty() {
+                return false;
+            }
+            // Pass 1: claim every free preferred ID across the batch before allocating any fallback IDs
+            // so a colliding entry (e.g. 1 -> 2) can never steal another incoming entry's preferred ID.
+            for item in &mut pending {
+                item.claimed_id = self.workspace_panes.browser.host.try_claim_restored_tab_id(item.entry.id);
+            }
+            // Pass 2: allocate fresh collision-free IDs for any remaining colliding entries and restore all.
+            let mut rekeys_by_strip: HashMap<String, HashMap<String, String>> = HashMap::new();
+            for item in pending {
+                let actual_id = item
+                    .claimed_id
+                    .unwrap_or_else(|| self.workspace_panes.browser.host.alloc_restored_tab_id());
+                let context = match item.entry.remote_server_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     Some(server_id) => ContextKind::RemoteServer {
                         server_id: server_id.to_owned(),
                         proxy: None,
                     },
                     None => ContextKind::Default,
                 };
-                let actual_id = self.workspace_panes.browser.host.restore_hibernated_tab(
-                    entry.id,
-                    entry.url,
-                    entry.title,
-                    None,
-                    entry.zoom,
-                    context,
+                self.workspace_panes.browser.host.restore_hibernated_tab_with_id(
+                    actual_id,
+                    RestoredTab {
+                        url: item.entry.url,
+                        title: item.entry.title,
+                        favicon: None,
+                        zoom: item.entry.zoom,
+                        context,
+                        agent_driven: item.entry.agent_driven,
+                    },
                 );
                 let vec = self
                     .workspace_panes
                     .browser
                     .session_tabs
-                    .entry(entry.session_id)
+                    .entry(item.entry.session_id)
                     .or_default();
                 if !vec.contains(&actual_id) {
                     vec.push(actual_id);
                 }
-                if actual_id != entry.id {
-                    self.workspace_panes.browser.restored_id_map.insert(entry.id, actual_id);
-                    let old_key = panel_key(PLUGIN, &entry.id.to_string());
-                    let new_key = panel_key(PLUGIN, &actual_id.to_string());
-                    if self.kernel.slots.get_mut(&SIDE).rekey_session_tab(&strip_sid, &old_key, &new_key) {
-                        rekeyed = true;
-                    }
+                if actual_id != item.entry.id {
+                    self.workspace_panes.browser.restored_id_map.insert(item.entry.id, actual_id);
+                    rekeys_by_strip.entry(item.strip_sid).or_default().insert(
+                        panel_key(PLUGIN, &item.entry.id.to_string()),
+                        panel_key(PLUGIN, &actual_id.to_string()),
+                    );
+                }
+            }
+            let mut rekeyed = false;
+            if !rekeys_by_strip.is_empty() {
+                let side = self.kernel.slots.get_mut(&SIDE);
+                for (strip_sid, map) in &rekeys_by_strip {
+                    rekeyed |= side.rekey_session_tabs(strip_sid, map);
                 }
             }
             rekeyed
@@ -321,6 +398,7 @@ mod native {
                     title: tab.title.clone(),
                     zoom: persistable_zoom(tab.zoom),
                     remote_server_id: remote_server_id(&tab.context).map(str::to_owned),
+                    agent_driven: tab.prompts.agent_driven,
                 });
             });
             if tabs.is_empty() {
@@ -341,6 +419,7 @@ mod native {
                 tab.title.hash(&mut h);
                 persistable_zoom(tab.zoom).map(f64::to_bits).hash(&mut h);
                 remote_server_id(&tab.context).hash(&mut h);
+                tab.prompts.agent_driven.hash(&mut h);
             });
             count.hash(&mut h);
             Some(h.finish())

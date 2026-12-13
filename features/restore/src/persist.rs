@@ -214,12 +214,12 @@ pub(crate) fn restore_stamp(host: &dyn RestoreHost) -> u64 {
         r.blobs.revision,
         host.settings_open().then(|| host.settings_page_id()),
         host.side_stamp(),
-        host.browser_tabs_stamp(),
         host.organize_collapsed(),
         host.sidebar_recent_pins_stamp(),
         host.sidebar_view_stamp(),
     )
         .hash(&mut h);
+    host.browser_tabs_stamp().hash(&mut h);
     if let Some(expanded) = host.organize_expanded() {
         organize_expanded_sorted(expanded).hash(&mut h);
     }

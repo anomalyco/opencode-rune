@@ -70,11 +70,11 @@ impl BrowserHost {
             if let Some(banner) = preserved_notice {
                 t.prompts.blocked_guard = banner;
             }
-            let same_site = !url_changed
-                || (is_site && site_of(&t.url) == site_of(&snap.url))
-                || (snap.url == "about:blank" && t.residency.is_waking());
+            let same_origin = !url_changed
+                || (snap.url == "about:blank" && t.residency.is_waking())
+                || super::residency::same_origin_url(&t.url, &snap.url);
             let keep_title = snap.loading
-                && same_site
+                && same_origin
                 && (snap.title.is_empty() || snap.title == "New tab")
                 && !t.title.is_empty()
                 && t.title != "New tab";
@@ -89,7 +89,7 @@ impl BrowserHost {
                     .get(&snap.url)
                     .cloned()
                     .or(snap.favicon)
-                    .or_else(|| (snap.loading && same_site).then(|| t.favicon.clone()).flatten())
+                    .or_else(|| (snap.loading && same_origin).then(|| t.favicon.clone()).flatten())
             } else {
                 t.favicon.clone()
             };

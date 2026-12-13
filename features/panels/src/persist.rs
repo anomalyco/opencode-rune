@@ -358,10 +358,11 @@ impl SideState {
         }
     }
 
-    /// Atomically rekeys `old_key` to `new_key` across `all`, `active`, `selected`, `panes`, and
-    /// `preview` in `session_id` (used when a restored browser tab collides across windows).
-    pub fn rekey_session_tab(&mut self, session_id: &str, old_key: &str, new_key: &str) -> bool {
-        if old_key == new_key {
+    /// Atomically rekeys all `old_key -> new_key` mappings in one simultaneous pass across
+    /// `all`, `active`, `selected`, `panes`, and `preview` in `session_id` so chained or swapped
+    /// restored browser tab IDs can never clobber each other.
+    pub fn rekey_session_tabs(&mut self, session_id: &str, map: &HashMap<String, String>) -> bool {
+        if map.is_empty() {
             return false;
         }
         let Some(st) = self.sessions.get_mut(session_id) else {
@@ -370,17 +371,30 @@ impl SideState {
         let mut changed = false;
         let tabs = &mut st.tab_state.tabs;
         for k in tabs.all.iter_mut().chain(tabs.active.iter_mut()).chain(tabs.selected.values_mut()) {
-            if k == old_key {
-                *k = new_key.to_owned();
+            if let Some(next) = map.get(k.as_str())
+                && next.as_str() != k.as_str()
+            {
+                *k = next.clone();
                 changed = true;
             }
         }
-        if let Some(pane) = tabs.panes.remove(old_key) {
-            tabs.panes.insert(new_key.to_owned(), pane);
-            changed = true;
+        if tabs.panes.keys().any(|k| map.get(k.as_str()).is_some_and(|n| n.as_str() != k.as_str())) {
+            tabs.panes = std::mem::take(&mut tabs.panes)
+                .into_iter()
+                .map(|(k, pane)| match map.get(k.as_str()) {
+                    Some(next) if next.as_str() != k.as_str() => {
+                        changed = true;
+                        (next.clone(), pane)
+                    }
+                    _ => (k, pane),
+                })
+                .collect();
         }
-        if st.tab_state.preview.as_deref() == Some(old_key) {
-            st.tab_state.preview = Some(new_key.to_owned());
+        if let Some(preview) = &mut st.tab_state.preview
+            && let Some(next) = map.get(preview.as_str())
+            && next.as_str() != preview.as_str()
+        {
+            *preview = next.clone();
             changed = true;
         }
         if changed {
