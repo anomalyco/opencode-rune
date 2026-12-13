@@ -90,6 +90,8 @@ pub trait QueueHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
 
     /// Per-window, per-server persistent `Live<f32>` row reveal channels for this server checkout.
     fn queue_reveals(&self) -> RowReveals;
+    /// Match the newly queued attachment count to the composer's file card.
+    fn queue_card_key(&self, _prompt: &str) -> Option<String> { None }
 
     /// Whether the app is running against an offline fixture (mutates locally without a server).
     fn is_fixture(&self) -> bool { false }

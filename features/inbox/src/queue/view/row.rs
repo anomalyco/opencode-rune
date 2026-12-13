@@ -36,6 +36,7 @@ pub(super) struct RowState {
     dragging: bool,
     offset: f32,
     key: String,
+    card_key: Option<String>,
     transfer_flying: bool,
     edit_gen: u64,
     reduced_motion: bool,
@@ -54,6 +55,11 @@ pub(super) fn row_state(host: &dyn QueueHost, session: &str, r: &QueueRow, k: us
         dragging: host.queue_drag().active(session),
         offset: host.queue_drag().offset(session, k),
         key: row_key(ops, r),
+        card_key: if r.files > 0 && r.text.is_empty() && r.preview.is_none() {
+            host.queue_card_key(&r.id)
+        } else {
+            None
+        },
         transfer_flying: ops.and_then(|q| q.descent_for(&r.id)).is_some_and(Descent::is_flying),
         edit_gen: ops.map_or(0, |q| q.edit_gen(&r.id)),
         reduced_motion: host.reduced_motion(),
@@ -187,10 +193,16 @@ pub(super) fn queue_row<H: QueueHost + 'static>(p: &Pal, session: &str, r: &Queu
     let (hover_entry, focus_entry) = (Rc::clone(&entry), entry);
     let dim = st.editing || r.pending;
     let rtl = r.text.lines().next().and_then(rune::Direction::of) == Some(rune::Direction::Rtl);
-    let match_key = (st.transfer_flying && !session.is_empty() && !rtl)
-        .then(|| format!("pending-words-{session}-{}", r.id));
-    let match_full = match_key.as_deref().filter(|_| reveal.flight == FlightOwner::Full);
-    let match_words = match_key.as_deref().filter(|_| reveal.flight == FlightOwner::Words);
+    // The queue shows a count, not a filename (packages/app/src/session/composer/queue-panel.tsx).
+    // Morph the card into just that line, leaving the reorder handle and actions in the tray.
+    let (match_key, owner) = if st.transfer_flying && !session.is_empty() && !rtl {
+        (Some(format!("pending-words-{session}-{}", r.id)), reveal.flight)
+    } else {
+        let owner = if shown == Shown::Always { FlightOwner::Words } else { FlightOwner::Full };
+        (st.card_key, owner)
+    };
+    let match_full = match_key.as_deref().filter(|_| owner == FlightOwner::Full);
+    let match_words = match_key.as_deref().filter(|_| owner == FlightOwner::Words);
 
     let steer_label = if busy { opencode_i18n::t!("session.queue.steer") } else { opencode_i18n::t!("session.queue.send") };
     let steer_ink = row()
