@@ -181,6 +181,63 @@ impl BrowserHost {
         true
     }
 
+    /// Restores a persisted web tab directly into `TabResidency::Hibernated` without spawning a
+    /// backing CEF browser until woken. Claims `preferred_id` if unclaimed across all open windows,
+    /// otherwise allocates a fresh collision-free tab ID and returns the actual assigned ID.
+    pub fn restore_hibernated_tab(
+        &mut self,
+        preferred_id: u64,
+        url: String,
+        title: String,
+        favicon: Option<String>,
+        zoom: Option<f64>,
+        context: ContextKind,
+    ) -> u64 {
+        let id = if !self.has_tab(preferred_id)
+            && let Some(claimed) = super::claim_preferred_tab_id(preferred_id)
+        {
+            self.next_tab_id = self.next_tab_id.max(claimed.saturating_add(1));
+            claimed
+        } else {
+            self.alloc_tab_id()
+        };
+        let surface = self.alloc_tab_surface_with_id(id, crate::frame::TabSurface::new());
+        let ((width_pt, height_pt), scale) = self.last_viewport;
+        let initial_zoom = zoom
+            .filter(|z| z.is_finite() && (0.25..=5.0).contains(z))
+            .unwrap_or_else(|| if !context.is_isolated() { self.site_zoom.get(&url) } else { 1.0 });
+        let mut tab = crate::preview::new_tab(id, url, surface, (width_pt, height_pt), scale, context);
+        tab.title = title;
+        tab.favicon = favicon;
+        tab.zoom = initial_zoom;
+        tab.loading = false;
+        tab.has_engine_tab = false;
+        tab.engine_confirmed = false;
+        tab.prompts.agent_driven = false;
+        tab.residency = crate::residency::TabResidency::Hibernated { since: Instant::now() };
+        tab.compact_hibernated();
+        self.tabs.push(tab);
+        id
+    }
+
+    /// Hydrates a lazy-loaded favicon onto a restored tab if it has not yet received a live icon.
+    pub fn set_hibernated_favicon(&mut self, tab_id: u64, favicon: String) -> bool {
+        if !favicon.starts_with("data:image/") {
+            return false;
+        }
+        let Some(t) = self.tab_mut(tab_id) else {
+            return false;
+        };
+        if t.favicon.is_some() {
+            return false;
+        }
+        t.favicon = Some(favicon);
+        if t.residency.is_hibernated() {
+            t.compact_hibernated();
+        }
+        true
+    }
+
     /// Wakes a hibernated `tab_id` at its preserved URL and context.
     pub fn wake_tab(&mut self, tab_id: u64, focused: bool) -> bool {
         let Some((url, context)) = self.tab(tab_id).and_then(|t| {

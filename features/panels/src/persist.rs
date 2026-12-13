@@ -357,4 +357,36 @@ impl SideState {
             self.sessions = map;
         }
     }
+
+    /// Atomically rekeys `old_key` to `new_key` across `all`, `active`, `selected`, `panes`, and
+    /// `preview` in `session_id` (used when a restored browser tab collides across windows).
+    pub fn rekey_session_tab(&mut self, session_id: &str, old_key: &str, new_key: &str) -> bool {
+        if old_key == new_key {
+            return false;
+        }
+        let Some(st) = self.sessions.get_mut(session_id) else {
+            return false;
+        };
+        let mut changed = false;
+        let tabs = &mut st.tab_state.tabs;
+        for k in tabs.all.iter_mut().chain(tabs.active.iter_mut()).chain(tabs.selected.values_mut()) {
+            if k == old_key {
+                *k = new_key.to_owned();
+                changed = true;
+            }
+        }
+        if let Some(pane) = tabs.panes.remove(old_key) {
+            tabs.panes.insert(new_key.to_owned(), pane);
+            changed = true;
+        }
+        if st.tab_state.preview.as_deref() == Some(old_key) {
+            st.tab_state.preview = Some(new_key.to_owned());
+            changed = true;
+        }
+        if changed {
+            self.resolved.borrow_mut().take();
+            self.tabs_stamp.set(None);
+        }
+        changed
+    }
 }
