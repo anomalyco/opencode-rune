@@ -4,13 +4,72 @@
 //! metadata stub needed for `open_page` freshness checks and `schedule_history`.
 
 use std::collections::{HashSet, VecDeque};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::Duration;
 
 use opencode_kit::model::Message;
 use rune::time::Instant;
 
-use super::{Key, Page};
+use super::{DeliveredPage, Key, Page, PageResult, bridge::ReadOf};
+
+/// Owned message payload carried alongside a [`Page`] with guaranteed single ownership.
+pub(super) enum OwnedMessages {
+    /// Worker-prepared `Transcript` with pre-shrunk `Vec<Message>`, restamped parts, and pre-built `TranscriptIndex`.
+    Prepared(opencode_kit::model::Transcript),
+    /// Plain owned `Vec<Message>` (history pages, fixture pages, bridge joins, or duplicate/empty IDs).
+    Raw(Vec<Message>),
+}
+
+impl OwnedMessages {
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[Message] {
+        match self { Self::Prepared(t) => &t.messages, Self::Raw(v) => v }
+    }
+    #[inline]
+    pub(super) fn into_vec(self) -> Vec<Message> {
+        match self { Self::Prepared(t) => t.messages, Self::Raw(v) => v }
+    }
+}
+
+/// Sole-owner page plus optional off-UI prepared `Transcript`, eliminating dual-`Arc` clone races.
+pub(super) struct OwnedPage {
+    pub(super) page: Page,
+    pub(super) prepared: Option<opencode_kit::model::Transcript>,
+}
+
+impl OwnedPage {
+    #[inline]
+    pub(super) fn messages(&self) -> &[Message] {
+        match &self.prepared { Some(t) => &t.messages, None => &self.page.messages }
+    }
+    #[inline]
+    pub(super) fn into_parts(mut self) -> (Page, OwnedMessages) {
+        let owned = match self.prepared.take() {
+            Some(t) => OwnedMessages::Prepared(t),
+            None => OwnedMessages::Raw(std::mem::take(&mut self.page.messages)),
+        };
+        (self.page, owned)
+    }
+}
+
+/// Single-owner worker delivery: either an owned [`OwnedPage`] transferred directly or a lightweight
+/// token referencing the sole `ReadyEntry::Loaded` owner in `Queue::ready`.
+pub(super) enum DeliveredOutcome {
+    Direct(Box<OwnedPage>),
+    Ready { slot_id: u64, key: Key, explicit_open: bool, read_of: ReadOf },
+    Err((Key, ReadOf, bool, opencode_kit::wire_error::WireError)),
+}
+
+pub(super) fn from_fixture_result((epoch, outcome): PageResult) -> DeliveredPage {
+    let delivered = match outcome {
+        Ok(arc) => DeliveredOutcome::Direct(Box::new(OwnedPage {
+            page: Arc::try_unwrap(arc).unwrap_or_else(|p| (*p).clone()),
+            prepared: None,
+        })),
+        Err(err) => DeliveredOutcome::Err(err),
+    };
+    ((epoch, delivered), None)
+}
 
 /// Maximum metadata stubs (including `Loaded` + `Adopted`) retained on active servers so warm tab
 /// switches preserve `(epoch, key, explicit_open, cursor, oldest stub)` freshness without duplicating data.
@@ -24,16 +83,19 @@ const PARKED_META_ENTRIES: usize = 4;
 const SPECULATIVE_TTL: Duration = Duration::from_secs(60);
 
 pub(super) enum ReadyEntry {
-    /// Full prefetched newest page not yet adopted into `App::transcripts`, with arrival time.
-    Loaded { page: Arc<Page>, loaded_at: Instant },
+    /// Full prefetched newest page not yet adopted into `App::transcripts`, with unique slot ID,
+    /// arrival time, and whether `poll_pages` has already observed its delivery token.
+    /// Single owner: `pool.results` carries only `slot_id`, never a second `Arc<Page>`.
+    Loaded { slot_id: u64, entry: Box<OwnedPage>, loaded_at: Instant, polled: bool },
     /// Metadata-only stub after `messages` and `images` moved into `App::transcripts`.
     Adopted(Arc<Page>),
 }
 
 impl ReadyEntry {
-    pub(super) fn page(&self) -> &Arc<Page> {
+    pub(super) fn page(&self) -> &Page {
         match self {
-            Self::Loaded { page, .. } | Self::Adopted(page) => page,
+            Self::Loaded { entry, .. } => &entry.page,
+            Self::Adopted(page) => page,
         }
     }
 
@@ -43,7 +105,7 @@ impl ReadyEntry {
 
     pub(super) fn loaded_bytes(&self) -> usize {
         match self {
-            Self::Loaded { page, .. } => page.bytes,
+            Self::Loaded { entry, .. } => entry.page.bytes,
             Self::Adopted(_) => 0,
         }
     }
@@ -51,8 +113,8 @@ impl ReadyEntry {
 
 /// Outcome of inspecting the ready cache when opening an unsynced session.
 pub(super) enum OpenCache {
-    /// Unique (when not racing the worker channel) full page ready to move into `App::transcripts`.
-    Loaded(Arc<Page>),
+    /// Sole-owner full page ready to move into `App::transcripts` with zero `Vec<Message>` clone.
+    Loaded { entry: Box<OwnedPage>, unpolled: bool },
     /// Metadata-only stub whose body was already moved into `App::transcripts`.
     Adopted(Arc<Page>),
     Miss,
@@ -113,19 +175,25 @@ pub(super) fn should_store(ready: &VecDeque<ReadyEntry>, page: &Page) -> bool {
     })
 }
 
-pub(super) fn insert_loaded(
+fn remove_id_loaded(ready: &mut VecDeque<ReadyEntry>, id: &str, evicted: &mut Vec<ReadyEntry>) {
+    let mut i = 0;
+    while i < ready.len() {
+        if ready[i].page().key.id == id {
+            if let Some(e) = ready.remove(i) && e.is_loaded() {
+                evicted.push(e);
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn evict_polled_over_cap(
     ready: &mut VecDeque<ReadyEntry>,
-    protected: &HashSet<String>,
-    page: Arc<Page>,
     body_cap: usize,
     byte_cap: usize,
+    evicted: &mut Vec<ReadyEntry>,
 ) {
-    if page.bytes > byte_cap {
-        ready.retain(|e| e.page().key.id != page.key.id);
-        return;
-    }
-    ready.retain(|e| e.page().key.id != page.key.id);
-    ready.push_back(ReadyEntry::Loaded { page, loaded_at: Instant::now() });
     loop {
         let (mut count, mut bytes) = (0usize, 0usize);
         for e in ready.iter() {
@@ -137,10 +205,110 @@ pub(super) fn insert_loaded(
         if count <= body_cap && bytes <= byte_cap {
             break;
         }
-        let Some(pos) = ready.iter().position(ReadyEntry::is_loaded) else { break };
-        ready.remove(pos);
+        let Some(pos) = ready
+            .iter()
+            .position(|e| matches!(e, ReadyEntry::Loaded { polled: true, .. }))
+        else {
+            break;
+        };
+        if let Some(e) = ready.remove(pos) {
+            evicted.push(e);
+        }
     }
-    trim_meta_keeping(ready, META_ENTRIES, &|id| protected.contains(id));
+}
+
+/// Inserts `entry` as the sole `ReadyEntry::Loaded` owner under a fresh `slot_id` and returns
+/// `DeliveredOutcome::Ready`, or returns `DeliveredOutcome::Direct(entry)` when `entry` exceeds
+/// `byte_cap` or unpolled slots already fill the ready budget.
+pub(super) fn insert_loaded(
+    ready: &mut VecDeque<ReadyEntry>,
+    protected: &HashSet<String>,
+    next_id: &mut u64,
+    entry: Box<OwnedPage>,
+    body_cap: usize,
+    byte_cap: usize,
+    evicted: &mut Vec<ReadyEntry>,
+) -> DeliveredOutcome {
+    let page_bytes = entry.page.bytes;
+    let id = entry.page.key.id.as_str();
+    if page_bytes > byte_cap {
+        remove_id_loaded(ready, id, evicted);
+        return DeliveredOutcome::Direct(entry);
+    }
+    let (mut pinned_count, mut pinned_bytes) = (0usize, 0usize);
+    for e in ready.iter() {
+        if let ReadyEntry::Loaded { entry: other, polled: false, .. } = e
+            && other.page.key.id != id
+        {
+            pinned_count += 1;
+            pinned_bytes = pinned_bytes.saturating_add(other.page.bytes);
+        }
+    }
+    if pinned_count + 1 > body_cap || pinned_bytes.saturating_add(page_bytes) > byte_cap {
+        return DeliveredOutcome::Direct(entry);
+    }
+    remove_id_loaded(ready, id, evicted);
+    *next_id = next_id.wrapping_add(1).max(1);
+    let slot_id = *next_id;
+    let outcome = DeliveredOutcome::Ready {
+        slot_id,
+        key: entry.page.key.clone(),
+        explicit_open: entry.page.explicit_open,
+        read_of: entry.page.read_of.clone(),
+    };
+    ready.push_back(ReadyEntry::Loaded { slot_id, entry, loaded_at: Instant::now(), polled: false });
+    evict_polled_over_cap(ready, body_cap, byte_cap, evicted);
+    trim_meta_keeping(ready, META_ENTRIES, &|sid| protected.contains(sid));
+    outcome
+}
+
+/// Takes sole ownership of the `ReadyEntry::Loaded` slot matching `slot_id`, if still present.
+pub(super) fn take_loaded_slot(
+    ready: &mut VecDeque<ReadyEntry>,
+    slot_id: u64,
+) -> Option<(Box<OwnedPage>, Instant)> {
+    let pos = ready
+        .iter()
+        .position(|e| matches!(e, ReadyEntry::Loaded { slot_id: s, .. } if *s == slot_id))?;
+    match ready.remove(pos)? {
+        ReadyEntry::Loaded { entry, loaded_at, .. } => Some((entry, loaded_at)),
+        ReadyEntry::Adopted(_) => None,
+    }
+}
+
+/// Marks a still-present `ReadyEntry::Loaded` slot as `polled = true` so normal LRU/TTL eviction
+/// applies once `poll_pages` discards or skips its delivery token.
+pub(super) fn mark_ready_polled(ready: &mut VecDeque<ReadyEntry>, slot_id: u64) {
+    if let Some(ReadyEntry::Loaded { polled, .. }) = ready
+        .iter_mut()
+        .find(|e| matches!(e, ReadyEntry::Loaded { slot_id: s, .. } if *s == slot_id))
+    {
+        *polled = true;
+    }
+}
+
+/// Returns a non-adopted speculative `OwnedPage` back to `ready` marked `polled = true` after
+/// `poll_pages` inspects it for send reconciliation and subagent marks.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn return_polled_loaded(
+    ready: &mut VecDeque<ReadyEntry>,
+    protected: &HashSet<String>,
+    epoch: u64,
+    slot_id: u64,
+    entry: Box<OwnedPage>,
+    loaded_at: Instant,
+    body_cap: usize,
+    byte_cap: usize,
+    evicted: &mut Vec<ReadyEntry>,
+) {
+    if entry.page.epoch != epoch || entry.page.bytes > byte_cap || !should_store(ready, &entry.page) {
+        evicted.push(ReadyEntry::Loaded { slot_id, entry, loaded_at, polled: true });
+        return;
+    }
+    remove_id_loaded(ready, &entry.page.key.id, evicted);
+    ready.push_back(ReadyEntry::Loaded { slot_id, entry, loaded_at, polled: true });
+    evict_polled_over_cap(ready, body_cap, byte_cap, evicted);
+    trim_meta_keeping(ready, META_ENTRIES, &|sid| protected.contains(sid));
 }
 
 /// Caps metadata-only `ReadyEntry::Adopted` stubs outside `keep` at `unkept_cap`, never evicting
@@ -180,18 +348,6 @@ fn trim_meta_keeping(
     });
 }
 
-/// Removes a `Loaded` slot matching `page` by pointer identity without inserting `Adopted`, so
-/// the caller's `Arc::try_unwrap(page)` moves `messages` with zero clones while `adopt_meta`
-/// records the freshness stub only once the page actually merges into `App::transcripts`.
-pub(super) fn release_loaded(ready: &mut VecDeque<ReadyEntry>, page: &Arc<Page>) {
-    if page.history {
-        return;
-    }
-    if let Some(pos) = ready.iter().position(|e| matches!(e, ReadyEntry::Loaded { page: s, .. } if Arc::ptr_eq(s, page))) {
-        ready.remove(pos);
-    }
-}
-
 /// Records or updates the metadata-only `Adopted` stub once a newest page merges into
 /// `App::transcripts`, capping unkept stubs outside `protected` at `META_ENTRIES`.
 pub(super) fn adopt_meta(
@@ -223,15 +379,10 @@ pub(super) fn evict_id(ready: &mut VecDeque<ReadyEntry>, id: &str) {
     ready.retain(|e| e.page().key.id != id);
 }
 
-/// Takes a `Loaded` page out for `open_page` without inserting an `Adopted` stub yet
-/// (`merge_joined` records the stub via `adopt_meta` only once the page merges). Records a weak
-/// marker in `taken_pending` when `strong_count > 1` so an undrained duplicate `Arc<Page>` in
-/// `pool.results` is skipped even if a newer read later replaces the stub.
-pub(super) fn take_for_open(
-    ready: &mut VecDeque<ReadyEntry>,
-    taken_pending: &mut Vec<Weak<Page>>,
-    id: &str,
-) -> OpenCache {
+/// Takes sole ownership of a `Loaded` page out for `open_page` without inserting an `Adopted`
+/// stub yet (`merge_joined` records the stub via `adopt_meta` only once the page merges). Any
+/// undrained `DeliveredOutcome::Ready` token in `pool.results` simply misses `take_loaded_slot`.
+pub(super) fn take_for_open(ready: &mut VecDeque<ReadyEntry>, id: &str) -> OpenCache {
     let Some(at) = ready.iter().position(|e| e.page().key.id == id) else {
         return OpenCache::Miss;
     };
@@ -239,13 +390,7 @@ pub(super) fn take_for_open(
         return OpenCache::Miss;
     };
     match entry {
-        ReadyEntry::Loaded { page, .. } => {
-            taken_pending.retain(|w| w.strong_count() > 0);
-            if Arc::strong_count(&page) > 1 {
-                taken_pending.push(Arc::downgrade(&page));
-            }
-            OpenCache::Loaded(page)
-        }
+        ReadyEntry::Loaded { entry, polled, .. } => OpenCache::Loaded { entry, unpolled: !polled },
         ReadyEntry::Adopted(stub) => {
             ready.push_back(ReadyEntry::Adopted(stub.clone()));
             OpenCache::Adopted(stub)
@@ -253,45 +398,27 @@ pub(super) fn take_for_open(
     }
 }
 
-/// Returns `true` once if `page` was already handed to `open_page` via `take_for_open` while
-/// this duplicate `Arc<Page>` waited in `pool.results`, pruning matched and dead weak markers.
-pub(super) fn consume_taken(taken_pending: &mut Vec<Weak<Page>>, page: &Arc<Page>) -> bool {
-    if taken_pending.is_empty() {
-        return false;
-    }
-    let ptr = Arc::as_ptr(page);
-    let mut matched = false;
-    taken_pending.retain(|w| {
-        if !matched && std::ptr::eq(w.as_ptr(), ptr) {
-            matched = true;
-            return false;
-        }
-        w.strong_count() > 0
-    });
-    if taken_pending.is_empty() && taken_pending.capacity() > 8 {
-        taken_pending.shrink_to(0);
-    }
-    matched
-}
-
 pub(super) fn peek(ready: &mut VecDeque<ReadyEntry>, id: &str) -> Option<Arc<Page>> {
     let at = ready.iter().position(|e| e.page().key.id == id)?;
     let entry = ready.remove(at)?;
-    let page = entry.page().clone();
+    let stub = match &entry {
+        ReadyEntry::Loaded { entry, .. } => meta_stub(&entry.page),
+        ReadyEntry::Adopted(stub) => stub.clone(),
+    };
     ready.push_back(entry);
-    Some(page)
+    Some(stub)
 }
 
 /// Only matches current-epoch `Loaded` entries so after `tab_hibernate` clears a transcript or a
 /// stream blip bumps `epoch`, hover/WARM prefetch can re-warm it.
 pub(super) fn has_key(ready: &VecDeque<ReadyEntry>, key: &Key, epoch: u64) -> bool {
-    ready.iter().any(|e| matches!(e, ReadyEntry::Loaded { page: p, .. } if p.epoch == epoch && p.key == *key))
+    ready.iter().any(|e| matches!(e, ReadyEntry::Loaded { entry, .. } if entry.page.epoch == epoch && entry.page.key == *key))
 }
 
 pub(super) fn visit_user_message_ids(ready: &VecDeque<ReadyEntry>, visit: &mut impl FnMut(&str)) {
     for entry in ready {
-        if let ReadyEntry::Loaded { page: p, .. } = entry {
-            for m in &p.messages {
+        if let ReadyEntry::Loaded { entry, .. } = entry {
+            for m in entry.messages() {
                 if let Message::User { id, .. } = m {
                     visit(id);
                 }
@@ -378,9 +505,10 @@ impl super::State {
                 while i < q.ready.len() {
                     let evict = matches!(
                         &q.ready[i],
-                        ReadyEntry::Loaded { page, loaded_at }
-                            if !page.explicit_open
-                                && !keep(&page.key.id)
+                        ReadyEntry::Loaded { entry, loaded_at, polled }
+                            if *polled
+                                && !entry.page.explicit_open
+                                && !keep(&entry.page.key.id)
                                 && now.saturating_duration_since(*loaded_at) >= SPECULATIVE_TTL
                     );
                     if evict {
