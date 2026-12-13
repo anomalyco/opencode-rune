@@ -175,7 +175,9 @@ mcp.create = function (ctx, Browser, Layout) {
 
     // Answer once the page says where it went (it changed address and stopped loading, was refused
     // after `beforeRejected`, or failed), as Desktop's navigate answers after the load; at most 10 s.
-    async function waitLoad(tab, before, beforeRejected) {
+    // When `idleGraceTicks` is set (reusing a tab already at the target URL), exit after that
+    // grace if loading never flips true (e.g. instant local/mock/same-document navigation).
+    async function waitLoad(tab, before, beforeRejected, idleGraceTicks = null) {
         let loaded = tab.Loading();
         for (let i = 0; i < 100; i++) {
             const st = Browser.Engine().state;
@@ -183,6 +185,9 @@ mcp.create = function (ctx, Browser, Layout) {
                 break;
             }
             if (tab.Rejected() > beforeRejected || tab.LoadError() != null || ((loaded || tab.Url() !== before) && !tab.Loading())) {
+                break;
+            }
+            if (idleGraceTicks != null && !loaded && i >= idleGraceTicks) {
                 break;
             }
             await task.wait(0.1);
@@ -253,6 +258,27 @@ mcp.create = function (ctx, Browser, Layout) {
     handle("browser_open", async (args, sid) => {
         checkEngine();
         const normalized = normalizeUrl(typeof args.url === "string" ? args.url : "about:blank", sid);
+        const existing =
+            normalized !== "about:blank" && typeof Browser.FindReusableAgentTab === "function"
+                ? Browser.FindReusableAgentTab(normalized, sid)
+                : null;
+        if (existing != null) {
+            const before = existing.Url();
+            const beforeRejected = existing.Rejected();
+            if (existing.PreviewKind() != null || before !== normalized) {
+                existing.Navigate(normalized);
+            } else {
+                existing.Reload();
+            }
+            existing.Show({ sessionId: sid, background: true });
+            await task.wait(0.05);
+            await waitEngine(null);
+            await waitLoad(existing, before, beforeRejected, 12);
+            if (existing.Rejected() > beforeRejected) {
+                throw new Error(refusalMessage(existing.Refusal() || "browser.address.web"));
+            }
+            return { tabID: id(existing), url: existing.Url() };
+        }
         const tab = await Browser.OpenAsync({ url: normalized, sessionId: sid, background: true });
         if (tab == null) {
             throw new Error(UNSUPPORTED);

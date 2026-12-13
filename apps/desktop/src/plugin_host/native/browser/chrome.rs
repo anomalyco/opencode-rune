@@ -2,8 +2,8 @@
 //! `ReloadIgnoreCache`, `ClearCacheAsync`, `Favicon`) and conversation app-link review draining.
 
 use opencode_plugin_runtime::js::{
-    Completer, Data, DirectArgs, HostCtx, JsError, JsResult, Val, arg_bool, arg_opt_bool, arg_str,
-    arg_u64, data_to_val, map, method, record,
+    Completer, Data, DirectArgs, HostCtx, JsError, JsResult, Val, arg_bool, arg_opt_bool,
+    arg_opt_str, arg_str, arg_u64, data_to_val, map, method, record,
 };
 use rune::Tx;
 
@@ -70,6 +70,25 @@ pub(super) fn service_methods(ctx: &mut HostCtx<'_>, obj: Val) -> JsResult<()> {
             o.bool("focused", focused);
             o.bool("pasted", pasted);
         }))
+    });
+    method(ctx, obj, "FindReusableAgentTab", |ctx, args| {
+        let url = arg_str(ctx, args, 0)?;
+        let sid = arg_opt_str(ctx, args, 1)?;
+        let scope = scope::TabScope::capture(ctx);
+        if !scope.is_builtin_browser || scope.tool_sid.is_none() {
+            return Ok(Val::NULL);
+        }
+        let found = with_app("Browser.FindReusableAgentTab", |app| {
+            let Some(target_sid) = scope.target_session(app, sid.as_deref()) else {
+                return Ok(None);
+            };
+            Ok(crate::surfaces::browser::rpc::find_reusable_agent_tab(app, &target_sid, &url)
+                .filter(|&id| scope.check_tab(app, id, true).is_ok()))
+        })?;
+        match found {
+            Some(id) => super::tab::tab(ctx, id),
+            None => Ok(Val::NULL),
+        }
     });
     Ok(())
 }
