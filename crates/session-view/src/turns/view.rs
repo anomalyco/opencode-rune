@@ -185,14 +185,16 @@ fn draw_group<S: TimelineHost>(
         let fold = crate::disclosure::fold(s.knobs());
         let edge = rune::StreamEdge { word_fade: 0.0, ..rune::edge::FEATHER };
         let len = plan.keys.len();
-        let tail_range = s.expanded().opening_tail_range(key);
-        let skip = tail_range.map_or(0, |(n, _)| n.min(len.saturating_sub(1)));
-        let rising_tail = skip > 0;
-        let end = if rising_tail {
-            tail_range.map_or(len, |(_, e)| e.min(len)).max(skip)
-        } else {
-            len
+        let (skip, stop, rising_tail) = match s.expanded().opening_tail_range(key) {
+            Some((skip, end)) if skip > 0 => {
+                let start = skip.min(len);
+                (start, end.min(len).max(start), true)
+            }
+            _ => (0, len, false),
         };
+        let settling_end = (open && !rising_tail).then(|| s.expanded().settling_tail_end(key)).flatten();
+        let settling_tail = settling_end.is_some();
+        let end = settling_end.map_or(stop, |e| e.min(len));
         let keys = &plan.keys[skip..end];
         let script_diffs = s.full_codemode(session);
         let flat = script_diffs && !s.flatten_code_mode();
@@ -210,7 +212,6 @@ fn draw_group<S: TimelineHost>(
             s.ends().recall.marks(session).set_tail_group(session, key, skip, rise, keys);
         }
         let sight = (rising_tail && open).then(|| (session.to_owned(), key.to_owned(), plan.clone()));
-        let settling_tail = open && !rising_tail && s.expanded().is_settling_tail(key);
         let flatten = s.flatten_code_mode();
         let media_ver = plan.deps.media_stamp(s, session);
         let diagram_ver = plan.deps.diagram.then(|| (s.diagrams().open_id(), crate::diagram::shown_id(), rune_kit::mermaid::web_ready_generation(), crate::genui::diagram_width(s).to_bits()));

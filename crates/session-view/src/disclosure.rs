@@ -55,9 +55,9 @@ pub enum Disclosure {
     /// Staged tall-group open at the pinned end on `session`: mounts frozen `items[skip..end]`
     /// while rising, then settles via [`Disclosure::SettlingTail`] to [`Disclosure::Open`].
     OpeningTail { session: Arc<str>, until: f64, skip: usize, end: usize },
-    /// One-commit tracked settle after [`Disclosure::OpeningTail`]: prepends withheld rows inside
-    /// `rows` with `El::instant_changes()`, then transitions to [`Disclosure::Open`].
-    SettlingTail { session: Arc<str>, until: f64 },
+    /// One-commit tracked settle after [`Disclosure::OpeningTail`]: prepends withheld `0..end`
+    /// rows inside `rows` with `El::instant_changes()`, then transitions to [`Disclosure::Open`].
+    SettlingTail { session: Arc<str>, until: f64, end: usize },
     /// `status: "closed"`, touched: shut where its default shows it open.
     Shut,
     /// Springing shut under the row's clip until `until` (preserving any staged `skip..end` on
@@ -189,9 +189,14 @@ impl Disclosures {
     pub(crate) fn opening_tail_until(&self, key: &str) -> Option<f64> {
         match self.0.get(key) { Some(Disclosure::OpeningTail { until, skip, .. }) if *skip > 0 => Some(*until), _ => None }
     }
+    /// Frozen exclusive upper bound while `key` is settling its withheld prefix (`0..end`).
+    #[inline]
+    pub fn settling_tail_end(&self, key: &str) -> Option<usize> {
+        match self.0.get(key) { Some(Disclosure::SettlingTail { end, .. }) => Some(*end), _ => None }
+    }
     /// True on the tracked settle commit immediately following [`Disclosure::OpeningTail`].
     #[inline]
-    pub fn is_settling_tail(&self, key: &str) -> bool { matches!(self.0.get(key), Some(Disclosure::SettlingTail { .. })) }
+    pub fn is_settling_tail(&self, key: &str) -> bool { self.settling_tail_end(key).is_some() }
 
     /// Whether any timed disclosure has reached its deadline at `now` (O(1) when none/cached).
     #[inline]

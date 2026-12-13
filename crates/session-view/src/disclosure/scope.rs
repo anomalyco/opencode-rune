@@ -380,11 +380,11 @@ pub(super) fn step_map(
             let mut next_due: Option<f64> = None;
             map.retain(|k, d| {
                 let keep = match d {
-                    Disclosure::OpeningTail { session, until, skip, .. } if *until <= now + 1e-9 => {
-                        let (session, rise, skip) = (Arc::clone(session), until.to_bits(), *skip);
+                    Disclosure::OpeningTail { session, until, skip, end } if *until <= now + 1e-9 => {
+                        let (session, rise, skip, end) = (Arc::clone(session), until.to_bits(), *skip, *end);
                         changed.push((k.clone(), false));
                         if skip > 0 {
-                            *d = Disclosure::SettlingTail { session: Arc::clone(&session), until: now + 1e-3 };
+                            *d = Disclosure::SettlingTail { session: Arc::clone(&session), until: now + 1e-3, end };
                             effects.push(Effect::SettleTail { session, group: k.clone(), rise });
                         } else {
                             *d = Disclosure::Open;
@@ -392,7 +392,7 @@ pub(super) fn step_map(
                         }
                         true
                     }
-                    Disclosure::SettlingTail { session, until } if *until <= now + 1e-9 => {
+                    Disclosure::SettlingTail { session, until, .. } if *until <= now + 1e-9 => {
                         let session = Arc::clone(session);
                         *d = Disclosure::Open;
                         changed.push((k.clone(), false));
