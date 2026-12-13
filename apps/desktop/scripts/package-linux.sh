@@ -109,8 +109,14 @@ cli_rpm_files=""
 if [ "${OPENCODE_RUNE_BUNDLE_CLI:-1}" != "0" ]; then
   bash "$repo_root/scripts/guardrails/run-js.sh" "$repo_root/scripts/fetch-cli.mjs" \
     --target "linux-$arch" --dest "$root/usr/share/$slug" --channel "$OPENCODE_RUNE_BUILD_CHANNEL"
-  if [ -n "${OPENCODE_RUNE_MAX_GLIBC:-}" ] && [ -f "$root/usr/share/$slug/opencode-cli" ]; then
-    check_elf_glibc "$root/usr/share/$slug/opencode-cli" "$OPENCODE_RUNE_MAX_GLIBC"
+  if [ -f "$root/usr/share/$slug/opencode-cli" ]; then
+    chmod 0755 "$root/usr/share/$slug/opencode-cli"
+    if [ -n "${OPENCODE_RUNE_MAX_GLIBC:-}" ]; then
+      check_elf_glibc "$root/usr/share/$slug/opencode-cli" "$OPENCODE_RUNE_MAX_GLIBC"
+    fi
+  fi
+  if [ -f "$root/usr/share/$slug/opencode-cli.version" ]; then
+    chmod 0644 "$root/usr/share/$slug/opencode-cli.version"
   fi
   cli_rpm_files=$'/usr/share/'$slug$'/opencode-cli\n/usr/share/'$slug$'/opencode-cli.version'
 fi
@@ -158,6 +164,7 @@ Categories=Development;
 Terminal=false
 MimeType=x-scheme-handler/$scheme;
 EOF
+chmod 0644 "$root/usr/$desktop"
 # Electron's launcher was `opencode-desktop.desktop`: pins that name it keep working. Hidden, and
 # without the scheme, so the menu shows one OpenCode and the one visible file claims the links.
 compat_desktop=share/applications/opencode-desktop.desktop
@@ -174,8 +181,11 @@ Categories=Development;
 Terminal=false
 NoDisplay=true
 EOF
+  chmod 0644 "$root/usr/$compat_desktop"
   compat_rpm_files=/usr/$compat_desktop
 fi
+# Normalize directory modes under $root/usr so a restrictive umask (e.g. 0077) cannot leak 0700 dirs.
+find "$root/usr" -type d -exec chmod 0755 {} +
 
 # Type 2 AppImage: a pinned architecture-specific runtime followed by the AppDir as squashfs.
 # Reuse a verified cached runtime if present; otherwise retry across the release URL and the GitHub
@@ -249,13 +259,14 @@ cp -al "$root/usr" "$work/AppDir/"
 # Break the hardlink from $root/usr/$desktop so AppImage keeps a relative Exec while .deb/.rpm keep /usr/bin/$slug.
 rm -f "$work/AppDir/usr/$desktop"
 sed "s|^Exec=/usr/bin/$slug |Exec=$slug |" "$root/usr/$desktop" > "$work/AppDir/usr/$desktop"
+chmod 0644 "$work/AppDir/usr/$desktop"
 ln -s "usr/bin/$slug" "$work/AppDir/AppRun"
 ln -s "usr/$icon" "$work/AppDir/$slug.png"
 ln -s "usr/$icon" "$work/AppDir/.DirIcon"
 ln -s "usr/$desktop" "$work/AppDir/$wm_class.desktop"
 # Pack startup files at the front of the SquashFS image (higher priority comes first in mksquashfs,
-# range -32768..32767, default 0) so the entire desktop ELF sits contiguously within the first
-# ~24 MiB ahead of the 100-260 MB bundled opencode-cli at the tail.
+# range -32768..32767, default 0) so the desktop ELF sits contiguously at the head of the image
+# ahead of the bundled opencode-cli at the tail.
 {
   printf 'AppRun 32000\n'
   printf 'usr/bin/%s 31000\n' "$slug"
@@ -278,19 +289,25 @@ chmod +x "$stem.AppImage"
 [[ $(cd "$work" && "$stem.AppImage" --appimage-extract-and-run --version) == "$expected" ]]
 
 # Deterministic .tar.zst preserving the $root/usr tree (bin/$slug, share/$slug/opencode-cli,
-# share/applications/..., share/icons/hicolor/...) for universal unpacked installs and ocpatch-v1
-# binary deltas. Uses strict POSIX ustar + zstd -19 (8 MiB window) matching crates/tar-zst.
-command -v zstd >/dev/null 2>&1 || { echo "package-linux: zstd not found; required for $stem.tar.zst" >&2; exit 1; }
-LC_ALL=C tar --format=ustar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@${SOURCE_DATE_EPOCH:-0}" \
-  -C "$root/usr" -cf - bin share | zstd -T0 -19 -q -o "$stem.tar.zst"
-tar_listing=$(zstd -dc "$stem.tar.zst" | tar --numeric-owner -tvf -)
-grep -Eq "^-rwxr-xr-x 0/0 .* bin/$slug\$" <<< "$tar_listing"
-grep -Eq "^-rw-r--r-- 0/0 .* $desktop\$" <<< "$tar_listing"
-for size in 16 22 24 32 48 64 128 256 512; do
-  grep -Eq "^-rw-r--r-- 0/0 .* $icon_dir/${size}x${size}/apps/$slug\.png\$" <<< "$tar_listing"
-done
-if [ "${OPENCODE_RUNE_BUNDLE_CLI:-1}" != "0" ] && [ -f "$root/usr/share/$slug/opencode-cli" ]; then
-  grep -Eq "^-rwxr-xr-x 0/0 .* share/$slug/opencode-cli\$" <<< "$tar_listing"
+# share/applications/..., share/icons/hicolor/...) for unpacked installs and ocpatch-v1 binary
+# deltas. Uses strict POSIX ustar + zstd -19 (8 MiB window) matching crates/tar-zst.
+if command -v zstd >/dev/null 2>&1; then
+  LC_ALL=C tar --format=ustar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@${SOURCE_DATE_EPOCH:-0}" \
+    -C "$root/usr" -cf - bin share | zstd -f -T0 -19 -q -o "$stem.tar.zst"
+  tar_listing=$(zstd -dc "$stem.tar.zst" | tar --numeric-owner -tvf -)
+  grep -Eq "^-rwxr-xr-x 0/0 .* bin/$slug\$" <<< "$tar_listing"
+  grep -Eq "^-rw-r--r-- 0/0 .* $desktop\$" <<< "$tar_listing"
+  for size in 16 22 24 32 48 64 128 256 512; do
+    grep -Eq "^-rw-r--r-- 0/0 .* $icon_dir/${size}x${size}/apps/$slug\.png\$" <<< "$tar_listing"
+  done
+  if [ "${OPENCODE_RUNE_BUNDLE_CLI:-1}" != "0" ] && [ -f "$root/usr/share/$slug/opencode-cli" ]; then
+    grep -Eq "^-rwxr-xr-x 0/0 .* share/$slug/opencode-cli\$" <<< "$tar_listing"
+  fi
+elif [ "${OPENCODE_LINUX_REQUIRE_ZST:-0}" = "1" ]; then
+  echo "package-linux: zstd not found; required because OPENCODE_LINUX_REQUIRE_ZST=1" >&2
+  exit 1
+else
+  echo "warning: zstd CLI not found; skipping $stem.tar.zst" >&2
 fi
 # Tilde sorts prereleases before stable; the run number stays numeric for upgrades.
 # deb and rpm versions can't carry '-': 0.0.0-dev-484 is 0.0.0~dev.484, 0.0.0-pr-12-3 is 0.0.0~pr.12.3.
