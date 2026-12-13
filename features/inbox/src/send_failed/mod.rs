@@ -588,8 +588,8 @@ fn start_checks(host: &mut dyn SendFailedHost, again: bool) {
     let waker = host.waker().unwrap_or_else(|| Arc::new(|| {}));
     for (session, ask) in sessions {
         let since = match host.inboxes().get(&session) {
-            Some(ib) => ib.revision(),
-            None => host.inboxes_mut().entry(session.clone()).or_default().revision(),
+            Some(ib) => ib.list_since(),
+            None => host.inboxes_mut().entry(session.clone()).or_default().list_since(),
         };
         let check = host.unsent_mut().checks.entry(session).or_default();
         if let Check::Checking { again: queued } = &mut check.phase {

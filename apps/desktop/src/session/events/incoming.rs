@@ -489,7 +489,7 @@ pub(crate) fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             return false;
         }
         Incoming::Inbox { session, since, result } => match result {
-            Ok(items) => s.settle_inbox_read(&session, since, Some(&items), tx),
+            Ok(items) => return s.settle_inbox_read(&session, since, Some(&items), tx) || link_changed,
             Err(e) => { s.settle_inbox_read(&session, since, None, tx); failed(s, e, tx); }
         },
         Incoming::Worktrees { project, directories, managed } => s.worktrees_listed(project, directories, managed),

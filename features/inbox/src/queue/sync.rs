@@ -26,6 +26,8 @@ pub fn apply_inbox(host: &mut dyn QueueHost, ty: &str, data: &serde_json::Value,
             inbox.items.iter().any(|i| i.id == id)
                 || inbox.waiting_notices().any(|n| n.id == id)
                 || inbox.compaction.as_deref() == Some(id)
+                || (!id.is_empty() && inbox.has_pending_list_read()
+                    && matches!(ty, "session.inbox.cancelled" | "session.inbox.delivered"))
         });
         if !relevant {
             return accepted;
@@ -126,7 +128,7 @@ pub fn inbox_landed(host: &mut dyn QueueHost, ty: &str, data: &serde_json::Value
 /// or tombstoned since `since`, and re-asserting an optimistic pose only when it was still current
 /// right before `merge_listed` and `merge_listed` itself displaced it.
 pub fn inbox_listed(host: &mut dyn QueueHost, sid: &str, rows: &[serde_json::Value], since: u64) {
-    if since > 0 && !host.inboxes().get(sid).is_some_and(|ib| since >= ib.created_rev()) {
+    if !host.inboxes().get(sid).map_or(since == 0, |ib| ib.accepts_listing(since)) {
         return;
     }
     let inflight = host

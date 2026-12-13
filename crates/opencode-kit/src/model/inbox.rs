@@ -214,6 +214,8 @@ pub struct Inbox {
     /// Minimum `since` revision accepted by [`Self::end_list_read`] so stale replies from before
     /// creation or [`Self::clear_list_reads`] never decrement a newer read's count.
     reads_floor_rev: u64,
+    /// Start of the newest listing merged, independent of local and streamed mutations.
+    last_list_since: u64,
     /// The id of a compaction the server admitted but hasn't started.
     pub compaction: Option<String>,
     /// Background shells and subagents that came back, in admission order: the notices
@@ -224,7 +226,7 @@ pub struct Inbox {
     /// Process-monotonic revision stamped at creation so stale list reads started before a prune
     /// (`since < created_rev`) cannot clobber or resurrect items on a recreated entry.
     created_rev: u64,
-    /// Monotonic mutation revision, mirrored to `shared_rev` for off-thread reads.
+    /// Last mutation. Off-thread reads also need to see newer read starts.
     revision: u64,
     shared_rev: Arc<AtomicU64>,
     compaction_rev: u64,
@@ -241,6 +243,7 @@ impl Default for Inbox {
             synced: false,
             pending_reads: Vec::new(),
             reads_floor_rev: rev,
+            last_list_since: 0,
             compaction: None,
             notices: Vec::new(),
             notice_effects: Vec::new(),
@@ -262,12 +265,13 @@ impl Clone for Inbox {
             synced: self.synced,
             pending_reads: self.pending_reads.clone(),
             reads_floor_rev: self.reads_floor_rev,
+            last_list_since: self.last_list_since,
             compaction: self.compaction.clone(),
             notices: self.notices.clone(),
             notice_effects: self.notice_effects.clone(),
             created_rev: self.created_rev,
             revision: self.revision,
-            shared_rev: Arc::new(AtomicU64::new(self.revision)),
+            shared_rev: Arc::new(AtomicU64::new(self.shared_rev.load(Ordering::Acquire))),
             compaction_rev: self.compaction_rev,
             item_revs: self.item_revs.clone(),
             notice_revs: self.notice_revs.clone(),
@@ -295,13 +299,20 @@ impl Inbox {
         self.pending_reads.iter().any(|(o, c)| *o == owner && *c > 0)
     }
 
+    /// Order overlapping reads even if no mutation separates their starts.
+    pub fn list_since(&self) -> u64 {
+        let since = next_inbox_revision();
+        self.shared_rev.store(since, Ordering::Release);
+        since
+    }
+
     /// Records an async `Request::Inbox` read for `owner` and returns the `since` revision it starts from.
     pub fn begin_list_read(&mut self, owner: u64) -> u64 {
         match self.pending_reads.iter_mut().find(|(o, _)| *o == owner) {
             Some((_, count)) => *count = count.saturating_add(1),
             None => self.pending_reads.push((owner, 1)),
         }
-        self.revision
+        self.list_since()
     }
 
     /// Decrements `owner`'s in-flight list-read count when a read started at `since` settles.
@@ -314,7 +325,7 @@ impl Inbox {
             self.pending_reads.swap_remove(idx);
             if self.pending_reads.is_empty() { self.pending_reads = Vec::new(); }
         }
-        true
+        self.accepts_listing(since)
     }
 
     /// Releases all in-flight list reads owned by `owner` (when a window leaves its server peer).
@@ -330,6 +341,7 @@ impl Inbox {
         if self.pending_reads.is_empty() { return false; }
         self.pending_reads = Vec::new();
         self.reads_floor_rev = self.bump_revision();
+        self.last_list_since = self.reads_floor_rev;
         true
     }
 
@@ -538,7 +550,14 @@ impl Inbox {
     }
 
     pub fn remove(&mut self, id: &str) -> Option<InboxItem> {
-        let at = self.items.iter().position(|i| i.id == id)?;
+        let Some(at) = self.items.iter().position(|i| i.id == id) else {
+            // packages/client/src/solid/data.ts: removePending records removals during pending.sync.
+            if !id.is_empty() && self.has_pending_list_read() {
+                let rev = self.bump_revision();
+                self.tombstone_at(id.to_owned(), rev);
+            }
+            return None;
+        };
         let item = self.items.remove(at);
         if self.items.is_empty() && self.items.capacity() > 8 {
             self.items = Vec::new();
@@ -611,20 +630,26 @@ impl Inbox {
     /// Reconciles the complete inbox returned by the server unconditionally (when no newer local
     /// mutations have occurred since the listing started).
     pub fn replace(&mut self, rows: &[Value]) {
-        let _ = self.merge_listed(rows, self.revision);
+        let _ = self.merge_listed(rows, self.list_since());
+    }
+
+    /// An older read still settles its owner count, but cannot replace a newer snapshot.
+    pub fn accepts_listing(&self, since: u64) -> bool {
+        since >= self.last_list_since && (since == 0 || since >= self.reads_floor_rev)
     }
 
     /// Merges a server inbox listing whose read started at `since`, updating only items, notices,
     /// and compaction state untouched since `since` and respecting terminal tombstones newer than
     /// `since`. Returns items that were present before the merge and dropped by it.
     pub fn merge_listed(&mut self, rows: &[Value], since: u64) -> Vec<InboxItem> {
+        if !self.accepts_listing(since) { return Vec::new(); }
+        self.last_list_since = since;
         self.synced = true;
-        let rev = self.bump_revision();
         if self.compaction_rev <= since {
             let next_comp = rows.iter().find(|i| i["type"] == "compaction").map(|i| s(&i["id"]));
             if next_comp != self.compaction {
                 self.compaction = next_comp;
-                self.compaction_rev = rev;
+                self.compaction_rev = since;
             }
         }
         let listed_notices: Vec<Notice> = rows.iter().filter_map(parse_inbox_notice).collect();
@@ -637,13 +662,13 @@ impl Inbox {
             .map(|n| n.id.clone())
             .collect();
         for id in gone_notices {
-            self.notice_revs.insert(id.clone(), rev);
+            self.notice_revs.insert(id.clone(), since);
             self.step_notice(&id, NoticeEvent::Delivered);
         }
         for notice in listed_notices {
             if self.notice_revs.get(&notice.id).copied().unwrap_or(0) <= since {
                 let id = notice.id.clone();
-                self.notice_revs.insert(id.clone(), rev);
+                self.notice_revs.insert(id.clone(), since);
                 self.step_notice(&id, NoticeEvent::Admitted(notice));
             }
         }
@@ -677,7 +702,7 @@ impl Inbox {
                     next_items.push(cur.clone());
                 }
             } else if !next_items.iter().any(|n: &InboxItem| n.id == listed.id) {
-                self.item_revs.insert(listed.id.clone(), rev);
+                self.item_revs.insert(listed.id.clone(), since);
                 next_items.push(listed);
             }
         }
@@ -751,30 +776,13 @@ impl Inbox {
                 None => false,
             },
             "session.inbox.delivery.changed" => Delivery::parse(&d["delivery"]).is_some_and(|to| self.set_delivery(id, to)),
-            "session.inbox.cancelled" => {
-                if let Some(item) = self.remove(id) {
-                    let _ = item;
-                    true
-                } else {
-                    if !id.is_empty() {
-                        let rev = self.bump_revision();
-                        self.tombstone_at(id.to_owned(), rev);
-                    }
-                    false
-                }
-            }
+            "session.inbox.cancelled" => self.remove(id).is_some(),
             "session.inbox.delivered" => {
                 forget_inbox_payload(id);
-                match self.remove(id) {
-                    Some(item) => return InboxChange::Delivered(item),
-                    None => {
-                        if !id.is_empty() {
-                            let rev = self.bump_revision();
-                            self.tombstone_at(id.to_owned(), rev);
-                        }
-                        false
-                    }
+                if let Some(item) = self.remove(id) {
+                    return InboxChange::Delivered(item);
                 }
+                false
             }
             _ => false,
         } || moved;

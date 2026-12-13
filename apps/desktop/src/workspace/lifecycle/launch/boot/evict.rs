@@ -110,8 +110,8 @@ pub(super) fn finish_connect(s: &mut App, active_srv: &ServerKey, tx: &mut Tx) {
         }
         // And what waits in its inbox: steers, and shells and subagents that came back.
         let since = match rune::Tracked::untracked(&s.inboxes).get(&id) {
-            Some(ib) => ib.revision(),
-            None => s.inboxes.entry(id.clone()).or_default().revision(),
+            Some(ib) => ib.list_since(),
+            None => s.inboxes.entry(id.clone()).or_default().list_since(),
         };
         if let Ok(v) = server.read(&format!("/api/session/{id}/inbox")) {
             let items = v["data"].as_array().or_else(|| v.as_array()).cloned().unwrap_or_default();

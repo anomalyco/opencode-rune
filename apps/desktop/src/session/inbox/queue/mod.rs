@@ -491,30 +491,27 @@ impl App {
         }
     }
 
-    /// Settles one window-owned `Incoming::Inbox` reply (`Ok(Some(rows))` or `Err(None)`),
-    /// releasing this window's pending read and pruning `session` when empty and unkept.
+    /// Releases this window's read. Only current replies may promote a start or merge rows.
     pub(crate) fn settle_inbox_read(
         &mut self,
         session: &str,
         since: u64,
         rows: Option<&[serde_json::Value]>,
         tx: &mut Tx,
-    ) {
+    ) -> bool {
         let owner = crate::windows::peer::token(self);
-        if rune::Tracked::untracked(&self.inboxes)
+        let accepted = rune::Tracked::untracked(&self.inboxes)
             .get(session)
             .is_some_and(|ib| ib.has_pending_list_read_for(owner))
-            && let Some(ib) = self.inboxes.get_mut(session)
-        {
-            ib.end_list_read(owner, since);
-        }
-        if let Some(items) = rows {
+            && self.inboxes.get_mut(session).is_some_and(|ib| ib.end_list_read(owner, since));
+        if accepted && let Some(items) = rows {
             if self.queue.starts.has(session) {
                 self.promote_start(session, None, tx);
             }
             self.inbox_listed(session, items, since);
         }
         crate::shell::memory_reclaim::prune_settled_inbox(self, session);
+        accepted
     }
 
     /// Clears all pending `Request::Inbox` reads across `self.inboxes` on connection reset,
