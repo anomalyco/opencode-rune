@@ -4,6 +4,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 
+mod reads;
+use reads::PendingRead;
+pub use reads::InboxRead;
+
 const MAX_TOMBSTONES: usize = 64;
 
 static NEXT_INBOX_REVISION: AtomicU64 = AtomicU64::new(1);
@@ -203,16 +207,13 @@ pub fn step_notice(state: NoticeState, event: NoticeEvent) -> (NoticeState, Opti
 
 /// One session's undelivered prompts, in admission order, kept current from
 /// `session.inbox.*` events and revision-stamped listings.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Inbox {
     pub items: Vec<InboxItem>,
     /// True once a full server inbox listing (`replace` / `merge_listed`) has synced this session's inbox.
     pub synced: bool,
-    /// Owner-scoped in-flight `Request::Inbox` reads `(owner, count)`. Empty `Vec` (`0` heap bytes)
-    /// at rest so mid-burst SSE events, tab closes, and memory sweeps keep entries until settled.
-    pending_reads: Vec<(u64, u32)>,
-    /// Minimum `since` revision accepted by [`Self::end_list_read`] so stale replies from before
-    /// creation or [`Self::clear_list_reads`] never decrement a newer read's count.
+    pending_reads: Vec<PendingRead>,
+    /// Reject listings dispatched before creation or a connection reset.
     reads_floor_rev: u64,
     /// Start of the newest listing merged, independent of local and streamed mutations.
     last_list_since: u64,
@@ -226,9 +227,8 @@ pub struct Inbox {
     /// Process-monotonic revision stamped at creation so stale list reads started before a prune
     /// (`since < created_rev`) cannot clobber or resurrect items on a recreated entry.
     created_rev: u64,
-    /// Last mutation. Off-thread reads also need to see newer read starts.
+    /// Last local or streamed mutation.
     revision: u64,
-    shared_rev: Arc<AtomicU64>,
     compaction_rev: u64,
     item_revs: HashMap<String, u64>,
     notice_revs: HashMap<String, u64>,
@@ -249,33 +249,10 @@ impl Default for Inbox {
             notice_effects: Vec::new(),
             created_rev: rev,
             revision: rev,
-            shared_rev: Arc::new(AtomicU64::new(rev)),
             compaction_rev: 0,
             item_revs: HashMap::new(),
             notice_revs: HashMap::new(),
             tombstones: Vec::new(),
-        }
-    }
-}
-
-impl Clone for Inbox {
-    fn clone(&self) -> Self {
-        Self {
-            items: self.items.clone(),
-            synced: self.synced,
-            pending_reads: self.pending_reads.clone(),
-            reads_floor_rev: self.reads_floor_rev,
-            last_list_since: self.last_list_since,
-            compaction: self.compaction.clone(),
-            notices: self.notices.clone(),
-            notice_effects: self.notice_effects.clone(),
-            created_rev: self.created_rev,
-            revision: self.revision,
-            shared_rev: Arc::new(AtomicU64::new(self.shared_rev.load(Ordering::Acquire))),
-            compaction_rev: self.compaction_rev,
-            item_revs: self.item_revs.clone(),
-            notice_revs: self.notice_revs.clone(),
-            tombstones: self.tombstones.clone(),
         }
     }
 }
@@ -288,76 +265,6 @@ impl Inbox {
     /// Current monotonic inbox revision.
     #[inline]
     pub fn revision(&self) -> u64 { self.revision }
-
-    /// True while any window/owner has an async `Request::Inbox` read in flight against this entry.
-    #[inline]
-    pub fn has_pending_list_read(&self) -> bool { !self.pending_reads.is_empty() }
-
-    /// True while `owner` has an async `Request::Inbox` read in flight against this entry.
-    #[inline]
-    pub fn has_pending_list_read_for(&self, owner: u64) -> bool {
-        self.pending_reads.iter().any(|(o, c)| *o == owner && *c > 0)
-    }
-
-    /// Order overlapping reads even if no mutation separates their starts.
-    pub fn list_since(&self) -> u64 {
-        let since = next_inbox_revision();
-        self.shared_rev.store(since, Ordering::Release);
-        since
-    }
-
-    /// Records an async `Request::Inbox` read for `owner` and returns the `since` revision it starts from.
-    pub fn begin_list_read(&mut self, owner: u64) -> u64 {
-        match self.pending_reads.iter_mut().find(|(o, _)| *o == owner) {
-            Some((_, count)) => *count = count.saturating_add(1),
-            None => self.pending_reads.push((owner, 1)),
-        }
-        self.list_since()
-    }
-
-    /// Decrements `owner`'s in-flight list-read count when a read started at `since` settles.
-    pub fn end_list_read(&mut self, owner: u64, since: u64) -> bool {
-        if since < self.reads_floor_rev { return false; }
-        let Some(idx) = self.pending_reads.iter().position(|(o, _)| *o == owner) else { return false };
-        if self.pending_reads[idx].1 > 1 {
-            self.pending_reads[idx].1 -= 1;
-        } else {
-            self.pending_reads.swap_remove(idx);
-            if self.pending_reads.is_empty() { self.pending_reads = Vec::new(); }
-        }
-        self.accepts_listing(since)
-    }
-
-    /// Releases all in-flight list reads owned by `owner` (when a window leaves its server peer).
-    pub fn release_list_reads(&mut self, owner: u64) -> bool {
-        let Some(idx) = self.pending_reads.iter().position(|(o, _)| *o == owner) else { return false };
-        self.pending_reads.swap_remove(idx);
-        if self.pending_reads.is_empty() { self.pending_reads = Vec::new(); }
-        true
-    }
-
-    /// Clears all in-flight list reads across owners on server reset or disconnect.
-    pub fn clear_list_reads(&mut self) -> bool {
-        if self.pending_reads.is_empty() { return false; }
-        self.pending_reads = Vec::new();
-        self.reads_floor_rev = self.bump_revision();
-        self.last_list_since = self.reads_floor_rev;
-        true
-    }
-
-    /// Merges any in-flight list-read counts from `from` when absorbing a joining window's store.
-    pub fn absorb_pending_list_reads(&mut self, from: &Self) {
-        for &(owner, count) in &from.pending_reads {
-            if count == 0 { continue; }
-            match self.pending_reads.iter_mut().find(|(o, _)| *o == owner) {
-                Some((_, slot)) => *slot = slot.saturating_add(count),
-                None => self.pending_reads.push((owner, count)),
-            }
-        }
-    }
-
-    /// Shared read-only revision handle for stamping off-thread list reads right before `GET /inbox`.
-    pub fn revision_handle(&self) -> Arc<AtomicU64> { Arc::clone(&self.shared_rev) }
 
     /// Last mutation revision of currently present item `id`, if any.
     pub fn item_revision(&self, id: &str) -> Option<u64> { self.item_revs.get(id).copied() }
@@ -375,9 +282,8 @@ impl Inbox {
         };
         let tomb_base = self.tombstones.capacity().saturating_mul(size_of::<(String, u64)>());
         let tomb = self.tombstones.iter().fold(tomb_base, |acc, (k, _)| acc.saturating_add(k.capacity()));
-        let reads = self.pending_reads.capacity().saturating_mul(size_of::<(u64, u32)>());
-        size_of::<AtomicU64>()
-            .saturating_add(reads)
+        let reads = self.pending_reads.capacity().saturating_mul(size_of::<PendingRead>());
+        reads
             .saturating_add(map_bytes(&self.item_revs))
             .saturating_add(map_bytes(&self.notice_revs))
             .saturating_add(tomb)
@@ -386,7 +292,6 @@ impl Inbox {
     fn bump_revision(&mut self) -> u64 {
         let rev = next_inbox_revision();
         self.revision = rev;
-        self.shared_rev.store(rev, Ordering::Release);
         rev
     }
 
@@ -448,17 +353,20 @@ impl Inbox {
     fn tombstone_at(&mut self, id: String, rev: u64) {
         self.item_revs.remove(&id);
         self.trim_item_revs();
-        if let Some((_, slot)) = self.tombstones.iter_mut().find(|(tid, _)| *tid == id) {
-            *slot = rev;
-            return;
-        }
-        if self.tombstones.len() >= MAX_TOMBSTONES {
-            self.tombstones.drain(..MAX_TOMBSTONES / 2);
-            if self.tombstones.capacity() > MAX_TOMBSTONES * 2 {
-                self.tombstones.shrink_to(MAX_TOMBSTONES);
-            }
-        }
+        self.tombstones.retain(|(tid, _)| *tid != id);
         self.tombstones.push((id, rev));
+        self.trim_tombstones();
+    }
+
+    fn trim_tombstones(&mut self) {
+        // Even a removal of an unseen id can be all that rejects a late listing.
+        if self.has_pending_list_read() { return; }
+        if self.tombstones.len() > MAX_TOMBSTONES {
+            self.tombstones.drain(..self.tombstones.len() - MAX_TOMBSTONES / 2);
+        }
+        if self.tombstones.capacity() > MAX_TOMBSTONES * 2 {
+            self.tombstones.shrink_to(MAX_TOMBSTONES);
+        }
     }
 
     /// The notices still waiting, in admission order.
@@ -633,7 +541,7 @@ impl Inbox {
         let _ = self.merge_listed(rows, self.list_since());
     }
 
-    /// An older read still settles its owner count, but cannot replace a newer snapshot.
+    /// An older read still settles, but cannot replace a newer snapshot.
     pub fn accepts_listing(&self, since: u64) -> bool {
         since >= self.last_list_since && (since == 0 || since >= self.reads_floor_rev)
     }
@@ -674,41 +582,28 @@ impl Inbox {
         }
         self.trim_notice_revs();
 
-        let tombstoned_after = |tombstones: &[(String, u64)], id: &str| {
-            tombstones.iter().rev().find(|(tid, _)| tid == id).is_some_and(|(_, r)| *r > since)
-        };
-        let mut listed_items = Vec::with_capacity(rows.len());
+        let previous = std::mem::take(&mut self.items);
+        let mut next_items = Vec::with_capacity(previous.len());
         for row in rows {
-            if raw_inbox_item_id(row).is_some_and(|id| tombstoned_after(&self.tombstones, id)) {
+            let Some(id) = raw_inbox_item_id(row) else { continue };
+            if self.tombstone_revision(id).is_some_and(|rev| rev > since)
+                || next_items.iter().any(|i: &InboxItem| i.id == id)
+            {
                 continue;
             }
-            if let Some(item) = parse_inbox_item(row)
-                && !tombstoned_after(&self.tombstones, &item.id)
-            {
-                listed_items.push(item);
-            }
-        }
-
-        let previous = std::mem::take(&mut self.items);
-        let touched_after = |revs: &HashMap<String, u64>, id: &str| {
-            revs.get(id).copied().is_some_and(|r| r > since)
-        };
-        let mut next_items = Vec::with_capacity(listed_items.len().max(previous.len()));
-        for listed in listed_items {
-            if touched_after(&self.item_revs, &listed.id) {
-                if let Some(cur) = previous.iter().find(|p| p.id == listed.id)
-                    && !next_items.iter().any(|n: &InboxItem| n.id == cur.id)
-                {
+            // Parsing populates the edit payload and attachment caches. Keep a newer
+            // item's place in the listing without letting stale data reach those caches.
+            if self.item_revision(id).is_some_and(|rev| rev > since) {
+                if let Some(cur) = previous.iter().find(|i| i.id == id) {
                     next_items.push(cur.clone());
                 }
-            } else if !next_items.iter().any(|n: &InboxItem| n.id == listed.id) {
-                self.item_revs.insert(listed.id.clone(), since);
-                next_items.push(listed);
+            } else if let Some(item) = parse_inbox_item(row) {
+                self.item_revs.insert(item.id.clone(), since);
+                next_items.push(item);
             }
         }
         for cur in &previous {
-            if touched_after(&self.item_revs, &cur.id)
-                && !tombstoned_after(&self.tombstones, &cur.id)
+            if self.item_revision(&cur.id).is_some_and(|rev| rev > since)
                 && !next_items.iter().any(|n| n.id == cur.id)
             {
                 next_items.push(cur.clone());

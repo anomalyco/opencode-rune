@@ -502,13 +502,15 @@ impl App {
         let owner = crate::windows::peer::token(self);
         let accepted = rune::Tracked::untracked(&self.inboxes)
             .get(session)
-            .is_some_and(|ib| ib.has_pending_list_read_for(owner))
-            && self.inboxes.get_mut(session).is_some_and(|ib| ib.end_list_read(owner, since));
+            .is_some_and(|ib| ib.accepts_list_read(owner, since));
         if accepted && let Some(items) = rows {
             if self.queue.starts.has(session) {
                 self.promote_start(session, None, tx);
             }
             self.inbox_listed(session, items, since);
+        }
+        if let Some(ib) = self.inboxes.get_mut(session) {
+            ib.end_list_read(owner, since);
         }
         crate::shell::memory_reclaim::prune_settled_inbox(self, session);
         accepted

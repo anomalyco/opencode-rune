@@ -152,7 +152,7 @@ pub fn inbox_listed(host: &mut dyn QueueHost, sid: &str, rows: &[serde_json::Val
         });
     }
     let mut updated_pose_rev = None;
-    let dropped: Vec<InboxItem> = {
+    let (dropped, ids) = {
         let inbox = host.inboxes_mut().entry(sid.to_owned()).or_default();
         let pose_was_current = inflight.as_ref().is_some_and(|(_, _, pose)| match pose {
             AdmittedPose::Delivery { id, mutation_rev, .. } => {
@@ -163,6 +163,12 @@ pub fn inbox_listed(host: &mut dyn QueueHost, sid: &str, rows: &[serde_json::Val
             }
         });
         let dropped = inbox.merge_listed(rows, since);
+        // Only rows this snapshot actually wrote prove admission. Locally retained
+        // prompts and optimistic poses are not server acknowledgements.
+        let ids: Vec<_> = inbox.items.iter()
+            .filter(|item| inbox.item_revision(&item.id) == Some(since))
+            .map(|item| item.id.clone())
+            .collect();
         if pose_was_current
             && let Some((attempt, _, pose)) = &inflight
         {
@@ -190,7 +196,7 @@ pub fn inbox_listed(host: &mut dyn QueueHost, sid: &str, rows: &[serde_json::Val
                 _ => {}
             }
         }
-        dropped
+        (dropped, ids)
     };
     if let (Some((attempt, rev)), Some(q)) = (updated_pose_rev, host.queue_ops_mut().get_mut(sid)) {
         q.update_admitted_revision(attempt, rev);
@@ -206,7 +212,6 @@ pub fn inbox_listed(host: &mut dyn QueueHost, sid: &str, rows: &[serde_json::Val
     }
     finish_inbox(host, sid, InboxChange::Changed);
     host.on_peer_touch();
-    let ids: Vec<_> = rows.iter().filter_map(|i| i["id"].as_str().map(str::to_owned)).collect();
     if let Some(sf) = host.send_failed_mut() {
         send_failed::judge_sends_by_inbox(sf, sid, &ids);
         send_failed::check_sends(sf);

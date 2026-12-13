@@ -1,12 +1,12 @@
 //! Running a queue change against the server (`queue.ts` `run`).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use opencode_kit::client::rewrite::{Progress, Replace};
 use opencode_kit::client::{Server, Ticket, TicketKind, Write};
-use opencode_kit::model::{Delivery, InboxItem};
+use opencode_kit::model::{Delivery, InboxItem, InboxRead};
 use opencode_kit::wire_error::WireError;
 use rune::Tx;
 use rune::machine::Attempt;
@@ -87,7 +87,35 @@ pub struct RewriteTask {
     operation: Operation,
     run: Arc<Mutex<Run>>,
     abort: Arc<AtomicBool>,
-    inbox_rev: Arc<AtomicU64>,
+    read: InboxRead,
+}
+
+/// A post-mutation snapshot stays registered until the UI consumes or drops the reply.
+pub struct Listing {
+    read: InboxRead,
+    since: u64,
+    items: Option<Vec<serde_json::Value>>,
+}
+
+impl Listing {
+    pub(super) fn fetch(srv: &Server, session: &str, read: InboxRead) -> Self {
+        let since = read.stamp();
+        let items = srv.inbox_items(session).ok();
+        Self { read, since, items }
+    }
+
+    fn apply(self, host: &mut dyn QueueHost, session: &str) -> bool {
+        let Some(inbox) = host.inboxes().get(session) else { return false };
+        if !inbox.owns_background_read(&self.read) { return false; }
+        let accepted = inbox.accepts_listing(self.since) && self.items.is_some();
+        if let Some(items) = self.items {
+            super::inbox_listed(host, session, &items, self.since);
+        }
+        if let Some(inbox) = host.inboxes_mut().get_mut(session) {
+            inbox.end_background_read(self.read);
+        }
+        accepted
+    }
 }
 
 /// Background work or deferred reply scheduled by [`QueueHost::spawn_queue_job`].
@@ -106,21 +134,21 @@ pub enum QueueReply {
         ok: bool,
         hidden: Vec<String>,
         why: Option<WireError>,
-        listed: Option<(u64, Vec<serde_json::Value>)>,
+        listed: Listing,
     },
     DeferredFailed { session: String, attempt: Attempt, now: f64 },
     Restored {
         session: String,
         id: String,
         result: Result<(), Option<WireError>>,
-        listed: Option<(u64, Vec<serde_json::Value>)>,
+        listed: Listing,
         removed: super::Removed,
     },
 }
 
 /// Executes a [`RewriteTask`] off the UI thread against `srv`.
 pub fn execute_rewrite(srv: &Server, task: RewriteTask, on_progress: impl Fn(QueueReply)) -> QueueReply {
-    let RewriteTask { session, attempt, operation, run, abort, inbox_rev } = task;
+    let RewriteTask { session, attempt, operation, run, abort, read } = task;
     let mut progress = |p: Progress| {
         {
             let mut r = run.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -152,8 +180,7 @@ pub fn execute_rewrite(srv: &Server, task: RewriteTask, on_progress: impl Fn(Que
         run.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stage = Stage::Settled;
     }
     let hidden = run.lock().unwrap_or_else(std::sync::PoisonError::into_inner).hidden.clone();
-    let since = inbox_rev.load(Ordering::Acquire);
-    let listed = srv.inbox_items(&session).ok().map(|items| (since, items));
+    let listed = Listing::fetch(srv, &session, read);
     QueueReply::Finished { session, attempt, ok, hidden, why, listed }
 }
 
@@ -163,10 +190,7 @@ pub fn apply_reply(host: &mut dyn QueueHost, reply: QueueReply, tx: &mut Tx) {
         QueueReply::Progress { session, attempt, progress } => queue_progress(host, &session, attempt, progress),
         QueueReply::Finished { session, attempt, ok, hidden, why, listed } => {
             host.queue_runs_mut().remove(&session, attempt);
-            let had_listed = listed.is_some();
-            if let Some((since, items)) = listed {
-                super::inbox_listed(host, &session, &items, since);
-            }
+            let had_listed = listed.apply(host, &session);
             let now = host.clock();
             let event = if ok { Event::Succeeded { attempt, now } } else { Event::Failed { attempt, hidden, why, now } };
             super::step_queue(host, &session, event);
@@ -181,7 +205,8 @@ pub fn apply_reply(host: &mut dyn QueueHost, reply: QueueReply, tx: &mut Tx) {
             super::transfer::reconcile(host, &session);
         }
         QueueReply::Restored { session, id, result, listed, removed } => {
-            super::restore::apply_restored(host, &session, &id, result, listed, removed);
+            listed.apply(host, &session);
+            super::restore::apply_restored(host, &session, &id, result, removed);
         }
     }
     super::transfer::flush(host, tx);
@@ -331,7 +356,7 @@ fn run_rewrite(host: &mut dyn QueueHost, session: &str, attempt: Attempt, operat
             );
         }
     }
-    let inbox_rev = host.inboxes_mut().entry(session.to_owned()).or_default().revision_handle();
+    let read = host.inboxes_mut().entry(session.to_owned()).or_default().begin_background_read();
     let run = Arc::new(Mutex::new(Run::default()));
     let abort = run.lock().unwrap_or_else(std::sync::PoisonError::into_inner).abort.clone();
     host.queue_runs_mut().insert(session.to_owned(), attempt, run.clone());
@@ -341,7 +366,7 @@ fn run_rewrite(host: &mut dyn QueueHost, session: &str, attempt: Attempt, operat
         operation,
         run,
         abort,
-        inbox_rev,
+        read,
     }));
 }
 

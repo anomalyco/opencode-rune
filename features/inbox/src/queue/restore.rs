@@ -1,17 +1,14 @@
 //! The "Removed from queue" toast's Undo: the prompt goes back into the queue where it was, as
 //! the server held it (its words, files, mentions and metadata), not into the composer.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use opencode_kit::client::{Prompt, Server, message_id};
-use opencode_kit::model::{self, Attachment, Delivery, InboxItem};
+use opencode_kit::model::{self, Attachment, Delivery, InboxItem, InboxRead};
 use opencode_kit::wire_error::WireError;
 use serde_json::Value;
 
 use super::QueueHost;
 use super::machine::Effect;
-use super::run::{QueueJob, QueueReply};
+use super::run::{Listing, QueueJob, QueueReply};
 
 /// A prompt taken out of the queue, kept for as long as its toast offers it back.
 #[derive(Clone, Debug)]
@@ -30,7 +27,7 @@ pub struct RestoreTask {
     session: String,
     id: String,
     removed: Removed,
-    inbox_rev: Arc<AtomicU64>,
+    read: InboxRead,
 }
 
 /// Undo on a removed prompt's toast.
@@ -47,21 +44,21 @@ pub fn unwithdraw(host: &mut dyn QueueHost, session: &str, removed: Removed) {
         return;
     }
     if !host.can_write() {
-        apply_restored(host, session, &id, Err(None), None, removed);
+        apply_restored(host, session, &id, Err(None), removed);
         return;
     }
-    let inbox_rev = host.inboxes_mut().entry(session.to_owned()).or_default().revision_handle();
+    let read = host.inboxes_mut().entry(session.to_owned()).or_default().begin_background_read();
     host.spawn_queue_job(QueueJob::Restore(RestoreTask {
         session: session.to_owned(),
         id,
         removed,
-        inbox_rev,
+        read,
     }));
 }
 
 /// Runs a [`RestoreTask`] against `srv` off the UI thread.
 pub fn execute_restore(srv: &Server, task: RestoreTask) -> QueueReply {
-    let RestoreTask { session, id, removed, inbox_rev } = task;
+    let RestoreTask { session, id, removed, read } = task;
     let body = match &removed.payload {
         Some(payload) => opencode_kit::client::rewrite::readmission(&session, payload, removed.delivery.as_str()),
         None => {
@@ -75,8 +72,7 @@ pub fn execute_restore(srv: &Server, task: RestoreTask) -> QueueReply {
         }
     };
     let result = srv.restore_queued(&session, &id, &body, removed.at);
-    let since = inbox_rev.load(Ordering::Acquire);
-    let listed = srv.inbox_items(&session).ok().map(|items| (since, items));
+    let listed = Listing::fetch(srv, &session, read);
     QueueReply::Restored { session, id, result: result.map_err(Some), listed, removed }
 }
 
@@ -87,12 +83,8 @@ pub(super) fn apply_restored(
     session: &str,
     id: &str,
     result: Result<(), Option<WireError>>,
-    listed: Option<(u64, Vec<Value>)>,
     removed: Removed,
 ) {
-    if let Some((since, items)) = listed {
-        super::inbox_listed(host, session, &items, since);
-    }
     let Err(why) = result else { return };
     if let Some(inbox) = host.inboxes_mut().get_mut(session) {
         inbox.remove(id);
