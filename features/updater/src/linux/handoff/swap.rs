@@ -32,6 +32,9 @@ pub(super) struct SwapRecord {
     pub(super) staged_name: CString,
     pub(super) method: &'static str,
     pub(super) rollback: RollbackKind,
+    /// Path to the displaced previous unpacked directory (`ready_dir/<staged_name>` on
+    /// `RENAME_EXCHANGE`, or `.<dest>.rollback-<pid>.bak` on 3-step `renameat`).
+    pub(super) displaced_dir: Option<PathBuf>,
 }
 
 impl SwapRecord {
@@ -60,6 +63,12 @@ impl SwapRecord {
         self.dest_dir.sync().ok();
         self.ready_dir.sync().ok();
         Ok(())
+    }
+
+    /// Returns the displaced previous GUI binary path for unpacked sibling sweeping on both
+    /// `RENAME_EXCHANGE` and 3-step fallback filesystems.
+    pub(super) fn displaced_exe_path(&self, bin_name: &str) -> Option<PathBuf> {
+        self.displaced_dir.as_ref().map(|d| d.join("bin").join(bin_name))
     }
 
     /// Removes any sibling backup left inside `dest_dir` after the replacement is live.
@@ -224,6 +233,7 @@ pub(super) fn prewarm_and_swap_unpacked(
                 staged_name,
                 method: "dir_rename_exchange",
                 rollback: RollbackKind::Exchange,
+                displaced_dir: Some(ready_dir_path.join(staged_name_str)),
             });
         }
         Err(e) if matches!(e.raw_os_error(), Some(libc::EXDEV)) => {
@@ -263,6 +273,7 @@ pub(super) fn prewarm_and_swap_unpacked(
         dest_name,
         staged_name,
         method: "dir_three_step_renameat",
+        displaced_dir: Some(bak_path.clone()),
         rollback: RollbackKind::SiblingDirBackup { bak_name, bak_path },
     })
 }
@@ -346,6 +357,7 @@ pub(super) fn prewarm_and_swap(
                 staged_name,
                 method: "rename_exchange",
                 rollback: RollbackKind::Exchange,
+                displaced_dir: None,
             });
         }
         Err(e) if matches!(e.raw_os_error(), Some(libc::EXDEV)) => {
@@ -379,6 +391,7 @@ pub(super) fn prewarm_and_swap(
                     staged_name,
                     method: "linkat_renameat",
                     rollback: RollbackKind::HardlinkInReady { bak_name: bak_in_ready },
+                    displaced_dir: None,
                 });
             }
             Err(e) => {
@@ -405,6 +418,7 @@ pub(super) fn prewarm_and_swap(
         staged_name,
         method: "copy_backup_renameat",
         rollback: RollbackKind::SiblingBackup { bak_name },
+        displaced_dir: None,
     })
 }
 
@@ -464,6 +478,7 @@ fn swap_cross_device(
             staged_name,
             method: "xdev_sibling_exchange",
             rollback: RollbackKind::SiblingBackup { bak_name: tmp_name },
+            displaced_dir: None,
         });
     }
 
@@ -490,5 +505,6 @@ fn swap_cross_device(
         staged_name,
         method: if backup_via_link { "xdev_linkat_renameat" } else { "xdev_copy_backup_renameat" },
         rollback: RollbackKind::SiblingBackup { bak_name },
+        displaced_dir: None,
     })
 }

@@ -32,7 +32,7 @@ use super::engine::{DeltaBase, Engine, Facts, Found};
 use super::feed;
 use super::machine::Target;
 use super::platform::{Platform, Report, StagePhase};
-use super::protocol::DEFAULT_SERVICE_URL;
+use super::protocol::{ArchiveFormat, DEFAULT_SERVICE_URL};
 
 const PAYLOAD_NAME: &str = "update.AppImage";
 const SYNC_RANGE_STEP: u64 = 4 * 1024 * 1024;
@@ -212,35 +212,20 @@ impl Linux {
             }
             return Ok(());
         }
+        let fail = |e: String| -> String {
+            self.record_fallback(&found.version);
+            e
+        };
         match appimage::check_writable(appimage_path) {
             Ok(parent_id) if parent_id == expected_parent => {}
-            Ok(_) => {
-                self.record_fallback(&found.version);
-                return Err("AppImage parent directory changed since launch".into());
-            }
-            Err(e) => {
-                self.record_fallback(&found.version);
-                return Err(e);
-            }
+            Ok(_) => return Err(fail("AppImage parent directory changed since launch".into())),
+            Err(e) => return Err(fail(e)),
         }
-
         let dest_parent = appimage_path.parent().ok_or_else(|| "AppImage has no parent directory".to_owned())?;
         let updates = &self.engine.facts.updates;
-        let stage_root = match receipt::choose_stage_root(updates, dest_parent, expected_parent, uid) {
-            Ok(r) => r,
-            Err(e) => {
-                self.record_fallback(&found.version);
-                return Err(e);
-            }
-        };
+        let stage_root = receipt::choose_stage_root(updates, dest_parent, expected_parent, uid).map_err(fail)?;
         let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let stage_dir = match receipt::create_stage_dir(&stage_root, &found.version, seq) {
-            Ok(d) => d,
-            Err(e) => {
-                self.record_fallback(&found.version);
-                return Err(e);
-            }
-        };
+        let stage_dir = receipt::create_stage_dir(&stage_root, &found.version, seq).map_err(fail)?;
 
         let ready_name = format!("ready-{}-{}-{seq}", found.target.sha256, std::process::id());
         let ready_dir = stage_root.join(&ready_name);
@@ -399,35 +384,29 @@ impl Linux {
             }
         }
 
+        let fail = |e: String| -> String {
+            self.record_fallback(&found.version);
+            e
+        };
         match unpacked::check_writable(install_root) {
             Ok(parent_id) if parent_id == expected_parent => {}
-            Ok(_) => {
-                self.record_fallback(&found.version);
-                return Err("install parent directory changed since launch".into());
-            }
-            Err(e) => {
-                self.record_fallback(&found.version);
-                return Err(e);
-            }
+            Ok(_) => return Err(fail("install parent directory changed since launch".into())),
+            Err(e) => return Err(fail(e)),
         }
-
-        let dest_parent = install_root
-            .parent()
-            .ok_or_else(|| "install directory has no parent directory".to_owned())?;
-        let stage_root = match receipt::choose_stage_root(updates, dest_parent, expected_parent, uid) {
-            Ok(r) => r,
-            Err(e) => {
-                self.record_fallback(&found.version);
-                return Err(e);
-            }
-        };
+        let dest_parent = install_root.parent().ok_or_else(|| "install directory has no parent directory".to_owned())?;
+        let stage_root = receipt::choose_stage_root(updates, dest_parent, expected_parent, uid).map_err(fail)?;
         let preferred_base = in_mem_base.or(persisted_base);
         let delta_base = preferred_base
             .as_ref()
             .map(|(sha256, version, root)| DeltaBase { sha256, version, root });
         let allow_any_channel = cfg!(debug_assertions) && feed::loopback(&self.engine.facts.service);
 
-        let stage_res = self.engine.stage_found(found, delta_base, install_root, |target, delta| {
+        if found.target.format != ArchiveFormat::TarZst {
+            return Err(fail(format!("release {} does not publish {}", found.version, self.target)));
+        }
+        // Strip non-zst fallback targets so `stage_found` never treats an AppImage fallback as zip.
+        let zst_found = Found { version: found.version.clone(), target: found.target.clone(), fallback: None };
+        let stage_res = self.engine.stage_found(&zst_found, delta_base, install_root, |target, delta| {
             let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
             let stage_dir = receipt::create_stage_dir(&stage_root, &found.version, seq)?;
             let unpacked_dir = stage_dir.join(unpacked::UNPACKED_SUBDIR);
@@ -460,10 +439,7 @@ impl Linux {
                             )
                         },
                     )?;
-                    let sync_cli = stats.cow_reused_bytes == 0
-                        || stats.patched_files > 1
-                        || stats.replaced_files > 0;
-                    unpacked::sync_tree_binaries(&unpacked_dir, sync_cli)?;
+                    unpacked::sync_tree_binaries(&unpacked_dir)?;
                     receipt::append_stage_log(
                         updates,
                         &format!(
@@ -501,7 +477,7 @@ impl Linux {
                         crate::build_channel(),
                         allow_any_channel,
                     )?;
-                    unpacked::sync_tree_binaries(&unpacked_dir, true)?;
+                    unpacked::sync_tree_binaries(&unpacked_dir)?;
                     receipt::append_stage_log(
                         updates,
                         &format!("full tar.zst {} ({} B)", found.version, target.size),
@@ -523,39 +499,20 @@ impl Linux {
                 let root_opt = (stage_root != *updates)
                     .then(|| stage_root.to_str().map(str::to_owned))
                     .flatten();
-                receipt::write_staged_receipt(
-                    updates,
-                    &StagedLinux {
-                        kind: StagedKind::Unpacked,
-                        version: found.version.clone(),
-                        sha256: target.sha256.clone(),
-                        dir: ready_name.clone(),
-                        payload: unpacked::UNPACKED_SUBDIR.to_owned(),
-                        root: root_opt,
-                        dev: meta.dev,
-                        ino: meta.ino,
-                        size: meta.size,
-                        ctime_nsec: meta.ctime_nsec,
-                        needs_extract_and_run: false,
-                    },
-                )?;
+                receipt::write_staged_receipt(updates, &StagedLinux {
+                    kind: StagedKind::Unpacked, version: found.version.clone(), sha256: target.sha256.clone(),
+                    dir: ready_name.clone(), payload: unpacked::UNPACKED_SUBDIR.to_owned(), root: root_opt,
+                    dev: meta.dev, ino: meta.ino, size: meta.size, ctime_nsec: meta.ctime_nsec,
+                    needs_extract_and_run: false,
+                })?;
                 Ok(Staged {
-                    kind: StagedKind::Unpacked,
-                    version: found.version.clone(),
-                    dir: ready_dir.clone(),
-                    path: ready_dir.join(unpacked::UNPACKED_SUBDIR),
-                    sha256: target.sha256.clone(),
-                    meta,
+                    kind: StagedKind::Unpacked, version: found.version.clone(), dir: ready_dir.clone(),
+                    path: ready_dir.join(unpacked::UNPACKED_SUBDIR), sha256: target.sha256.clone(), meta,
                     needs_extract_and_run: false,
                 })
             })();
-
             if attempt.is_err() {
-                if promoted {
-                    fs::remove_dir_all(&ready_dir).ok();
-                } else {
-                    fs::remove_dir_all(&stage_dir).ok();
-                }
+                fs::remove_dir_all(if promoted { &ready_dir } else { &stage_dir }).ok();
             }
             attempt
         });
@@ -701,13 +658,30 @@ impl Platform for Linux {
         {
             return Ok(Some(Target::Installed(r.version)));
         }
-        let Some(found) = self.engine.check_target(&self.target)? else {
-            return Ok(None);
+        let appimage_fallback = format!("{}-appimage", feed::target_name());
+        let found = if matches!(self.kind, InstallKind::UnpackedInPlace { .. }) {
+            self.engine.check_targets(&[&self.target, &appimage_fallback])?
+        } else {
+            self.engine.check_target(&self.target)?
+        };
+        let Some(found) = found else { return Ok(None) };
+        let download_target = if matches!(self.kind, InstallKind::UnpackedInPlace { .. })
+            && found.target.format != ArchiveFormat::TarZst
+        {
+            appimage_fallback.as_str()
+        } else {
+            self.target.as_str()
         };
         let external = || Target::External {
             version: found.version.clone(),
-            url: self.engine.artifact_url(&self.target),
+            url: self.engine.artifact_url(download_target),
         };
+        if matches!(self.kind, InstallKind::UnpackedInPlace { .. })
+            && found.target.format != ArchiveFormat::TarZst
+        {
+            eprintln!("updater: manifest for {} has no {}; offering download link ({download_target})", found.version, self.target);
+            return Ok(Some(external()));
+        }
         if !self.is_in_place() {
             return Ok(Some(external()));
         }
@@ -776,7 +750,13 @@ impl Platform for Linux {
 
     fn external(&self) -> bool { true }
     fn external_install(&self, url: &str) -> Result<(), String> { detect::open_external_url(url) }
-    fn fallback_download_url(&self) -> Option<String> { self.is_in_place().then(|| self.engine.artifact_url(&self.target)) }
+    fn fallback_download_url(&self) -> Option<String> {
+        if !self.is_in_place() { return None; }
+        let use_appimage = matches!(self.kind, InstallKind::UnpackedInPlace { .. })
+            && self.engine.found().is_some_and(|f| f.target.format != ArchiveFormat::TarZst);
+        let slug = if use_appimage { format!("{}-appimage", feed::target_name()) } else { self.target.clone() };
+        Some(self.engine.artifact_url(&slug))
+    }
     fn has_staged(&self) -> bool { self.staged.lock().ok().is_some_and(|s| s.is_some()) }
     fn take_last_error(&self) -> Option<String> { receipt::take_apply_failure(&self.engine.facts.updates) }
 }

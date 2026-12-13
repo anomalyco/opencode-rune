@@ -2,17 +2,22 @@
 //! verification, XDG `.desktop` / hicolor icon registration, and `--install-linux` /
 //! `--uninstall-linux` CLI bootstrapper.
 //!
-//! Layout inside `<prefix>` (default `<XDG_DATA_HOME>/<slug>`, e.g.
-//! `~/.local/share/opencode-rune` on dev/beta or `~/.local/share/opencode` on stable) matches the
-//! `$root/usr` tree emitted by `apps/desktop/scripts/package-linux.sh`'s `$stem.tar.zst`:
+//! Default `<prefix>` lives outside user/server data directories (`~/.local/lib/<slug>` when
+//! `XDG_DATA_HOME` is unset, or `<XDG_DATA_HOME>/<slug>-app` when `XDG_DATA_HOME` is explicitly
+//! set) so it never collides with `$XDG_DATA_HOME/opencode` (`opencode.db`, sessions, storage).
+//!
+//! Layout inside `<prefix>` matches the `$root/usr` tree emitted by
+//! `apps/desktop/scripts/package-linux.sh`'s `$stem.tar.zst` (keeping packaged
+//! `share/applications/*.desktop` byte-identical for `ocpatch-v1` delta base verification):
 //! - `bin/<slug>` (`0755`)
 //! - `share/<slug>/opencode-cli` (`0755`, optional)
-//! - `share/applications/<wm_class>.desktop` (`0644`, optional)
+//! - `share/applications/<wm_class>.desktop` (`0644`, optional, unmodified)
 //! - `share/icons/hicolor/<size>x<size>/apps/<slug>.png` (`0644`, optional)
-//! - `install.json` (`0644`, `{ "schema": 1, "channel": "...", "installed_at": ..., "xdg_registered": ... }`)
+//! - `install.json` (`0644`, `{ "schema": 1, "channel": "...", "installed_at": ..., "xdg_registered": ..., "installed_icons": [...] }`)
 
 use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File, Permissions};
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,8 +33,8 @@ use crate::feed;
 mod xdg;
 
 pub use self::xdg::{
-    default_prefix, local_bin_dir, refresh_xdg_if_registered, refresh_xdg_registration, url_scheme,
-    xdg_data_home,
+    XdgRefreshOutcome, default_prefix, local_bin_dir, quote_desktop_exec,
+    refresh_xdg_if_registered, refresh_xdg_registration, url_scheme, xdg_data_home,
 };
 
 pub const INSTALL_RECEIPT_NAME: &str = "install.json";
@@ -41,12 +46,21 @@ pub(super) const WM_CLASS: &str = if feed::STABLE { "ai.opencode.desktop" } else
 pub(super) const ICON_SIZES: &[u32] = &[16, 22, 24, 32, 48, 64, 128, 256, 512];
 pub(super) static INSTALL_SEQ: AtomicU64 = AtomicU64::new(1);
 
+const USER_DATA_SENTINELS: &[&str] = &[
+    "opencode.db",
+    "opencode.sqlite",
+    "opencode.sqlite-wal",
+    "storage",
+];
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct InstallReceipt {
     pub schema: u32,
     pub channel: String,
     pub installed_at: u64,
     pub xdg_registered: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub installed_icons: Vec<String>,
 }
 
 fn now_unix_secs() -> u64 {
@@ -75,19 +89,31 @@ pub fn write_install_receipt(root: &Path, receipt: &InstallReceipt) -> Result<()
 }
 
 /// Carries `<installed_root>/install.json` forward into `<staged_unpacked>/install.json` before
-/// swapping so the replacement install keeps its channel and XDG registration metadata.
+/// swapping so the replacement install keeps its channel, XDG registration, and managed icon list.
 pub fn carry_install_receipt(installed_root: &Path, staged_unpacked: &Path) -> Result<(), String> {
     let receipt = read_install_receipt(installed_root).unwrap_or_else(|| InstallReceipt {
         schema: INSTALL_SCHEMA,
         channel: feed::CHANNEL.to_owned(),
         installed_at: now_unix_secs(),
         xdg_registered: false,
+        installed_icons: Vec::new(),
     });
     write_install_receipt(staged_unpacked, &receipt)
 }
 
+fn has_control_chars(path: &Path) -> bool {
+    path.as_os_str().as_bytes().iter().any(|&b| b < 0x20 || b == 0x7f)
+}
+
+fn has_user_data_sentinels(dir: &Path) -> bool {
+    USER_DATA_SENTINELS
+        .iter()
+        .any(|name| fs::symlink_metadata(dir.join(name)).is_ok())
+}
+
 fn is_forbidden_prefix(prefix: &Path) -> bool {
     if !prefix.is_absolute()
+        || has_control_chars(prefix)
         || prefix.components().any(|c| matches!(c, Component::ParentDir))
         || prefix == Path::new("/")
         || prefix == Path::new("/usr")
@@ -96,7 +122,16 @@ fn is_forbidden_prefix(prefix: &Path) -> bool {
         return true;
     }
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
-        && prefix == home
+        && (prefix == home
+            || prefix == home.join(".local/share/opencode")
+            || prefix == home.join(".local/share/rune-opencode"))
+    {
+        return true;
+    }
+    if let Some(data_home) = xdg_data_home()
+        && (prefix == data_home
+            || prefix == data_home.join("opencode")
+            || prefix == data_home.join("rune-opencode"))
     {
         return true;
     }
@@ -105,6 +140,9 @@ fn is_forbidden_prefix(prefix: &Path) -> bool {
 
 fn resolve_prefix(prefix_override: Option<&Path>) -> Result<PathBuf, String> {
     let prefix = match prefix_override {
+        Some(p) if has_control_chars(p) => {
+            return Err("install prefix must not contain control characters".into());
+        }
         Some(p) if p.is_absolute() => p.to_path_buf(),
         Some(p) => std::env::current_dir()
             .map_err(|e| format!("could not resolve working directory: {e}"))?
@@ -113,7 +151,7 @@ fn resolve_prefix(prefix_override: Option<&Path>) -> Result<PathBuf, String> {
             .ok_or_else(|| "could not resolve default install prefix".to_owned())?,
     };
     if is_forbidden_prefix(&prefix) {
-        return Err(format!("refusing unsafe install prefix {}", prefix.display()));
+        return Err(format!("refusing unsafe or reserved install prefix {}", prefix.display()));
     }
     Ok(prefix)
 }
@@ -123,7 +161,10 @@ fn resolve_prefix(prefix_override: Option<&Path>) -> Result<PathBuf, String> {
 /// that `<root>/bin/<slug>` is a regular user-owned file. Returns the parent's `(dev, ino)`.
 pub fn check_writable(root: &Path) -> Result<(u64, u64), String> {
     if is_forbidden_prefix(root) {
-        return Err(format!("refusing system or unsafe install root {}", root.display()));
+        return Err(format!("refusing system or reserved install root {}", root.display()));
+    }
+    if has_user_data_sentinels(root) {
+        return Err(format!("refusing install root {} containing user data", root.display()));
     }
     let Some(parent) = root.parent().filter(|p| !p.as_os_str().is_empty()) else {
         return Err("install root has no parent directory".into());
@@ -224,18 +265,16 @@ pub fn verify_staged_tree(
     )
 }
 
-/// Flushes `bin/<slug>` (and `share/<slug>/opencode-cli` when `sync_cli` is true) via
+/// Unconditionally flushes `bin/<slug>` and (when present) `share/<slug>/opencode-cli` via
 /// `sync_file_range(SYNC_FILE_RANGE_WRITE)` + `fdatasync` before atomic promotion.
-pub fn sync_tree_binaries(unpacked_dir: &Path, sync_cli: bool) -> Result<(), String> {
+pub fn sync_tree_binaries(unpacked_dir: &Path) -> Result<(), String> {
     let bin_path = unpacked_dir.join("bin").join(PACKAGE);
     sync_regular_file(&bin_path, "staged binary")?;
-    if sync_cli {
-        let cli_path = unpacked_dir.join("share").join(PACKAGE).join("opencode-cli");
-        if fs::symlink_metadata(&cli_path)
-            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
-        {
-            sync_regular_file(&cli_path, "staged opencode-cli")?;
-        }
+    let cli_path = unpacked_dir.join("share").join(PACKAGE).join("opencode-cli");
+    if fs::symlink_metadata(&cli_path)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+    {
+        sync_regular_file(&cli_path, "staged opencode-cli")?;
     }
     Ok(())
 }
@@ -287,9 +326,10 @@ fn copy_optional_file(
 }
 
 /// Bootstraps or updates an unpacked user install at `prefix_override` (default
-/// `<XDG_DATA_HOME>/<slug>`) from `source_exe` (default `/proc/self/exe`), copying optional
-/// bundled `opencode-cli` and icons, writing `install.json`, installing the atomic
-/// `~/.local/bin/<slug>` symlink, and optionally registering XDG `.desktop` + hicolor icons.
+/// `~/.local/lib/<slug>` or `<XDG_DATA_HOME>/<slug>-app`) from `source_exe` (default
+/// `/proc/self/exe`), preserving packaged `share/applications/*.desktop` verbatim for `ocpatch-v1`
+/// base verification, writing `install.json`, installing `~/.local/bin/<slug>` (without
+/// overwriting unrelated entries), and registering managed XDG `.desktop` + hicolor icons.
 pub fn install_linux(
     prefix_override: Option<&Path>,
     source_exe: Option<&Path>,
@@ -309,21 +349,31 @@ pub fn install_linux(
     let parent_id = dirfd::check_parent_dir(parent, uid)?;
     let parent_vdir = VerifiedDir::open_pinned(parent, parent_id, uid)?;
 
+    let mut prev_installed_icons: Vec<String> = Vec::new();
     let existing_install = match parent_vdir.stat_entry(&prefix_cname) {
         Ok(st) => {
             if !st.is_dir || (uid != 0 && st.uid != uid) {
                 return Err(format!("{} exists and is not a user-owned directory", prefix.display()));
             }
             let _ = parent_vdir.open_subdir(&prefix_cname, uid)?;
+            if has_user_data_sentinels(&prefix) {
+                return Err(format!(
+                    "refusing to overwrite directory {} containing user/server data",
+                    prefix.display()
+                ));
+            }
             let is_empty = fs::read_dir(&prefix)
                 .map_err(|e| format!("cannot inspect {}: {e}", prefix.display()))?
                 .next()
                 .is_none();
-            if !is_empty && read_install_receipt(&prefix).is_none() {
-                return Err(format!(
-                    "refusing to overwrite non-empty directory {} without a valid {INSTALL_RECEIPT_NAME}",
-                    prefix.display()
-                ));
+            if !is_empty {
+                let Some(prev) = read_install_receipt(&prefix) else {
+                    return Err(format!(
+                        "refusing to overwrite non-empty directory {} without a valid {INSTALL_RECEIPT_NAME}",
+                        prefix.display()
+                    ));
+                };
+                prev_installed_icons = prev.installed_icons;
             }
             true
         }
@@ -360,11 +410,10 @@ pub fn install_linux(
             .copy_path_or_reflink(&exe_real, &dst_bin, Some(0o755))
             .map_err(|e| format!("could not copy executable into {}: {e}", dst_bin.display()))?;
 
-        let mut copied_cli = false;
         if let Some(src_share) = discover_source_share(&exe_real) {
             let src_pkg = src_share.join(PACKAGE);
             let dst_pkg = stage_dir.join("share").join(PACKAGE);
-            copied_cli = copy_optional_file(
+            let _ = copy_optional_file(
                 &cloner,
                 &src_pkg.join("opencode-cli"),
                 &dst_pkg.join("opencode-cli"),
@@ -382,6 +431,20 @@ pub fn install_linux(
                 &dst_pkg.join("apparmor-profile"),
                 0o644,
             )?;
+            // Preserve packaged `.desktop` files byte-identical to `.tar.zst` so `ocpatch-v1`
+            // delta base verification succeeds on the very first update.
+            let src_apps = src_share.join("applications");
+            if src_apps.is_dir()
+                && let Ok(entries) = fs::read_dir(&src_apps)
+            {
+                let dst_apps = stage_dir.join("share/applications");
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if name.to_string_lossy().ends_with(".desktop") {
+                        let _ = copy_optional_file(&cloner, &entry.path(), &dst_apps.join(name), 0o644)?;
+                    }
+                }
+            }
             for &size in ICON_SIZES {
                 let rel = format!("icons/hicolor/{size}x{size}/apps/{PACKAGE}.png");
                 let _ = copy_optional_file(
@@ -407,21 +470,15 @@ pub fn install_linux(
             }
         }
 
-        let desktop_content = xdg::desktop_entry_content(&prefix);
-        xdg::write_file_atomic(
-            &stage_dir.join("share/applications"),
-            &format!("{WM_CLASS}.desktop"),
-            desktop_content.as_bytes(),
-            0o644,
-        )?;
         let receipt = InstallReceipt {
             schema: INSTALL_SCHEMA,
             channel: feed::CHANNEL.to_owned(),
             installed_at: now_unix_secs(),
-            xdg_registered: register_xdg,
+            xdg_registered: false,
+            installed_icons: prev_installed_icons.clone(),
         };
         write_install_receipt(&stage_dir, &receipt)?;
-        sync_tree_binaries(&stage_dir, copied_cli)?;
+        sync_tree_binaries(&stage_dir)?;
         Ok(())
     })();
 
@@ -476,17 +533,31 @@ pub fn install_linux(
 
     xdg::install_local_bin_symlink(&prefix)?;
     if register_xdg {
-        refresh_xdg_registration(&prefix)?;
+        let outcome = refresh_xdg_registration(&prefix, &prev_installed_icons)?;
+        let final_receipt = InstallReceipt {
+            schema: INSTALL_SCHEMA,
+            channel: feed::CHANNEL.to_owned(),
+            installed_at: now_unix_secs(),
+            xdg_registered: outcome.xdg_registered,
+            installed_icons: outcome.installed_icons,
+        };
+        write_install_receipt(&prefix, &final_receipt)?;
     }
     Ok(prefix)
 }
 
-/// Cleanly removes an unpacked user install at `prefix_override` (default `<XDG_DATA_HOME>/<slug>`)
-/// strictly after verifying ownership and `<prefix>/install.json`, removing only the managed
+/// Cleanly removes an unpacked user install at `prefix_override` strictly after verifying
+/// ownership, absence of user/server data, and `<prefix>/install.json`, removing only the managed
 /// `~/.local/bin/<slug>` symlink (when pointing into `<prefix>/bin/<slug>`), managed `.desktop`
-/// (`X-OpenCode-Managed=true`), and hicolor icons.
+/// (`X-OpenCode-Managed=true`), and icons recorded in `install.json`.
 pub fn uninstall_linux(prefix_override: Option<&Path>) -> Result<(), String> {
     let prefix = resolve_prefix(prefix_override)?;
+    if has_user_data_sentinels(&prefix) {
+        return Err(format!(
+            "refusing to uninstall {}: directory contains user/server data",
+            prefix.display()
+        ));
+    }
     let parent = prefix
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -498,15 +569,15 @@ pub fn uninstall_linux(prefix_override: Option<&Path>) -> Result<(), String> {
     let parent_id = dirfd::check_parent_dir(parent, uid)?;
     let parent_vdir = VerifiedDir::open_pinned(parent, parent_id, uid)?;
     let _root_vdir = parent_vdir.open_subdir(&prefix_cname, uid)?;
-    if read_install_receipt(&prefix).is_none() {
+    let Some(receipt) = read_install_receipt(&prefix) else {
         return Err(format!(
             "refusing to uninstall {}: missing or foreign {INSTALL_RECEIPT_NAME}",
             prefix.display()
         ));
-    }
+    };
 
     xdg::remove_local_bin_symlink(&prefix);
-    xdg::remove_xdg_registration(&prefix);
+    xdg::remove_xdg_registration(&prefix, &receipt);
     fs::remove_dir_all(&prefix)
         .map_err(|e| format!("could not remove {}: {e}", prefix.display()))?;
     parent_vdir.sync().ok();

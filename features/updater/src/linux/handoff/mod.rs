@@ -276,7 +276,7 @@ enum HandoffEffect {
         child: SpawnedChild,
         reason: String,
     },
-    FailQuitOnly { reason: String },
+    FailQuitOnly { reason: String, retire_stage: bool },
 }
 
 /// Pure transition function: zero I/O, zero sleeps, zero side effects.
@@ -299,6 +299,7 @@ fn step(state: &mut HandoffState, event: HandoffEvent) -> HandoffEffect {
             *state = HandoffState::Failed;
             HandoffEffect::FailQuitOnly {
                 reason: format!("previous process did not exit within {}s", EXIT_WAIT_TIMEOUT.as_secs()),
+                retire_stage: false,
             }
         }
         (HandoffState::WaitingQuitOnlyExit, HandoffEvent::QuitOnlySwapped(swap)) => {
@@ -307,7 +308,7 @@ fn step(state: &mut HandoffState, event: HandoffEvent) -> HandoffEffect {
         }
         (HandoffState::WaitingQuitOnlyExit, HandoffEvent::QuitOnlySwapFailed(reason)) => {
             *state = HandoffState::Failed;
-            HandoffEffect::FailQuitOnly { reason }
+            HandoffEffect::FailQuitOnly { reason, retire_stage: true }
         }
         (HandoffState::Init, HandoffEvent::SwappedAndSpawned { swap, child, wait_w, tried_extract }) => {
             *state = HandoffState::WaitingChildMain { swap, child, wait_w, tried_extract };
@@ -371,7 +372,10 @@ fn step(state: &mut HandoffState, event: HandoffEvent) -> HandoffEffect {
         }
         (_, _) => {
             *state = HandoffState::Failed;
-            HandoffEffect::FailQuitOnly { reason: "unexpected handoff state transition".into() }
+            HandoffEffect::FailQuitOnly {
+                reason: "unexpected handoff state transition".into(),
+                retire_stage: false,
+            }
         }
     }
 }
@@ -437,7 +441,6 @@ fn run(data_dir: Option<PathBuf>) -> i32 {
     };
     let exec_tmpdir_parent = a.ready_dir.parent().unwrap_or(a.updates.as_path()).to_path_buf();
     let launch_exe = if a.unpacked { a.dest.join("bin").join(&a.bin_name) } else { a.dest.clone() };
-    let unpacked_old_exe = a.unpacked.then(|| a.ready_dir.join(&a.staged_name).join("bin").join(&a.bin_name));
 
     let mut state = HandoffState::Init;
     let mut effect = step(&mut state, HandoffEvent::Start { relaunch: a.relaunch });
@@ -558,8 +561,9 @@ fn run(data_dir: Option<PathBuf>) -> i32 {
                 }
             }
             HandoffEffect::SweepSiblingsAndSendGo { wait_w } => {
-                let HandoffState::WaitingFirstFrame { child, .. } = &mut state else { return 1 };
-                let killed = spawn::sweep_stale_siblings(a.wait, child.child.id(), &a.dest, unpacked_old_exe.as_deref());
+                let HandoffState::WaitingFirstFrame { swap, child } = &mut state else { return 1 };
+                let displaced = a.unpacked.then(|| swap.displaced_exe_path(&a.bin_name)).flatten();
+                let killed = spawn::sweep_stale_siblings(a.wait, child.child.id(), &a.dest, displaced.as_deref());
                 if killed > 0 {
                     timing.log(&format!("terminated {killed} stale GUI sibling(s)"));
                 }
@@ -600,7 +604,7 @@ fn run(data_dir: Option<PathBuf>) -> i32 {
                 timing.flush_json(true, None);
                 return 0;
             }
-            HandoffEffect::AbortAndRollbackBeforeMain { swap, child, reason } => {
+            HandoffEffect::AbortAndRollbackBeforeMain { swap, child, mut reason } => {
                 timing.log(&format!("pre-'M' failure ({reason}); rolling back with zero blackout"));
                 if let Some((mut c, wait_w)) = child {
                     drop(wait_w);
@@ -615,6 +619,7 @@ fn run(data_dir: Option<PathBuf>) -> i32 {
                         }
                         Err(rb_err) => {
                             timing.log(&format!("rollback failed: {rb_err}"));
+                            reason = format!("{reason}; rollback failed: {rb_err}");
                             false
                         }
                     },
@@ -628,7 +633,7 @@ fn run(data_dir: Option<PathBuf>) -> i32 {
                 timing.flush_json(false, Some(&reason));
                 return 1;
             }
-            HandoffEffect::AbortParkedChildAndRollback { swap, mut child, wait_w, reason } => {
+            HandoffEffect::AbortParkedChildAndRollback { swap, mut child, wait_w, mut reason } => {
                 timing.log(&format!("handover aborted ({reason}); stopping parked child & rolling back"));
                 spawn::abort_parked_child(&mut child, wait_w);
                 match swap.rollback() {
@@ -636,16 +641,18 @@ fn run(data_dir: Option<PathBuf>) -> i32 {
                         timing.mark("helper.rolled_back");
                         retire_failed_stage(&a);
                     }
-                    Err(rb_err) => timing.log(&format!("rollback failed: {rb_err}")),
+                    Err(rb_err) => {
+                        timing.log(&format!("rollback failed: {rb_err}"));
+                        reason = format!("{reason}; rollback failed: {rb_err}");
+                    }
                 }
                 receipt::record_apply_failure(&a.updates, &a.version, &reason);
                 timing.flush_json(false, Some(&reason));
                 return 1;
             }
-            HandoffEffect::RollbackAndRelaunchOld { swap, mut child, reason } => {
+            HandoffEffect::RollbackAndRelaunchOld { swap, mut child, mut reason } => {
                 timing.log(&format!("post-'G'/pre-'R' failure ({reason}); rolling back & relaunching previous build"));
                 spawn::reap_or_kill_child(&mut child.child, "pre-'R' abort");
-                receipt::record_apply_failure(&a.updates, &a.version, &reason);
                 match swap.rollback() {
                     Ok(()) => {
                         timing.mark("helper.rolled_back");
@@ -655,16 +662,26 @@ fn run(data_dir: Option<PathBuf>) -> i32 {
                             !a.unpacked && a.extract_and_run, &exec_tmpdir_parent,
                         ) {
                             Ok(pid) => timing.log(&format!("relaunched restored previous build (pid {pid})")),
-                            Err(e) => timing.log(&format!("failed to relaunch restored build: {e}")),
+                            Err(e) => {
+                                timing.log(&format!("failed to relaunch restored build: {e}"));
+                                reason = format!("{reason}; relaunch failed: {e}");
+                            }
                         }
                     }
-                    Err(rb_err) => timing.log(&format!("rollback failed: {rb_err}")),
+                    Err(rb_err) => {
+                        timing.log(&format!("rollback failed: {rb_err}"));
+                        reason = format!("{reason}; rollback failed: {rb_err}");
+                    }
                 }
+                receipt::record_apply_failure(&a.updates, &a.version, &reason);
                 timing.flush_json(false, Some(&reason));
                 return 1;
             }
-            HandoffEffect::FailQuitOnly { reason } => {
+            HandoffEffect::FailQuitOnly { reason, retire_stage } => {
                 timing.log(&format!("install-on-quit failed: {reason}"));
+                if retire_stage {
+                    retire_failed_stage(&a);
+                }
                 receipt::record_apply_failure(&a.updates, &a.version, &reason);
                 timing.flush_json(false, Some(&reason));
                 return 1;
