@@ -144,7 +144,7 @@ impl Server {
             #[cfg(target_arch = "wasm32")]
             {
                 if matches!(status, 401 | 403) {
-                    super::web::notify_page_auth_rejected(&self.base, self.auth.as_deref());
+                    super::web::handle_auth_status(self, status, path == "/api/info");
                 }
                 let (mut bytes, _) = resp.into_body().into_parts();
                 bytes.truncate(64 << 10);

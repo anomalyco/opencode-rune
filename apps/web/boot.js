@@ -11,6 +11,7 @@ import {
   extractHashAuth,
   hostOf,
   isBlockedHttp,
+  isRetryableReason,
   isSameOrigin,
   normalizeServerBase,
 } from './boot-pairing.js';
@@ -19,15 +20,13 @@ import {
   NOTICE_KEY,
   SERVER_KEY,
   authHinted,
-  clearLegacyCookies,
-  clearSessionToken,
   createAuthRuntime,
-  forget,
   forgetRememberedServer,
   keep,
   readJson,
   readKeptSync,
   remembered,
+  revokeRejectedCredential,
   setAuthHint,
   signInKind,
   storeSessionToken,
@@ -565,8 +564,7 @@ async function probeSameOrigin({ fallback = true } = {}) {
   if (result.answer === 'password') {
     hostedByServer = true;
     if (given) auth.report('open', origin, given, kept ? 'kept' : 'address');
-    if (kept) await forget(origin);
-    else { clearSessionToken(origin); clearLegacyCookies(); }
+    await revokeRejectedCredential(origin, authOf(given));
     auth.ask(origin, given ? () => auth.refused(origin, given) : () => say('rune.web.connect.needsPassword'), given ? (kept ? 'kept password refused' : 'password in the address refused') : 'needs a password');
     return true;
   }
@@ -602,8 +600,7 @@ async function open(at, { fromRemembered = false } = {}) {
   if (result.answer === 'password') {
     const action = optimistic ? dispatchBootGate({ type: 'reject' }) : 'abortBoot';
     if (given) auth.report('open', at, given, kept ? 'kept' : 'address');
-    if (kept) await forget(at);
-    else { clearSessionToken(at); clearLegacyCookies(); }
+    await revokeRejectedCredential(at, authOf(given));
     const why = given ? (kept ? 'kept password refused' : 'password in the address refused') : 'needs a password';
     if (action === 'reloadForAuth') {
       const rejection = { kind: 'password', at, why, refusedCount: given ? [...given.trim()].length : null };
@@ -622,7 +619,7 @@ async function open(at, { fromRemembered = false } = {}) {
     auth.ask(at, () => auth.problem(result.answer), result.answer);
     return;
   }
-  if (fromRemembered && result.answer === 'unreachable' && !isSameOrigin(at)) {
+  if (fromRemembered && isRetryableReason(result.answer) && !isSameOrigin(at)) {
     if (optimistic && bootGate.kind === 'startedOptimistic') {
       const origin = location.origin;
       if (origin && origin !== 'null') {
@@ -636,8 +633,7 @@ async function open(at, { fromRemembered = false } = {}) {
         }
         if (probe.result.answer === 'password') {
           if (probe.given) auth.report('open', origin, probe.given, probe.kept ? 'kept' : 'address');
-          if (probe.kept) await forget(origin);
-          else { clearSessionToken(origin); clearLegacyCookies(); }
+          await revokeRejectedCredential(origin, authOf(probe.given));
           forgetRememberedServer(at);
           const why = probe.given ? (probe.kept ? 'kept password refused' : 'password in the address refused') : 'needs a password';
           const rejection = { kind: 'password', at: origin, why, refusedCount: probe.given ? [...probe.given.trim()].length : null };
@@ -659,7 +655,7 @@ async function open(at, { fromRemembered = false } = {}) {
   if (optimistic) {
     const authChanged = authOf(nextPassword) !== authOf(optimisticGiven);
     if (authChanged && bootGate.kind === 'startedOptimistic') {
-      if (kept && !nextPassword) await forget(at);
+      if (kept && !nextPassword) await revokeRejectedCredential(at, authOf(kept));
       if (nextPassword) { storeSessionToken(at, nextPassword); setAuthHint(at, true); }
       if (reloadWithOptimisticFallback(restoreUrl)) return;
     }

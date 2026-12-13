@@ -1,19 +1,21 @@
-// Explicit token storage (`sessionStorage` + opt-in `localStorage`, zero cookies), Tier-0
-// prefetches (`credentials: 'omit'`), `/api/info` probing, `#connect` form controller,
-// pairing effect runner, runtime 401 cleanup, and sign-out hook.
+// Explicit token storage (`sessionStorage` + opt-in `localStorage`, zero cookies), compare-before-
+// delete credential revocation, Tier-0 prefetches (`credentials: 'omit'`), `/api/info` probing,
+// unified `#connect` form + pairing effect runner, runtime 401/403 hook, and sign-out hook.
 
 import {
   authOf,
   authOriginKey,
   hostOf,
   isBlockedHttp,
+  isRetryableHttpStatus,
+  isRetryableReason,
   isSameOrigin,
   normalizeBase,
   parsePairingInput,
   parseUrl,
   readBoundedBody,
   redeemPairingLink,
-  stepPairing,
+  stepConnect,
   tidy,
 } from './boot-pairing.js';
 
@@ -104,7 +106,7 @@ export function readLocalKept(at) {
   const origin = authOriginKey(at);
   return (page[at] ?? (trimmed ? page[trimmed] : null) ?? (origin ? page[origin] : null) ?? null)?.trim() || null;
 }
-export function removeLocalKept(at) {
+function removeAllLocalKept(at) {
   const page = readJson(SIGNIN_KEY, {});
   const trimmed = normalizeBase(at);
   const origin = authOriginKey(at);
@@ -130,8 +132,41 @@ export async function keep(at, pw) {
   setAuthHint(at, true);
   if (credentials) await navigator.credentials.store(new PasswordCredential({ id: 'opencode', password: pw, name: at })).catch(() => {});
 }
+// Compare-before-delete: removes ONLY `sessionStorage` and `localStorage` entries for `at` whose
+// Basic Authorization header matches `rejectedAuth` (and always expires legacy cookies). Never
+// deletes a different/newer token saved in another tab or session.
+export async function revokeRejectedCredential(at, rejectedAuth) {
+  const expected = typeof rejectedAuth === 'string' ? rejectedAuth : '';
+  let removedAny = false;
+  if (expected) {
+    const sessTok = readSessionToken(at);
+    if (sessTok && authOf(sessTok) === expected) {
+      clearSessionToken(at);
+      removedAny = true;
+    }
+    const page = readJson(SIGNIN_KEY, {});
+    const trimmed = normalizeBase(at);
+    const origin = authOriginKey(at);
+    let localChanged = false;
+    for (const key of new Set([at, trimmed, origin].filter(Boolean))) {
+      const stored = typeof page[key] === 'string' ? page[key].trim() : '';
+      if (stored && authOf(stored) === expected) {
+        delete page[key];
+        localChanged = true;
+        removedAny = true;
+      }
+    }
+    if (localChanged) writeJson(SIGNIN_KEY, page);
+  }
+  clearLegacyCookies();
+  if (removedAny && credentials) {
+    await navigator.credentials.preventSilentAccess().catch(() => {});
+  }
+  return removedAny;
+}
+// Unconditional removal reserved strictly for explicit user sign-out (`window.opencodeSignOut`).
 export async function forget(at) {
-  removeLocalKept(at);
+  removeAllLocalKept(at);
   clearSessionToken(at);
   clearLegacyCookies();
   setAuthHint(at, false);
@@ -148,8 +183,8 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
   let lastKnockInfo = null;
   let lastKnock = null;
   let activeSession = null;
-  let pairingState = { kind: 'idle' };
-  let pairingSeq = 0;
+  let connectState = { kind: 'idle' };
+  let connectSeq = 0;
   let activeForm = null;
 
   function stashKnockInfo(map, base, auth) {
@@ -207,12 +242,18 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
     window.opencodeStarted = map;
   }
 
-  const problem = answer => say({ unreachable: 'rune.web.connect.unreachable', notServer: 'rune.web.connect.notServer', insecure: 'rune.web.connect.insecure' }[answer]);
+  const problem = answer => say({
+    unreachable: 'rune.web.connect.unreachable',
+    retryable: 'rune.web.connect.unreachable',
+    notServer: 'rune.web.connect.notServer',
+    insecure: 'rune.web.connect.insecure',
+  }[answer] ?? 'rune.web.connect.unreachable');
   const refused = (srv, pw) => say('rune.web.connect.refused', { host: hostOf(srv), count: String([...pw.trim()].length) });
   function pairExpiredMessage() {
     const msg = say('server.connect.link.expired');
     return msg === 'server.connect.link.expired' ? 'This pairing link expired or was already used. Run opencode pair to get a new one.' : msg;
   }
+  const pairForbiddenMessage = srv => `Pairing was denied by ${hostOf(srv) || 'the server'} (HTTP 403). Check server access policy or enter the server password.`;
 
   async function knock(srv, pw) {
     const base = normalizeBase(srv);
@@ -233,7 +274,6 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
       });
       if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
         lastKnock = { status: response.status || 302, challenge: false, bodyTag: 'redirect' };
-        clearFirstReads();
         return 'notServer';
       }
       lastKnock = { status: response.status, challenge: response.headers.has('www-authenticate'), bodyTag: '' };
@@ -242,7 +282,7 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
         catch (err) { if (controller.signal.aborted || err?.name === 'AbortError') throw err; lastKnock.bodyTag = 'not-json'; }
         return 'password';
       }
-      if (response.status === 502 || response.status === 503 || response.status === 504) { clearFirstReads(); return 'unreachable'; }
+      if (isRetryableHttpStatus(response.status)) return 'retryable';
       if (!response.ok) return 'notServer';
       const contentType = response.headers.get('content-type') ?? '';
       if (contentType && !/\bjson\b/i.test(contentType)) return 'notServer';
@@ -259,7 +299,6 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
       }
       return 'ok';
     } catch {
-      clearFirstReads();
       return 'unreachable';
     } finally {
       clearTimeout(timer);
@@ -307,7 +346,7 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
       setAuthHint(at, true);
     } else if (result.answer === 'ok' && !result.pw?.trim()) {
       setAuthHint(at, false);
-    } else if (recoverOnUnreachable && result.answer === 'unreachable' && !given && credentials && !triedSilent) {
+    } else if (recoverOnUnreachable && isRetryableReason(result.answer) && !given && credentials && !triedSilent) {
       const silent = await keptPassword(at, { allowSilent: true });
       if (silent.pw) { kept = silent.pw; fromSilent = silent.fromSilent; result = { answer: result.answer, pw: silent.pw }; }
     }
@@ -324,22 +363,31 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
 
   function syncFormBusy() {
     if (!activeForm?.submitBtn) return;
-    activeForm.submitBtn.disabled = pairingState.kind === 'redeeming' || pairingState.kind === 'verifying';
+    activeForm.submitBtn.disabled = connectState.kind === 'redeeming'
+      || connectState.kind === 'verifyingPair'
+      || connectState.kind === 'verifyingPassword';
   }
 
-  function showPairingError(effect) {
-    const errorFn = effect.reason === 'expired'
-      ? () => pairExpiredMessage()
-      : effect.reason === 'password' && effect.token
-        ? () => refused(effect.server, effect.token)
-        : () => problem(effect.reason);
-    const why = effect.reason === 'expired' ? 'pairing link expired' : `pairing ${effect.reason}`;
+  function formatConnectError(effect) {
+    if (effect.reason === 'expired') return () => pairExpiredMessage();
+    if (effect.reason === 'forbidden') return () => pairForbiddenMessage(effect.server);
+    if (effect.reason === 'password') {
+      return effect.token ? () => refused(effect.server, effect.token) : () => say('rune.web.connect.needsPassword');
+    }
+    return () => problem(effect.reason);
+  }
+
+  function showConnectError(effect) {
+    const errorFn = formatConnectError(effect);
+    const why = effect.isPairing
+      ? (effect.reason === 'expired' ? 'pairing link expired' : `pairing ${effect.reason}`)
+      : `refused: ${effect.reason}${effect.token ? `, ${effect.token.length} characters` : ''}`;
     if (activeForm) {
       if (effect.keepToken && effect.server) {
         activeForm.url.value = effect.server;
         activeForm.field.value = '';
       }
-      stage('form', `pairing refused: ${effect.reason}`);
+      stage('form', effect.isPairing ? `pairing refused: ${effect.reason}` : why);
       activeForm.message.textContent = errorFn();
       activeForm.message.style.display = 'block';
       activeForm.offerOrigin(effect.server);
@@ -349,39 +397,53 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
     }
   }
 
-  function dispatchPairing(event) {
-    const { state, effects } = stepPairing(pairingState, event);
-    pairingState = state;
+  function dispatchConnect(event) {
+    const { state, effects } = stepConnect(connectState, event);
+    connectState = state;
     syncFormBusy();
     for (const effect of effects) {
       if (effect.type === 'storeToken') {
         storeSessionToken(effect.server, effect.token);
         setAuthHint(effect.server, true);
+      } else if (effect.type === 'setAuthHint') {
+        setAuthHint(effect.server, effect.required);
       } else if (effect.type === 'clearFirstReads') {
         clearFirstReads();
-      } else if (effect.type === 'clearTokens') {
-        if (effect.server) clearSessionToken(effect.server);
-        clearLegacyCookies();
-      } else if (effect.type === 'forgetToken') {
-        forget(effect.server);
+      } else if (effect.type === 'revokeRejectedToken') {
+        revokeRejectedCredential(effect.server, effect.rejectedAuth);
+      } else if (effect.type === 'reportRefused') {
+        report('form', effect.server, effect.typed, 'form');
       } else if (effect.type === 'showError') {
-        if (isSameOrigin(effect.server) && (effect.reason === 'expired' || effect.reason === 'password')) setHostedByServer(true);
-        showPairingError(effect);
+        if (isSameOrigin(effect.server) && (effect.reason === 'expired' || effect.reason === 'forbidden' || effect.reason === 'password')) {
+          setHostedByServer(true);
+        }
+        showConnectError(effect);
       } else if (effect.type === 'redeem') {
         redeemPairingLink(effect.link).then(res => {
           if (res.kind === 'ok') {
-            dispatchPairing({ type: 'redeemSucceeded', reqId: effect.reqId, server: res.server, token: res.token });
+            dispatchConnect({ type: 'redeemSucceeded', reqId: effect.reqId, server: res.server, token: res.token });
           } else {
-            dispatchPairing({ type: 'redeemFailed', reqId: effect.reqId, reason: res.kind, targetBase: effect.link.urls[0] ?? '' });
+            dispatchConnect({ type: 'redeemFailed', reqId: effect.reqId, reason: res.kind });
           }
         });
-      } else if (effect.type === 'verify') {
+      } else if (effect.type === 'verifyPair') {
         const knockPromise = knock(effect.server, effect.token);
         try { startFirstReads(effect.server, effect.token); } catch {}
         knockPromise.then(answer => {
           if (isSameOrigin(effect.server) && (answer === 'ok' || answer === 'password')) setHostedByServer(true);
-          if (answer === 'ok') dispatchPairing({ type: 'verifySucceeded', reqId: effect.reqId });
-          else dispatchPairing({ type: 'verifyFailed', reqId: effect.reqId, reason: answer });
+          if (answer === 'ok') dispatchConnect({ type: 'pairVerifySucceeded', reqId: effect.reqId });
+          else dispatchConnect({ type: 'pairVerifyFailed', reqId: effect.reqId, reason: answer });
+        });
+      } else if (effect.type === 'verifyPassword') {
+        const knockPromise = knockAny(effect.server, effect.typed);
+        try { startFirstReads(effect.server, effect.typed); } catch {}
+        knockPromise.then(result => {
+          if (isSameOrigin(effect.server) && (result.answer === 'ok' || result.answer === 'password')) setHostedByServer(true);
+          if (result.answer === 'ok') {
+            dispatchConnect({ type: 'passwordVerifySucceeded', reqId: effect.reqId, token: result.pw?.trim() || null });
+          } else {
+            dispatchConnect({ type: 'passwordVerifyFailed', reqId: effect.reqId, reason: result.answer });
+          }
         });
       } else if (effect.type === 'connect') {
         if (activeForm) {
@@ -400,7 +462,7 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
       ask(null, params.get('server') ? () => problem('notServer') : null, 'pairing link missing server');
       return;
     }
-    dispatchPairing({ type: 'submitLink', source: 'hash', link: { urls: [targetBase], code }, reqId: ++pairingSeq });
+    dispatchConnect({ type: 'submitLink', source: 'hash', link: { urls: [targetBase], code }, reqId: ++connectSeq });
   }
 
   async function ask(at, error, why) {
@@ -433,24 +495,22 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
     syncFormBusy();
     stage('form', why);
     (url.value ? field : url).focus();
-    let submitSeq = 0;
-    let connected = false;
-    form.onsubmit = async event => {
+    form.onsubmit = event => {
       event.preventDefault();
-      if (connected || pairingState.kind === 'redeeming' || pairingState.kind === 'verifying' || pairingState.kind === 'connected') return;
+      if (connectState.kind === 'redeeming' || connectState.kind === 'verifyingPair' || connectState.kind === 'verifyingPassword' || connectState.kind === 'connected') {
+        return;
+      }
       const rawUrl = url.value.trim();
       const rawField = field.value.trim();
       const pairLink = parsePairingInput(rawUrl) ?? parsePairingInput(rawField);
       if (pairLink) {
-        dispatchPairing({ type: 'submitLink', source: 'form', link: pairLink, reqId: ++pairingSeq });
+        dispatchConnect({ type: 'submitLink', source: 'form', link: pairLink, reqId: ++connectSeq });
         return;
       }
-      if (pairingState.kind === 'retryable' && normalizeBase(rawUrl) === pairingState.server && !rawField) {
-        dispatchPairing({ type: 'retryVerify', source: 'form', reqId: ++pairingSeq });
+      if (connectState.kind === 'retryablePair' && normalizeBase(rawUrl) === connectState.server && !rawField) {
+        dispatchConnect({ type: 'retryVerify', source: 'form', reqId: ++connectSeq });
         return;
       }
-      dispatchPairing({ type: 'reset' });
-      const seq = ++submitSeq;
       const next = normalizeBase(rawUrl);
       const parsedNext = parseUrl(next);
       if (!next || !parsedNext || (parsedNext.protocol !== 'http:' && parsedNext.protocol !== 'https:') || parsedNext.username || parsedNext.password) {
@@ -459,36 +519,7 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
         url.focus();
         return;
       }
-      const typed = rawField || null;
-      const knockPromise = knockAny(next, typed);
-      try { startFirstReads(next, typed); } catch {}
-      const result = await knockPromise;
-      if (connected || seq !== submitSeq) return;
-      const nextPassword = result.pw?.trim() || null;
-      if (result.answer !== 'ok' || authOf(nextPassword) !== authOf(typed)) clearFirstReads();
-      if (isSameOrigin(next) && (result.answer === 'ok' || result.answer === 'password')) setHostedByServer(true);
-      if (result.answer !== 'ok') {
-        if (result.answer === 'password') {
-          setAuthHint(next, true);
-          clearSessionToken(next);
-          clearLegacyCookies();
-        }
-        if (result.answer === 'password' && typed) report('form', next, typed, 'form');
-        stage('form', `refused: ${result.answer}${typed ? `, ${typed.length} characters` : ''}`);
-        message.textContent = result.answer !== 'password' ? problem(result.answer) : typed ? refused(next, typed) : say('rune.web.connect.needsPassword');
-        message.style.display = 'block';
-        offerOrigin(next);
-        (result.answer === 'password' ? field : url).focus();
-        return;
-      }
-      if (nextPassword) storeSessionToken(next, nextPassword);
-      setAuthHint(next, !!nextPassword);
-      connected = true;
-      activeForm = null;
-      form.remove();
-      delete document.documentElement.dataset.connect;
-      window.scrollTo(0, 0);
-      onConnect(next, nextPassword, signInKind(next, nextPassword), true);
+      dispatchConnect({ type: 'submitPassword', server: next, typed: rawField || null, reqId: ++connectSeq });
     };
   }
 
@@ -496,24 +527,18 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
     activeSession = srv ? { server: normalizeBase(srv), authHeader: authOf(tok) } : null;
   }
 
-  // Runtime 401/403 hook invoked by `opencode-kit` on confirmed auth refusals after `app.start()`.
-  // Clears only the matching rejected credential for the active page server and expires legacy
-  // cookies without waiting for manual sign-out, ignoring stale responses from other tokens.
+  // Runtime auth refusal hook invoked by `opencode-kit` on confirmed 401 (or /api/info-confirmed
+  // 403) refusals after `app.start()`. Uses compare-before-delete for the active page server only.
   window.opencodeAuthRejected = (rejectedBase, rejectedAuth) => {
     if (!activeSession) return;
     const target = normalizeBase(rejectedBase);
     if (!target || target !== activeSession.server) return;
     const expectedAuth = typeof rejectedAuth === 'string' ? rejectedAuth : '';
     if (expectedAuth !== activeSession.authHeader) return;
-    const sessTok = readSessionToken(target);
-    if (sessTok && authOf(sessTok) === expectedAuth) clearSessionToken(target);
-    const localTok = readLocalKept(target);
-    if (localTok && authOf(localTok) === expectedAuth) removeLocalKept(target);
-    clearLegacyCookies();
+    revokeRejectedCredential(target, expectedAuth);
     setAuthHint(target, true);
     document.querySelector('#stay')?.remove();
     activeSession = null;
-    if (credentials) navigator.credentials.preventSilentAccess().catch(() => {});
   };
 
   window.opencodeSignOut = async () => {

@@ -1,5 +1,5 @@
 // Pure URL/hash/pairing parsers, shared bounded response reader, `POST /auth/connect/:code`
-// redemption, and the explicit pairing state machine (`stepPairing`).
+// redemption, and the unified explicit connect/pairing state machine (`stepConnect`).
 
 /* bounded-response-reader */
 // When `scripts/web-page.mjs` runs, it injects `crates/ureq-web/src/body.js` above (`boundedBody`).
@@ -49,6 +49,9 @@ export const readBoundedBody = typeof boundedBody === 'function' ? boundedBody :
 const REDEEM_TIMEOUT_MS = 10000;
 const REDEEM_MAX_BYTES = 65536;
 const VALID_PAIR_CODE = /^[A-Za-z0-9_-]+$/;
+
+export const isRetryableHttpStatus = status => status === 408 || status === 429 || (status >= 500 && status < 600);
+export const isRetryableReason = reason => reason === 'unreachable' || reason === 'retryable';
 
 // `URL.parse` landed in Safari 18 / Chrome 126 / Firefox 126; guard with `new URL` so
 // pre-17.4 iOS Safari reaches the localized `needsJspi` error instead of throwing `TypeError`.
@@ -154,19 +157,25 @@ export function parsePairingInput(raw) {
   return null;
 }
 
-// Explicit pairing state machine shared by `#pair=<code>` boot links and `#connect` form entry.
-// States: `idle | redeeming | verifying | retryable | connected`.
-// Pure transition: returns `{ state, effects }` with zero I/O inside.
-export function stepPairing(state, event) {
+const isBusyState = state => (
+  state.kind === 'redeeming'
+  || state.kind === 'verifyingPair'
+  || state.kind === 'verifyingPassword'
+  || state.kind === 'connected'
+);
+
+// Unified explicit connect/pairing state machine shared by `#pair=<code>` boot links and `#connect`
+// form submissions (both pairing links/QR JSON and manual server URL + password entry).
+// States: `idle | redeeming | verifyingPair | verifyingPassword | retryablePair | connected`.
+// Guarantees at most one active attempt at a time and zero side effects inside the transition.
+export function stepConnect(state, event) {
   switch (event.type) {
     case 'submitLink': {
-      if (state.kind === 'redeeming' || state.kind === 'verifying' || state.kind === 'connected') {
-        return { state, effects: [] };
-      }
-      if (state.kind === 'retryable' && event.link.code === state.code) {
+      if (isBusyState(state)) return { state, effects: [] };
+      if (state.kind === 'retryablePair' && event.link.code === state.code) {
         return {
-          state: { kind: 'verifying', reqId: event.reqId, source: event.source, server: state.server, token: state.token, code: state.code },
-          effects: [{ type: 'verify', reqId: event.reqId, server: state.server, token: state.token }],
+          state: { kind: 'verifyingPair', reqId: event.reqId, source: event.source, server: state.server, token: state.token, code: state.code },
+          effects: [{ type: 'verifyPair', reqId: event.reqId, server: state.server, token: state.token }],
         };
       }
       const targetBase = event.link.urls[0] ?? '';
@@ -176,54 +185,55 @@ export function stepPairing(state, event) {
       };
     }
     case 'retryVerify': {
-      if (state.kind !== 'retryable') return { state, effects: [] };
+      if (state.kind !== 'retryablePair') return { state, effects: [] };
       return {
-        state: { kind: 'verifying', reqId: event.reqId, source: event.source, server: state.server, token: state.token, code: state.code },
-        effects: [{ type: 'verify', reqId: event.reqId, server: state.server, token: state.token }],
+        state: { kind: 'verifyingPair', reqId: event.reqId, source: event.source, server: state.server, token: state.token, code: state.code },
+        effects: [{ type: 'verifyPair', reqId: event.reqId, server: state.server, token: state.token }],
+      };
+    }
+    case 'submitPassword': {
+      if (isBusyState(state)) return { state, effects: [] };
+      return {
+        state: { kind: 'verifyingPassword', reqId: event.reqId, source: 'form', server: event.server, typed: event.typed },
+        effects: [{ type: 'verifyPassword', reqId: event.reqId, server: event.server, typed: event.typed }],
       };
     }
     case 'redeemSucceeded': {
       if (state.kind !== 'redeeming' || state.reqId !== event.reqId) return { state, effects: [] };
       return {
-        state: { kind: 'verifying', reqId: event.reqId, source: state.source, server: event.server, token: event.token, code: state.link.code },
+        state: { kind: 'verifyingPair', reqId: event.reqId, source: state.source, server: event.server, token: event.token, code: state.link.code },
         effects: [
           { type: 'storeToken', server: event.server, token: event.token },
-          { type: 'verify', reqId: event.reqId, server: event.server, token: event.token },
+          { type: 'verifyPair', reqId: event.reqId, server: event.server, token: event.token },
         ],
       };
     }
     case 'redeemFailed': {
       if (state.kind !== 'redeeming' || state.reqId !== event.reqId) return { state, effects: [] };
-      const effects = [];
-      if (event.reason === 'expired') effects.push({ type: 'clearTokens', server: state.targetBase });
-      effects.push({ type: 'showError', source: state.source, server: state.targetBase, reason: event.reason });
-      return { state: { kind: 'idle' }, effects };
-    }
-    case 'verifySucceeded': {
-      if (state.kind !== 'verifying' || state.reqId !== event.reqId) return { state, effects: [] };
+      // Redemption sent no existing stored token, so leave any stored sessions untouched.
       return {
-        state: { kind: 'connected', server: state.server, token: state.token },
-        effects: [{ type: 'connect', server: state.server, token: state.token }],
+        state: { kind: 'idle' },
+        effects: [{ type: 'showError', source: state.source, server: state.targetBase, reason: event.reason, isPairing: true }],
       };
     }
-    case 'verifyFailed': {
-      if (state.kind !== 'verifying' || state.reqId !== event.reqId) return { state, effects: [] };
-      if (event.reason === 'unreachable') {
+    case 'pairVerifySucceeded': {
+      if (state.kind !== 'verifyingPair' || state.reqId !== event.reqId) return { state, effects: [] };
+      return {
+        state: { kind: 'connected', server: state.server, token: state.token },
+        effects: [
+          { type: 'setAuthHint', server: state.server, required: true },
+          { type: 'connect', server: state.server, token: state.token },
+        ],
+      };
+    }
+    case 'pairVerifyFailed': {
+      if (state.kind !== 'verifyingPair' || state.reqId !== event.reqId) return { state, effects: [] };
+      if (isRetryableReason(event.reason)) {
         return {
-          state: { kind: 'retryable', source: state.source, server: state.server, token: state.token, code: state.code, reason: 'unreachable' },
+          state: { kind: 'retryablePair', source: state.source, server: state.server, token: state.token, code: state.code, reason: event.reason },
           effects: [
             { type: 'clearFirstReads' },
-            { type: 'showError', source: state.source, server: state.server, reason: 'unreachable', keepToken: true },
-          ],
-        };
-      }
-      if (event.reason === 'password') {
-        return {
-          state: { kind: 'idle' },
-          effects: [
-            { type: 'clearFirstReads' },
-            { type: 'forgetToken', server: state.server },
-            { type: 'showError', source: state.source, server: state.server, reason: 'password', token: state.token },
+            { type: 'showError', source: state.source, server: state.server, reason: event.reason, keepToken: true, isPairing: true },
           ],
         };
       }
@@ -231,10 +241,30 @@ export function stepPairing(state, event) {
         state: { kind: 'idle' },
         effects: [
           { type: 'clearFirstReads' },
-          { type: 'clearTokens', server: state.server },
-          { type: 'showError', source: state.source, server: state.server, reason: event.reason },
+          { type: 'revokeRejectedToken', server: state.server, rejectedAuth: authOf(state.token) },
+          { type: 'showError', source: state.source, server: state.server, reason: event.reason, token: state.token, isPairing: true },
         ],
       };
+    }
+    case 'passwordVerifySucceeded': {
+      if (state.kind !== 'verifyingPassword' || state.reqId !== event.reqId) return { state, effects: [] };
+      const effects = [];
+      if (authOf(event.token) !== authOf(state.typed)) effects.push({ type: 'clearFirstReads' });
+      if (event.token) effects.push({ type: 'storeToken', server: state.server, token: event.token });
+      effects.push({ type: 'setAuthHint', server: state.server, required: !!event.token });
+      effects.push({ type: 'connect', server: state.server, token: event.token });
+      return { state: { kind: 'connected', server: state.server, token: event.token }, effects };
+    }
+    case 'passwordVerifyFailed': {
+      if (state.kind !== 'verifyingPassword' || state.reqId !== event.reqId) return { state, effects: [] };
+      const effects = [{ type: 'clearFirstReads' }];
+      if (event.reason === 'password') {
+        effects.push({ type: 'setAuthHint', server: state.server, required: true });
+        effects.push({ type: 'revokeRejectedToken', server: state.server, rejectedAuth: authOf(state.typed) });
+        if (state.typed) effects.push({ type: 'reportRefused', server: state.server, typed: state.typed });
+      }
+      effects.push({ type: 'showError', source: 'form', server: state.server, reason: event.reason, token: state.typed, isPairing: false });
+      return { state: { kind: 'idle' }, effects };
     }
     case 'reset':
       return state.kind === 'connected' ? { state, effects: [] } : { state: { kind: 'idle' }, effects: [] };
@@ -261,8 +291,9 @@ export async function redeemPairingCode(base, code) {
       signal: controller.signal,
     });
     if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) return { kind: 'notServer' };
-    if (response.status === 401 || response.status === 403 || response.status === 410) return { kind: 'expired' };
-    if (response.status === 502 || response.status === 503 || response.status === 504) return { kind: 'unreachable' };
+    if (response.status === 401 || response.status === 410) return { kind: 'expired' };
+    if (response.status === 403) return { kind: 'forbidden' };
+    if (isRetryableHttpStatus(response.status)) return { kind: 'retryable' };
     if (!response.ok) return { kind: 'notServer' };
     const contentType = response.headers.get('content-type') ?? '';
     if (contentType && !/\bjson\b/i.test(contentType)) return { kind: 'notServer' };
@@ -282,16 +313,22 @@ export async function redeemPairingCode(base, code) {
 
 export async function redeemPairingLink(link) {
   let sawExpired = false;
+  let sawForbidden = false;
+  let sawRetryable = false;
   let sawInsecure = false;
   let sawNotServer = false;
   for (const base of link.urls) {
     const res = await redeemPairingCode(base, link.code);
     if (res.kind === 'ok') return res;
     if (res.kind === 'expired') { sawExpired = true; break; }
-    if (res.kind === 'insecure') sawInsecure = true;
+    if (res.kind === 'forbidden') sawForbidden = true;
+    else if (res.kind === 'retryable') sawRetryable = true;
+    else if (res.kind === 'insecure') sawInsecure = true;
     else if (res.kind === 'notServer') sawNotServer = true;
   }
   if (sawExpired) return { kind: 'expired' };
+  if (sawForbidden) return { kind: 'forbidden' };
+  if (sawRetryable) return { kind: 'retryable' };
   if (sawInsecure && !sawNotServer) return { kind: 'insecure' };
   if (sawNotServer) return { kind: 'notServer' };
   return { kind: 'unreachable' };
