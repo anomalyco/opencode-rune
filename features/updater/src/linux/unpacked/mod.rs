@@ -46,12 +46,7 @@ pub(super) const WM_CLASS: &str = if feed::STABLE { "ai.opencode.desktop" } else
 pub(super) const ICON_SIZES: &[u32] = &[16, 22, 24, 32, 48, 64, 128, 256, 512];
 pub(super) static INSTALL_SEQ: AtomicU64 = AtomicU64::new(1);
 
-const USER_DATA_SENTINELS: &[&str] = &[
-    "opencode.db",
-    "opencode.sqlite",
-    "opencode.sqlite-wal",
-    "storage",
-];
+
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct InstallReceipt {
@@ -106,9 +101,17 @@ fn has_control_chars(path: &Path) -> bool {
 }
 
 fn has_user_data_sentinels(dir: &Path) -> bool {
-    USER_DATA_SENTINELS
-        .iter()
-        .any(|name| fs::symlink_metadata(dir.join(name)).is_ok())
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        if s == "storage" || s.starts_with("opencode.sqlite") || s.starts_with("opencode.db") {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_forbidden_prefix(prefix: &Path) -> bool {
@@ -286,21 +289,61 @@ fn sync_regular_file(path: &Path, label: &str) -> Result<(), String> {
     f.sync_data().map_err(|e| format!("fdatasync failed for {label}: {e}"))
 }
 
-fn discover_source_share(exe: &Path) -> Option<PathBuf> {
+/// Returns `(share_dir, from_appdir)` for optional bundled CLI, icons, docs, and `.desktop`.
+fn discover_source_share(exe: &Path) -> Option<(PathBuf, bool)> {
     if let Some(appdir) = std::env::var_os("APPDIR").filter(|v| !v.is_empty()) {
         let cand = PathBuf::from(appdir).join("usr/share");
         if cand.is_dir() {
-            return Some(cand);
+            return Some((cand, true));
         }
     }
     let bin_dir = exe.parent()?;
     if bin_dir.file_name() == Some(OsStr::new("bin")) {
         let cand = bin_dir.parent()?.join("share");
         if cand.is_dir() {
-            return Some(cand);
+            return Some((cand, false));
         }
     }
     None
+}
+
+/// Copies a packaged `.desktop` into `<install_root>/share/applications/`, restoring
+/// `Exec=<slug> ` -> `Exec=/usr/bin/<slug> ` when bootstrapped from an AppImage (`package-linux.sh`
+/// rewrites `/usr/bin/$slug` to `$slug` inside AppDir) so the file stays byte-identical to
+/// `.tar.zst` for first-update `ocpatch-v1` delta verification.
+fn copy_packaged_desktop(
+    cloner: &LinuxCloner,
+    src: &Path,
+    dst: &Path,
+    from_appdir: bool,
+) -> Result<(), String> {
+    if !from_appdir {
+        let _ = copy_optional_file(cloner, src, dst, 0o644)?;
+        return Ok(());
+    }
+    let Ok(meta) = fs::symlink_metadata(src) else { return Ok(()) };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Ok(());
+    }
+    let raw = fs::read_to_string(src)
+        .map_err(|e| format!("could not read packaged desktop {}: {e}", src.display()))?;
+    let from_prefix = format!("Exec={PACKAGE} ");
+    let to_prefix = format!("Exec=/usr/bin/{PACKAGE} ");
+    let mut normalized = String::with_capacity(raw.len() + 16);
+    for seg in raw.split_inclusive('\n') {
+        if let Some(rest) = seg.strip_prefix(&from_prefix) {
+            normalized.push_str(&to_prefix);
+            normalized.push_str(rest);
+        } else {
+            normalized.push_str(seg);
+        }
+    }
+    let dst_parent = dst.parent().ok_or_else(|| "desktop file has no parent".to_owned())?;
+    let dst_name = dst
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "desktop file has invalid name".to_owned())?;
+    xdg::write_file_atomic(dst_parent, dst_name, normalized.as_bytes(), 0o644)
 }
 
 fn copy_optional_file(
@@ -410,7 +453,7 @@ pub fn install_linux(
             .copy_path_or_reflink(&exe_real, &dst_bin, Some(0o755))
             .map_err(|e| format!("could not copy executable into {}: {e}", dst_bin.display()))?;
 
-        if let Some(src_share) = discover_source_share(&exe_real) {
+        if let Some((src_share, from_appdir)) = discover_source_share(&exe_real) {
             let src_pkg = src_share.join(PACKAGE);
             let dst_pkg = stage_dir.join("share").join(PACKAGE);
             let _ = copy_optional_file(
@@ -432,7 +475,7 @@ pub fn install_linux(
                 0o644,
             )?;
             // Preserve packaged `.desktop` files byte-identical to `.tar.zst` so `ocpatch-v1`
-            // delta base verification succeeds on the very first update.
+            // delta base verification succeeds on the very first update (including AppImage installs).
             let src_apps = src_share.join("applications");
             if src_apps.is_dir()
                 && let Ok(entries) = fs::read_dir(&src_apps)
@@ -441,7 +484,7 @@ pub fn install_linux(
                 for entry in entries.flatten() {
                     let name = entry.file_name();
                     if name.to_string_lossy().ends_with(".desktop") {
-                        let _ = copy_optional_file(&cloner, &entry.path(), &dst_apps.join(name), 0o644)?;
+                        copy_packaged_desktop(&cloner, &entry.path(), &dst_apps.join(name), from_appdir)?;
                     }
                 }
             }

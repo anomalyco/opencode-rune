@@ -275,9 +275,13 @@ pub(super) fn remove_xdg_registration(prefix: &Path, receipt: &InstallReceipt) {
     }
 
     let icons_root = data_home.join("icons/hicolor");
+    let expected_icons: Vec<PathBuf> = ICON_SIZES
+        .iter()
+        .map(|size| icons_root.join(format!("{size}x{size}/apps/{PACKAGE}.png")))
+        .collect();
     for icon_str in &receipt.installed_icons {
         let icon = Path::new(icon_str);
-        if !icon.starts_with(&icons_root) {
+        if !expected_icons.iter().any(|allowed| allowed == icon) {
             continue;
         }
         if fs::symlink_metadata(icon)
@@ -349,12 +353,10 @@ pub(super) fn install_local_bin_symlink(prefix: &Path) -> Result<(), String> {
     let _bin_vdir = VerifiedDir::open_pinned(&bin_dir, bin_parent_id, uid)?;
 
     let link_path = bin_dir.join(PACKAGE);
-    let prefix_bin = prefix.join("bin");
+    let target = prefix.join("bin").join(PACKAGE);
     if let Ok(meta) = fs::symlink_metadata(&link_path) {
         let ours = meta.file_type().is_symlink()
-            && fs::read_link(&link_path)
-                .ok()
-                .is_some_and(|t| t.starts_with(&prefix_bin));
+            && fs::read_link(&link_path).ok().as_deref() == Some(target.as_path());
         if !ours {
             eprintln!(
                 "updater: refusing to overwrite unrelated file or symlink at {}; leaving it untouched",
@@ -363,7 +365,6 @@ pub(super) fn install_local_bin_symlink(prefix: &Path) -> Result<(), String> {
             return Ok(());
         }
     }
-    let target = prefix_bin.join(PACKAGE);
     let seq = INSTALL_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_link = bin_dir.join(format!(".{PACKAGE}.link-{}-{seq}", std::process::id()));
     fs::remove_file(&tmp_link).ok();
