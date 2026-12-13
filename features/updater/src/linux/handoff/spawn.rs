@@ -1,5 +1,5 @@
-//! Process, pipe, `pidfd_open`, and sibling-sweep primitives for the Linux `--apply-update`
-//! overlapped handoff supervisor.
+//! Process, pipe, `pidfd_open`, and positive-identity GUI sibling-sweep primitives for the Linux
+//! `--apply-update` overlapped handoff supervisor.
 
 #![allow(unsafe_code)]
 
@@ -23,9 +23,13 @@ pub(super) const READY_CHILD_FD: libc::c_int = 3;
 pub(super) const WAIT_CHILD_FD: libc::c_int = 4;
 pub(super) const CTRL_CHILD_FD: libc::c_int = 3;
 
+/// Parent control-pipe timeout: strictly exceeds supervisor worst-case pre-`'M'` budget
+/// (`8 s` FUSE + `15 s` extract-and-run retry = `23 s`).
+const PARENT_CTRL_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_STDERR_BYTES: usize = 4096;
 const REAP_GRACE: Duration = Duration::from_millis(200);
 const REAP_KILL_WAIT: Duration = Duration::from_secs(2);
+const PGID_WAIT_BUDGET: Duration = Duration::from_millis(500);
 const SIBLING_EXIT_TIMEOUT: Duration = Duration::from_millis(200);
 
 pub(super) fn create_pipe_cloexec(nonblock_read: bool) -> io::Result<(OwnedFd, OwnedFd)> {
@@ -88,6 +92,15 @@ pub(super) fn pid_gone(pid: u32) -> bool {
     rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
+fn pgid_gone(pgid: libc::pid_t) -> bool {
+    if pgid <= 0 {
+        return true;
+    }
+    // SAFETY: `kill(-pgid, 0)` only probes whether any member of the process group exists.
+    let rc = unsafe { libc::kill(-pgid, 0) };
+    rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
 /// Waits for `old_pid` to exit via `pidfd_open` + `poll(POLLIN)` (~15–50 µs wake), falling back
 /// to `2 ms` `kill(old_pid, 0)` polling on kernels `< 5.3` or restricted seccomp profiles.
 pub(super) fn wait_for_old_exit(old_pid: u32, timeout: Duration) -> bool {
@@ -129,17 +142,19 @@ fn wait_for_old_exit_poll(old_pid: u32, deadline: rune::time::Instant) -> bool {
     pid_gone(old_pid)
 }
 
+/// Owned handle to the spawned replacement child and its readiness/stderr read ends.
+/// Note: `wait_w` is NOT stored here — it lives exclusively in pre-`'G'` states of
+/// [`super::HandoffState`] so illegal post-`'G'` wake attempts cannot be represented.
 pub(super) struct SpawnedChild {
     pub(super) child: Child,
     pub(super) pidfd: Option<OwnedFd>,
     pub(super) ready_r: OwnedFd,
-    pub(super) wait_w: Option<OwnedFd>,
     pub(super) stderr_r: Option<OwnedFd>,
 }
 
 /// Spawns `dest` directly (zero `/bin/sh`) with `OPENCODE_UPDATE_READY_FD=3`,
 /// `OPENCODE_UPDATE_WAIT_FD=4`, `OPENCODE_UPDATE_WARMED=1`, `OPENCODE_UPDATE_STDERR_PIPE=1`,
-/// scrubbed env, and a new session (`setsid`) so the process group can be cleanly reaped on fault.
+/// scrubbed env, and a checked `setsid()` session. Returns `(SpawnedChild, wait_w)`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_child_overlapped(
     dest: &Path,
@@ -149,7 +164,7 @@ pub(super) fn spawn_child_overlapped(
     old_appdir: Option<&Path>,
     extract_and_run: bool,
     exec_tmpdir_parent: &Path,
-) -> Result<SpawnedChild, String> {
+) -> Result<(SpawnedChild, OwnedFd), String> {
     let (ready_r, ready_w) = create_pipe_cloexec(true).map_err(|e| format!("ready pipe failed: {e}"))?;
     let (wait_r, wait_w) = create_pipe_cloexec(false).map_err(|e| format!("wait pipe failed: {e}"))?;
     let (stderr_r, stderr_w) = create_pipe_cloexec(true).map_err(|e| format!("stderr pipe failed: {e}"))?;
@@ -183,7 +198,9 @@ pub(super) fn spawn_child_overlapped(
     // SAFETY: closure invokes only async-signal-safe POSIX calls (`setsid`, `dup2`, `sigprocmask`).
     unsafe {
         cmd.pre_exec(move || {
-            let _ = libc::setsid();
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
             if libc::dup2(ready_w_raw, READY_CHILD_FD) < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -207,7 +224,7 @@ pub(super) fn spawn_child_overlapped(
         PidfdOpen::Opened(fd) => Some(fd),
         _ => None,
     };
-    Ok(SpawnedChild { child, pidfd, ready_r, wait_w: Some(wait_w), stderr_r: Some(stderr_r) })
+    Ok((SpawnedChild { child, pidfd, ready_r, stderr_r: Some(stderr_r) }, wait_w))
 }
 
 /// Spawns restored `dest` after a post-`'G'` / pre-`'R'` rollback (normal detached launch).
@@ -338,12 +355,11 @@ fn format_with_stderr(prefix: String, stderr_buf: &[u8]) -> String {
     if trimmed.is_empty() { prefix } else { format!("{prefix}: {trimmed}") }
 }
 
-/// Sends the single-byte `'G'` wake token to the parked child and closes `wait_w`.
-pub(super) fn send_go(child: &mut SpawnedChild) -> Result<(), String> {
-    let Some(wait_w) = child.wait_w.take() else { return Err("wait pipe already closed".into()) };
+/// Consumes `wait_w`, writing the single-byte `'G'` wake token to the parked child.
+pub(super) fn send_go(wait_w: OwnedFd) -> Result<(), String> {
     let byte = *b"G";
     loop {
-        // SAFETY: `wait_w` is our open pipe write descriptor and `byte` is a 1-byte buffer.
+        // SAFETY: `wait_w` is our owned pipe write descriptor and `byte` is a 1-byte buffer.
         let n = unsafe { libc::write(wait_w.as_raw_fd(), byte.as_ptr().cast(), 1) };
         if n == 1 {
             return Ok(());
@@ -355,13 +371,18 @@ pub(super) fn send_go(child: &mut SpawnedChild) -> Result<(), String> {
     }
 }
 
-/// Closes `wait_w` without sending `'G'` (causing a parked child to call `_exit(0)` cleanly),
-/// then reaps or kills its process group.
-pub(super) fn abort_parked_child(child: &mut SpawnedChild) {
-    drop(child.wait_w.take());
+/// Drops `wait_w` without sending `'G'` (causing a parked child to call `_exit(0)` cleanly),
+/// then reaps or terminates its entire process group.
+pub(super) fn abort_parked_child(child: &mut SpawnedChild, wait_w: OwnedFd) {
+    drop(wait_w);
+    let pgid = child.child.id() as libc::pid_t;
     let deadline = rune::time::Instant::now() + REAP_GRACE;
+    let mut leader_reaped = false;
     while rune::time::Instant::now() < deadline {
-        if matches!(child.child.try_wait(), Ok(Some(_))) {
+        if !leader_reaped && child.child.try_wait().ok().flatten().is_some() {
+            leader_reaped = true;
+        }
+        if leader_reaped && pgid_gone(pgid) {
             return;
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -369,53 +390,91 @@ pub(super) fn abort_parked_child(child: &mut SpawnedChild) {
     let _ = reap_or_kill_child(&mut child.child, "aborted parked child");
 }
 
-/// Reaps an exited child or terminates its entire process group (`SIGTERM` -> `200 ms` -> `SIGKILL`
-/// + `waitpid`) so no helper or FUSE child can race a rollback swap.
+/// Reaps the process group leader and terminates any lingering descendants (`SIGTERM` -> `200 ms`
+/// -> `SIGKILL` + `waitpid` + bounded wait until `kill(-pgid, 0)` returns `ESRCH`).
 pub(super) fn reap_or_kill_child(child: &mut Child, prefix: &str) -> String {
-    if let Ok(Some(status)) = child.try_wait() {
-        return format!("{prefix} ({status})");
+    let pgid = child.id() as libc::pid_t;
+    let mut leader_status = child.try_wait().ok().flatten();
+    if leader_status.is_some() && pgid_gone(pgid) {
+        return match leader_status {
+            Some(st) => format!("{prefix} ({st})"),
+            None => prefix.to_owned(),
+        };
     }
-    let pid = child.id() as libc::pid_t;
-    if pid > 0 {
-        // SAFETY: `child` was spawned with `setsid()`, so `-pid` is its isolated process group.
-        unsafe { libc::kill(-pid, libc::SIGTERM) };
+    if pgid > 0 {
+        // SAFETY: `child` was spawned with `setsid()`, so `-pgid` is its isolated process group.
+        unsafe { libc::kill(-pgid, libc::SIGTERM) };
         let deadline = rune::time::Instant::now() + REAP_GRACE;
         while rune::time::Instant::now() < deadline {
-            if let Ok(Some(status)) = child.try_wait() {
-                return format!("{prefix} ({status})");
+            if leader_status.is_none() {
+                leader_status = child.try_wait().ok().flatten();
+            }
+            if leader_status.is_some() && pgid_gone(pgid) {
+                return match leader_status {
+                    Some(st) => format!("{prefix} ({st})"),
+                    None => prefix.to_owned(),
+                };
             }
             std::thread::sleep(Duration::from_millis(5));
         }
         // SAFETY: forceful kill of unresponsive replacement process group.
-        unsafe { libc::kill(-pid, libc::SIGKILL) };
-        let kill_deadline = rune::time::Instant::now() + REAP_KILL_WAIT;
-        while rune::time::Instant::now() < kill_deadline {
-            if child.child_wait_poll().is_some() {
-                break;
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        if leader_status.is_none() {
+            let kill_deadline = rune::time::Instant::now() + REAP_KILL_WAIT;
+            while rune::time::Instant::now() < kill_deadline {
+                if let Some(st) = child.try_wait().ok().flatten() {
+                    leader_status = Some(st);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
             }
+        }
+        let pg_deadline = rune::time::Instant::now() + PGID_WAIT_BUDGET;
+        while !pgid_gone(pgid) && rune::time::Instant::now() < pg_deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
-    prefix.to_owned()
-}
-
-trait ChildWaitExt {
-    fn child_wait_poll(&mut self) -> Option<std::process::ExitStatus>;
-}
-
-impl ChildWaitExt for Child {
-    fn child_wait_poll(&mut self) -> Option<std::process::ExitStatus> {
-        self.try_wait().ok().flatten()
+    match leader_status {
+        Some(st) => format!("{prefix} ({st})"),
+        None => prefix.to_owned(),
     }
 }
 
-/// Sweeps any stale same-UID GUI siblings carrying `APPIMAGE=<dest>` in `/proc/<pid>/environ`,
-/// strictly excluding `self`, `old_pid`, `child_pid`, `--apply-update`, and helper binaries
-/// (`opencode-cli`, `opencode-pty`, `opencode-browser-engine`, `opencode-office-engine`).
+fn is_positive_gui_exe(exe: &Path, canonical_dest: Option<&Path>) -> bool {
+    let raw = exe.to_string_lossy();
+    let clean = raw.strip_suffix(" (deleted)").unwrap_or(raw.as_ref());
+    let path = Path::new(clean);
+    let Some(base) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if matches!(
+        base,
+        "opencode-cli" | "opencode-pty" | "opencode-browser-engine" | "opencode-office-engine"
+    ) {
+        return false;
+    }
+    if canonical_dest.is_some_and(|d| d == path) {
+        return true;
+    }
+    if matches!(base, "opencode-desktop" | "opencode-rune") {
+        return true;
+    }
+    // Stable AppImage bundles its GUI binary at `<APPDIR>/usr/bin/opencode` inside `/tmp/.mount_*`
+    // or `.../appimage_extracted_*` — never match an unrelated user `opencode` CLI binary elsewhere.
+    base == "opencode"
+        && (clean.contains("/.mount_") || clean.contains("/appimage_extracted_"))
+        && clean.ends_with("/usr/bin/opencode")
+}
+
+/// Sweeps any stale same-UID desktop GUI siblings carrying `APPIMAGE=<dest>` in `/proc/<pid>/environ`,
+/// requiring positive GUI executable identification (`opencode-desktop`, `opencode-rune`, mounted
+/// `usr/bin/opencode`, or exact canonical `$APPIMAGE`) so user terminals, shells, tools, and
+/// `opencode-cli` inheriting `APPIMAGE` are never touched.
 pub(super) fn sweep_stale_siblings(old_pid: u32, child_pid: u32, dest: &Path) -> usize {
     let Ok(entries) = fs::read_dir("/proc") else { return 0 };
     let self_pid = std::process::id();
     let uid = dirfd::effective_uid();
+    let canonical_dest = dest.canonicalize().ok();
     let mut needle = Vec::with_capacity(9 + dest.as_os_str().as_bytes().len());
     needle.extend_from_slice(b"APPIMAGE=");
     needle.extend_from_slice(dest.as_os_str().as_bytes());
@@ -426,25 +485,22 @@ pub(super) fn sweep_stale_siblings(old_pid: u32, child_pid: u32, dest: &Path) ->
         if pid == 0 || pid == self_pid || pid == old_pid || pid == child_pid {
             continue;
         }
-        // Never touch any descendant inside the replacement's own session/process group
-        // (e.g. AppRun / opencode-desktop forked by type2-runtime under extract-and-run).
-        // SAFETY: `getsid`/`getpgid` are read-only process queries on `pid`.
-        if child_pid != 0
-            && unsafe {
+        if child_pid != 0 {
+            // SAFETY: `getsid`/`getpgid` are read-only process queries on `pid`.
+            let same_tree = unsafe {
                 libc::getsid(pid as libc::pid_t) == child_pid as libc::pid_t
                     || libc::getpgid(pid as libc::pid_t) == child_pid as libc::pid_t
+            };
+            if same_tree {
+                continue;
             }
-        {
-            continue;
         }
         let proc_dir = entry.path();
         if fs::metadata(&proc_dir).map_or(true, |m| m.uid() != uid) {
             continue;
         }
-        if let Ok(exe) = fs::read_link(proc_dir.join("exe"))
-            && let Some(base) = exe.file_name().and_then(|n| n.to_str())
-            && matches!(base, "opencode-cli" | "opencode" | "opencode-pty" | "opencode-browser-engine" | "opencode-office-engine")
-        {
+        let Ok(exe) = fs::read_link(proc_dir.join("exe")) else { continue };
+        if !is_positive_gui_exe(&exe, canonical_dest.as_deref()) {
             continue;
         }
         let Ok(env_bytes) = read_bounded(&proc_dir.join("environ"), 64 * 1024) else { continue };
@@ -465,7 +521,7 @@ pub(super) fn sweep_stale_siblings(old_pid: u32, child_pid: u32, dest: &Path) ->
         return 0;
     }
     for &pid in &targets {
-        // SAFETY: sending SIGTERM to same-UID stale GUI sibling of the swapped AppImage.
+        // SAFETY: sending SIGTERM to same-UID positively-identified stale GUI sibling.
         unsafe { libc::kill(pid, libc::SIGTERM) };
     }
     let deadline = rune::time::Instant::now() + SIBLING_EXIT_TIMEOUT;
@@ -485,13 +541,26 @@ fn read_bounded(path: &Path, cap: usize) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-pub(super) fn write_ctrl_main(ctrl_fd: RawFd) {
+/// Writes `'M'` to the parent control pipe; returns `Err` if the parent already closed the pipe.
+pub(super) fn write_ctrl_main(ctrl_fd: RawFd) -> Result<(), String> {
     if ctrl_fd < 3 {
-        return;
+        return Err("missing parent control pipe fd".into());
     }
     let b = *b"M";
-    // SAFETY: `ctrl_fd` is the parent control pipe write end passed via `--ctrl-fd`.
-    unsafe { let _ = libc::write(ctrl_fd, b.as_ptr().cast(), 1); }
+    loop {
+        // SAFETY: `ctrl_fd` is the parent control pipe write end passed via `--ctrl-fd`.
+        let n = unsafe { libc::write(ctrl_fd, b.as_ptr().cast(), 1) };
+        if n == 1 {
+            return Ok(());
+        }
+        if n < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(format!(
+            "parent control pipe closed before 'M' handover: {}",
+            io::Error::last_os_error()
+        ));
+    }
 }
 
 pub(super) fn write_ctrl_error(ctrl_fd: RawFd, msg: &str) {
@@ -517,7 +586,8 @@ pub(super) fn write_ctrl_error(ctrl_fd: RawFd, msg: &str) {
 
 /// Spawns `/proc/self/exe --apply-update ...` detached (zero double FUSE mount) and, when
 /// `relaunch` is true, waits on the control pipe for `'M'` (new child booted and parked) or `'E'`
-/// (supervisor already rolled back in ~20 µs with zero blackout).
+/// (supervisor already rolled back with zero blackout), reaping the supervisor on error/timeout
+/// so zero zombie processes remain in the running app.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_supervisor(
     dest: &Path,
@@ -572,19 +642,41 @@ pub fn spawn_supervisor(
     // SAFETY: closure invokes only async-signal-safe POSIX calls (`setsid`, `dup2`).
     unsafe {
         cmd.pre_exec(move || {
-            let _ = libc::setsid();
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
             if let Some(raw) = ctrl_w_raw && libc::dup2(raw, CTRL_CHILD_FD) < 0 {
                 return Err(io::Error::last_os_error());
             }
             Ok(())
         });
     }
-    cmd.spawn().map_err(|e| format!("could not start the update supervisor: {e}"))?;
+    let mut supervisor = cmd
+        .spawn()
+        .map_err(|e| format!("could not start the update supervisor: {e}"))?;
 
     let Some((ctrl_r, ctrl_w)) = ctrl_pipe else { return Ok(()) };
     drop(ctrl_w);
-    let timeout = if extract_and_run { Duration::from_secs(25) } else { Duration::from_secs(15) };
-    wait_for_ctrl_reply(ctrl_r, timeout)
+    match wait_for_ctrl_reply(ctrl_r, PARENT_CTRL_TIMEOUT) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            reap_supervisor_after_failure(&mut supervisor);
+            Err(err)
+        }
+    }
+}
+
+/// Reaps the supervisor child after a pre-`'M'` error or timeout so the running app never leaks a
+/// zombie supervisor process.
+fn reap_supervisor_after_failure(supervisor: &mut Child) {
+    let deadline = rune::time::Instant::now() + REAP_KILL_WAIT;
+    while rune::time::Instant::now() < deadline {
+        if supervisor.try_wait().ok().flatten().is_some() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = reap_or_kill_child(supervisor, "reap timed-out supervisor");
 }
 
 fn wait_for_ctrl_reply(ctrl_r: OwnedFd, timeout: Duration) -> Result<(), String> {

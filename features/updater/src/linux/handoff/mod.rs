@@ -2,26 +2,30 @@
 //!
 //! Spawned from `/proc/self/exe` (already-mounted ELF in warm page cache -> ~1.2 ms startup,
 //! zero double FUSE mount) and intercepted at the top of `run_native()` before storage,
-//! `single_instance`, or Wayland/X11 init. Driven by an explicit [`HandoffState`] machine:
+//! `single_instance`, or Wayland/X11 init. Driven by an explicit [`HandoffState`] machine where
+//! `wait_w` (`OPENCODE_UPDATE_WAIT_FD` write end) exists strictly in pre-`'G'` states:
 //!
 //! - **Relaunch (`--relaunch`):**
 //!   1. Prewarms the staged AppImage head (`32 MiB`) + profile SQLite/WAL/handoff/`launch-pages.bin`
 //!      via `POSIX_FADV_WILLNEED` and atomically exchanges `ready_dir/<payload>` with `dest` via
-//!      `renameat2(RENAME_EXCHANGE)` (or `linkat`+`renameat` / 3-step sibling `renameat` fallback)
-//!      while the old window stays live.
+//!      `renameat2(RENAME_EXCHANGE)` (or zero-window `linkat`+`renameat` / copy-backup+`renameat`
+//!      fallback) while the old window stays live.
 //!   2. Directly spawns `dest` (zero `/bin/sh`) with `OPENCODE_UPDATE_READY_FD=3`,
 //!      `OPENCODE_UPDATE_WAIT_FD=4`, `OPENCODE_UPDATE_WARMED=1`, scrubbed env, and pre-`'M'`
 //!      `stderr` capture.
-//!   3. Waits for `'M'` (`10 s` FUSE / `20 s` extract-and-run). On any failure before `'M'`, reaps
-//!      the child, reverses `RENAME_EXCHANGE` in ~20 µs, writes `'E' + reason` to `--ctrl-fd`, and
-//!      exits `1` — the old window never closed (0 ms blackout).
-//!   4. On `'M'`, writes `'M'` to `--ctrl-fd` so the old app exits via `fast_exit`, waits on
-//!      `pidfd_open(old_pid)` (~15–50 µs wake, `30 s` deadline), sweeps any stale GUI siblings
-//!      (never touching `opencode-cli`), and writes `'G'` to wake the parked child.
+//!   3. Waits for `'M'` (`8 s` FUSE / `15 s` extract-and-run; `23 s` worst case < `30 s` parent
+//!      timeout). On any failure before `'M'`, reaps the child process group, reverses the swap
+//!      with zero blackout, clears stale `staged-linux.json` + `ready_dir`, writes `'E' + reason`
+//!      to `--ctrl-fd`, and exits `1`.
+//!   4. On `'M'`, writes `'M'` to `--ctrl-fd` (checked: if parent closed the pipe, aborts the
+//!      parked child, rolls back, cleans receipts, and exits `1`), waits on `pidfd_open(old_pid)`
+//!      (`30 s` deadline), sweeps positively-identified stale GUI siblings, and consumes `wait_w`
+//!      to write `'G'`.
 //!   5. Polls up to `5 s` for Frame 1 (`'R'`). On `'R'`, writes `installed-linux.json`, clears
 //!      `staged-linux.json` + `apply-error.json`, removes `ready_dir`, writes `apply-timing.json`,
-//!      and exits `0`. On crash/hang before `'R'`, reaps child, reverses swap, writes
-//!      `apply-error.json`, and relaunches the restored previous AppImage.
+//!      and exits `0`. On crash/hang before `'R'`, reaps child process group, reverses swap,
+//!      clears stale `staged-linux.json` + `ready_dir`, writes `apply-error.json`, and relaunches
+//!      the restored previous AppImage.
 //! - **Install-on-quit (no `--relaunch`):** waits on `pidfd_open(old_pid)`, performs O(1) swap,
 //!   writes `installed-linux.json`, removes `ready_dir`, writes `apply-timing.json`, and exits `0`.
 
@@ -30,7 +34,7 @@
 use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io::Write as _;
-use std::os::fd::RawFd;
+use std::os::fd::{OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -45,8 +49,8 @@ use self::spawn::SpawnedChild;
 use self::swap::SwapRecord;
 
 const EXIT_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
-const MAIN_TIMEOUT_FUSE: Duration = Duration::from_secs(10);
-const MAIN_TIMEOUT_EXTRACT: Duration = Duration::from_secs(20);
+const MAIN_TIMEOUT_FUSE: Duration = Duration::from_secs(8);
+const MAIN_TIMEOUT_EXTRACT: Duration = Duration::from_secs(15);
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Intercepts `opencode-desktop --apply-update …` before storage/display initialization and exits
@@ -205,12 +209,13 @@ impl Timing {
 }
 
 /// Explicit state machine for the Linux `--apply-update` handoff supervisor.
-/// Each variant carries strictly the resources valid in that phase.
+/// Each variant carries strictly the linear resources valid in that phase (`wait_w` exists only in
+/// pre-`'G'` states and is consumed when transitioning to `WaitingFirstFrame`).
 enum HandoffState {
     Init,
     WaitingQuitOnlyExit,
-    WaitingChildMain { swap: SwapRecord, child: SpawnedChild, tried_extract: bool },
-    WaitingOldExit { swap: SwapRecord, child: SpawnedChild },
+    WaitingChildMain { swap: SwapRecord, child: SpawnedChild, wait_w: OwnedFd, tried_extract: bool },
+    WaitingOldExit { swap: SwapRecord, child: SpawnedChild, wait_w: OwnedFd },
     WaitingFirstFrame { swap: SwapRecord, child: SpawnedChild },
     Done,
     Failed,
@@ -222,10 +227,11 @@ enum HandoffEvent {
     QuitOnlyOldTimeout,
     QuitOnlySwapped(SwapRecord),
     QuitOnlySwapFailed(String),
-    SwappedAndSpawned { swap: SwapRecord, child: SpawnedChild, tried_extract: bool },
+    SwappedAndSpawned { swap: SwapRecord, child: SpawnedChild, wait_w: OwnedFd, tried_extract: bool },
     SwapOrSpawnFailed { swap: Option<SwapRecord>, reason: String },
     ChildEnteredMain,
     ChildFailedBeforeMain(String),
+    CtrlMainFailed(String),
     OldPidExited,
     OldPidTimeout,
     GoSent,
@@ -238,20 +244,21 @@ enum HandoffEffect {
     WaitOldExitForQuitOnly,
     PerformQuitOnlySwap,
     PrewarmSwapAndSpawn,
-    RetrySpawnWithExtract { swap: SwapRecord, failed_child: SpawnedChild, reason: String },
+    RetrySpawnWithExtract { swap: SwapRecord, failed_child: SpawnedChild, wait_w: OwnedFd, reason: String },
     WaitChildMain { tried_extract: bool },
     NotifyParentMainAndWaitOldExit,
-    SweepSiblingsAndSendGo,
+    SweepSiblingsAndSendGo { wait_w: OwnedFd },
     WaitChildFirstFrame,
     FinalizeSuccess { swap: Option<SwapRecord> },
     AbortAndRollbackBeforeMain {
         swap: Option<SwapRecord>,
-        child: Option<SpawnedChild>,
+        child: Option<(SpawnedChild, OwnedFd)>,
         reason: String,
     },
     AbortParkedChildAndRollback {
         swap: SwapRecord,
         child: SpawnedChild,
+        wait_w: OwnedFd,
         reason: String,
     },
     RollbackAndRelaunchOld {
@@ -281,10 +288,7 @@ fn step(state: &mut HandoffState, event: HandoffEvent) -> HandoffEffect {
         (HandoffState::WaitingQuitOnlyExit, HandoffEvent::QuitOnlyOldTimeout) => {
             *state = HandoffState::Failed;
             HandoffEffect::FailQuitOnly {
-                reason: format!(
-                    "previous process did not exit within {}s",
-                    EXIT_WAIT_TIMEOUT.as_secs()
-                ),
+                reason: format!("previous process did not exit within {}s", EXIT_WAIT_TIMEOUT.as_secs()),
             }
         }
         (HandoffState::WaitingQuitOnlyExit, HandoffEvent::QuitOnlySwapped(swap)) => {
@@ -295,66 +299,59 @@ fn step(state: &mut HandoffState, event: HandoffEvent) -> HandoffEffect {
             *state = HandoffState::Failed;
             HandoffEffect::FailQuitOnly { reason }
         }
-        (HandoffState::Init, HandoffEvent::SwappedAndSpawned { swap, child, tried_extract }) => {
-            *state = HandoffState::WaitingChildMain { swap, child, tried_extract };
+        (HandoffState::Init, HandoffEvent::SwappedAndSpawned { swap, child, wait_w, tried_extract }) => {
+            *state = HandoffState::WaitingChildMain { swap, child, wait_w, tried_extract };
             HandoffEffect::WaitChildMain { tried_extract }
         }
         (HandoffState::Init, HandoffEvent::SwapOrSpawnFailed { swap, reason }) => {
             *state = HandoffState::Failed;
             HandoffEffect::AbortAndRollbackBeforeMain { swap, child: None, reason }
         }
-        (
-            HandoffState::WaitingChildMain { swap, child, .. },
-            HandoffEvent::ChildEnteredMain,
-        ) => {
-            *state = HandoffState::WaitingOldExit { swap, child };
+        (HandoffState::WaitingChildMain { swap, child, wait_w, .. }, HandoffEvent::ChildEnteredMain) => {
+            *state = HandoffState::WaitingOldExit { swap, child, wait_w };
             HandoffEffect::NotifyParentMainAndWaitOldExit
         }
         (
-            HandoffState::WaitingChildMain { swap, child, tried_extract },
+            HandoffState::WaitingChildMain { swap, child, wait_w, tried_extract },
             HandoffEvent::ChildFailedBeforeMain(reason),
         ) => {
             if !tried_extract
                 && (reason.contains("fusermount") || reason.contains("Cannot mount AppImage"))
             {
                 *state = HandoffState::Init;
-                HandoffEffect::RetrySpawnWithExtract { swap, failed_child: child, reason }
+                HandoffEffect::RetrySpawnWithExtract { swap, failed_child: child, wait_w, reason }
             } else {
                 *state = HandoffState::Failed;
                 HandoffEffect::AbortAndRollbackBeforeMain {
                     swap: Some(swap),
-                    child: Some(child),
+                    child: Some((child, wait_w)),
                     reason,
                 }
             }
         }
-        (HandoffState::WaitingOldExit { swap, child }, HandoffEvent::OldPidExited) => {
+        (HandoffState::WaitingOldExit { swap, child, wait_w }, HandoffEvent::OldPidExited) => {
             *state = HandoffState::WaitingFirstFrame { swap, child };
-            HandoffEffect::SweepSiblingsAndSendGo
+            HandoffEffect::SweepSiblingsAndSendGo { wait_w }
         }
-        (HandoffState::WaitingOldExit { swap, child }, HandoffEvent::OldPidTimeout) => {
+        (HandoffState::WaitingOldExit { swap, child, wait_w }, HandoffEvent::CtrlMainFailed(reason)) => {
+            *state = HandoffState::Failed;
+            HandoffEffect::AbortParkedChildAndRollback { swap, child, wait_w, reason }
+        }
+        (HandoffState::WaitingOldExit { swap, child, wait_w }, HandoffEvent::OldPidTimeout) => {
             *state = HandoffState::Failed;
             HandoffEffect::AbortParkedChildAndRollback {
                 swap,
                 child,
-                reason: format!(
-                    "previous process did not exit within {}s",
-                    EXIT_WAIT_TIMEOUT.as_secs()
-                ),
+                wait_w,
+                reason: format!("previous process did not exit within {}s", EXIT_WAIT_TIMEOUT.as_secs()),
             }
         }
         (HandoffState::WaitingFirstFrame { swap, child }, HandoffEvent::GoSent) => {
             *state = HandoffState::WaitingFirstFrame { swap, child };
             HandoffEffect::WaitChildFirstFrame
         }
-        (
-            HandoffState::WaitingFirstFrame { swap, child },
-            HandoffEvent::SendGoFailed(reason),
-        )
-        | (
-            HandoffState::WaitingFirstFrame { swap, child },
-            HandoffEvent::ChildFailedBeforeFrame(reason),
-        ) => {
+        (HandoffState::WaitingFirstFrame { swap, child }, HandoffEvent::SendGoFailed(reason))
+        | (HandoffState::WaitingFirstFrame { swap, child }, HandoffEvent::ChildFailedBeforeFrame(reason)) => {
             *state = HandoffState::Failed;
             HandoffEffect::RollbackAndRelaunchOld { swap, child, reason }
         }
@@ -369,6 +366,13 @@ fn step(state: &mut HandoffState, event: HandoffEvent) -> HandoffEffect {
     }
 }
 
+/// Clears `staged-linux.json` and deletes `ready_dir` strictly after any displaced previous binary
+/// has been restored (or if no swap occurred), preventing stranded receipts/directories on rollback.
+fn retire_failed_stage(a: &Args) {
+    receipt::clear_staged_receipt(&a.updates);
+    std::fs::remove_dir_all(&a.ready_dir).ok();
+}
+
 fn run(data_dir: Option<PathBuf>) -> i32 {
     let Some(a) = parse() else { return 2 };
     // Ignore SIGPIPE so closed control/wait pipes return EPIPE cleanly instead of terminating.
@@ -378,13 +382,7 @@ fn run(data_dir: Option<PathBuf>) -> i32 {
     let mut timing = Timing::new(&a);
     timing.log(&format!(
         "installing {} from {}/{} into {} (wait pid {}, relaunch={}, extract_and_run={})",
-        a.version,
-        a.ready_dir.display(),
-        a.staged_name,
-        a.dest.display(),
-        a.wait,
-        a.relaunch,
-        a.extract_and_run
+        a.version, a.ready_dir.display(), a.staged_name, a.dest.display(), a.wait, a.relaunch, a.extract_and_run
     ));
 
     let old_appdir = std::env::var_os("APPDIR").map(PathBuf::from);
@@ -396,11 +394,7 @@ fn run(data_dir: Option<PathBuf>) -> i32 {
         size: a.staged_size,
         ctime_nsec: a.staged_ctime,
     };
-    let exec_tmpdir_parent = a
-        .ready_dir
-        .parent()
-        .unwrap_or(a.updates.as_path())
-        .to_path_buf();
+    let exec_tmpdir_parent = a.ready_dir.parent().unwrap_or(a.updates.as_path()).to_path_buf();
 
     let mut state = HandoffState::Init;
     let mut effect = step(&mut state, HandoffEvent::Start { relaunch: a.relaunch });
@@ -419,15 +413,8 @@ fn run(data_dir: Option<PathBuf>) -> i32 {
             }
             HandoffEffect::PerformQuitOnlySwap => {
                 match swap::prewarm_and_swap(
-                    &a.dest,
-                    &a.ready_dir,
-                    &a.staged_name,
-                    expected_parent,
-                    expected_meta,
-                    &a.sha256,
-                    data_dir.as_deref(),
-                    &a.updates,
-                    false,
+                    &a.dest, &a.ready_dir, &a.staged_name, expected_parent, expected_meta,
+                    &a.sha256, data_dir.as_deref(), &a.updates, false,
                 ) {
                     Ok(swap) => {
                         timing.swapped_via = Some(swap.method);
@@ -440,33 +427,21 @@ fn run(data_dir: Option<PathBuf>) -> i32 {
             }
             HandoffEffect::PrewarmSwapAndSpawn => {
                 match swap::prewarm_and_swap(
-                    &a.dest,
-                    &a.ready_dir,
-                    &a.staged_name,
-                    expected_parent,
-                    expected_meta,
-                    &a.sha256,
-                    data_dir.as_deref(),
-                    &a.updates,
-                    true,
+                    &a.dest, &a.ready_dir, &a.staged_name, expected_parent, expected_meta,
+                    &a.sha256, data_dir.as_deref(), &a.updates, true,
                 ) {
                     Ok(swap) => {
                         timing.swapped_via = Some(swap.method);
                         timing.mark("helper.swapped");
                         timing.log(&format!("prewarmed + swapped {} via {}", a.version, swap.method));
                         match spawn::spawn_child_overlapped(
-                            &a.dest,
-                            &clean_args,
-                            a.wait,
-                            &a.cwd,
-                            old_appdir.as_deref(),
-                            a.extract_and_run,
-                            &exec_tmpdir_parent,
+                            &a.dest, &clean_args, a.wait, &a.cwd, old_appdir.as_deref(),
+                            a.extract_and_run, &exec_tmpdir_parent,
                         ) {
-                            Ok(child) => {
+                            Ok((child, wait_w)) => {
                                 timing.mark("helper.spawned");
                                 timing.log(&format!("spawned replacement pid {}", child.child.id()));
-                                HandoffEvent::SwappedAndSpawned { swap, child, tried_extract: a.extract_and_run }
+                                HandoffEvent::SwappedAndSpawned { swap, child, wait_w, tried_extract: a.extract_and_run }
                             }
                             Err(reason) => HandoffEvent::SwapOrSpawnFailed { swap: Some(swap), reason },
                         }
@@ -474,23 +449,19 @@ fn run(data_dir: Option<PathBuf>) -> i32 {
                     Err(reason) => HandoffEvent::SwapOrSpawnFailed { swap: None, reason },
                 }
             }
-            HandoffEffect::RetrySpawnWithExtract { swap, mut failed_child, reason } => {
+            HandoffEffect::RetrySpawnWithExtract { swap, mut failed_child, wait_w, reason } => {
                 timing.log(&format!("FUSE pre-'M' launch failed ({reason}); retrying with APPIMAGE_EXTRACT_AND_RUN=1"));
+                drop(wait_w);
                 spawn::reap_or_kill_child(&mut failed_child.child, "fuse pre-'M' retry");
                 stderr_buf.clear();
                 match spawn::spawn_child_overlapped(
-                    &a.dest,
-                    &clean_args,
-                    a.wait,
-                    &a.cwd,
-                    old_appdir.as_deref(),
-                    true,
-                    &exec_tmpdir_parent,
+                    &a.dest, &clean_args, a.wait, &a.cwd, old_appdir.as_deref(),
+                    true, &exec_tmpdir_parent,
                 ) {
-                    Ok(child) => {
+                    Ok((child, wait_w)) => {
                         timing.mark("helper.spawned_extract_retry");
                         timing.log(&format!("re-spawned replacement pid {} (extract-and-run)", child.child.id()));
-                        HandoffEvent::SwappedAndSpawned { swap, child, tried_extract: true }
+                        HandoffEvent::SwappedAndSpawned { swap, child, wait_w, tried_extract: true }
                     }
                     Err(reason) => HandoffEvent::SwapOrSpawnFailed { swap: Some(swap), reason },
                 }
@@ -508,23 +479,27 @@ fn run(data_dir: Option<PathBuf>) -> i32 {
                 }
             }
             HandoffEffect::NotifyParentMainAndWaitOldExit => {
-                spawn::write_ctrl_main(a.ctrl_fd);
-                timing.mark("helper.ctrl_main_sent");
-                if spawn::wait_for_old_exit(a.wait, EXIT_WAIT_TIMEOUT) {
-                    timing.mark("helper.old_exited");
-                    timing.log(&format!("process {} exited", a.wait));
-                    HandoffEvent::OldPidExited
+                if let Err(reason) = spawn::write_ctrl_main(a.ctrl_fd) {
+                    timing.log(&format!("failed sending 'M' to parent ({reason}); aborting handover"));
+                    HandoffEvent::CtrlMainFailed(reason)
                 } else {
-                    HandoffEvent::OldPidTimeout
+                    timing.mark("helper.ctrl_main_sent");
+                    if spawn::wait_for_old_exit(a.wait, EXIT_WAIT_TIMEOUT) {
+                        timing.mark("helper.old_exited");
+                        timing.log(&format!("process {} exited", a.wait));
+                        HandoffEvent::OldPidExited
+                    } else {
+                        HandoffEvent::OldPidTimeout
+                    }
                 }
             }
-            HandoffEffect::SweepSiblingsAndSendGo => {
+            HandoffEffect::SweepSiblingsAndSendGo { wait_w } => {
                 let HandoffState::WaitingFirstFrame { child, .. } = &mut state else { return 1 };
                 let killed = spawn::sweep_stale_siblings(a.wait, child.child.id(), &a.dest);
                 if killed > 0 {
                     timing.log(&format!("terminated {killed} stale GUI sibling(s)"));
                 }
-                match spawn::send_go(child) {
+                match spawn::send_go(wait_w) {
                     Ok(()) => {
                         timing.mark("helper.go_sent");
                         timing.log("sent 'G' wake token to parked replacement");
@@ -558,31 +533,43 @@ fn run(data_dir: Option<PathBuf>) -> i32 {
                 timing.flush_json(true, None);
                 return 0;
             }
-            HandoffEffect::AbortAndRollbackBeforeMain { swap, mut child, reason } => {
+            HandoffEffect::AbortAndRollbackBeforeMain { swap, child, reason } => {
                 timing.log(&format!("pre-'M' failure ({reason}); rolling back with zero blackout"));
-                if let Some(ref mut c) = child {
+                if let Some((mut c, wait_w)) = child {
+                    drop(wait_w);
                     spawn::reap_or_kill_child(&mut c.child, "pre-'M' abort");
                 }
-                if let Some(swap) = swap {
-                    if let Err(rb_err) = swap.rollback() {
-                        timing.log(&format!("rollback failed: {rb_err}"));
-                    } else {
-                        timing.mark("helper.rolled_back");
-                        timing.log("atomic rollback complete; previous build untouched");
-                    }
+                let restored = match swap {
+                    Some(swap) => match swap.rollback() {
+                        Ok(()) => {
+                            timing.mark("helper.rolled_back");
+                            timing.log("atomic rollback complete; previous build untouched");
+                            true
+                        }
+                        Err(rb_err) => {
+                            timing.log(&format!("rollback failed: {rb_err}"));
+                            false
+                        }
+                    },
+                    None => true,
+                };
+                if restored {
+                    retire_failed_stage(&a);
                 }
                 receipt::record_apply_failure(&a.updates, &a.version, &reason);
                 spawn::write_ctrl_error(a.ctrl_fd, &reason);
                 timing.flush_json(false, Some(&reason));
                 return 1;
             }
-            HandoffEffect::AbortParkedChildAndRollback { swap, mut child, reason } => {
-                timing.log(&format!("old_pid wait failed ({reason}); aborting parked child & rolling back"));
-                spawn::abort_parked_child(&mut child);
-                if let Err(rb_err) = swap.rollback() {
-                    timing.log(&format!("rollback failed: {rb_err}"));
-                } else {
-                    timing.mark("helper.rolled_back");
+            HandoffEffect::AbortParkedChildAndRollback { swap, mut child, wait_w, reason } => {
+                timing.log(&format!("handover aborted ({reason}); stopping parked child & rolling back"));
+                spawn::abort_parked_child(&mut child, wait_w);
+                match swap.rollback() {
+                    Ok(()) => {
+                        timing.mark("helper.rolled_back");
+                        retire_failed_stage(&a);
+                    }
+                    Err(rb_err) => timing.log(&format!("rollback failed: {rb_err}")),
                 }
                 receipt::record_apply_failure(&a.updates, &a.version, &reason);
                 timing.flush_json(false, Some(&reason));
@@ -592,21 +579,19 @@ fn run(data_dir: Option<PathBuf>) -> i32 {
                 timing.log(&format!("post-'G'/pre-'R' failure ({reason}); rolling back & relaunching previous build"));
                 spawn::reap_or_kill_child(&mut child.child, "pre-'R' abort");
                 receipt::record_apply_failure(&a.updates, &a.version, &reason);
-                if let Err(rb_err) = swap.rollback() {
-                    timing.log(&format!("rollback failed: {rb_err}"));
-                } else {
-                    timing.mark("helper.rolled_back");
-                    match spawn::spawn_restored_detached(
-                        &a.dest,
-                        &clean_args,
-                        &a.cwd,
-                        old_appdir.as_deref(),
-                        a.extract_and_run,
-                        &exec_tmpdir_parent,
-                    ) {
-                        Ok(pid) => timing.log(&format!("relaunched restored previous build (pid {pid})")),
-                        Err(e) => timing.log(&format!("failed to relaunch restored build: {e}")),
+                match swap.rollback() {
+                    Ok(()) => {
+                        timing.mark("helper.rolled_back");
+                        retire_failed_stage(&a);
+                        match spawn::spawn_restored_detached(
+                            &a.dest, &clean_args, &a.cwd, old_appdir.as_deref(),
+                            a.extract_and_run, &exec_tmpdir_parent,
+                        ) {
+                            Ok(pid) => timing.log(&format!("relaunched restored previous build (pid {pid})")),
+                            Err(e) => timing.log(&format!("failed to relaunch restored build: {e}")),
+                        }
                     }
+                    Err(rb_err) => timing.log(&format!("rollback failed: {rb_err}")),
                 }
                 timing.flush_json(false, Some(&reason));
                 return 1;

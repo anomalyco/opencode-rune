@@ -1,17 +1,18 @@
 //! Writable Linux AppImage verification helpers: writability probe, fast ELF64 + SquashFS `hsqs`
 //! binary pre-validation, FUSE-first `--version` verification with `noexec`-safe private
-//! `extract-tmp` fallback, `sync_file_range` streaming writeback, and mode sanitization.
+//! `extract-tmp` fallback, bounded non-blocking pipe drain, `sync_file_range` writeback, and mode
+//! sanitization.
 
 #![allow(unsafe_code)]
 
 use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
-use std::io::{Read as _, Seek as _, SeekFrom};
-use std::os::fd::AsRawFd as _;
+use std::io::{self, Read as _, Seek as _, SeekFrom};
+use std::os::fd::{AsRawFd as _, RawFd};
 use std::os::unix::fs::{DirBuilderExt as _, FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -22,7 +23,9 @@ static PROBE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const FUSE_VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
 const EXTRACT_VERIFY_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_VERIFY_OUTPUT: u64 = 4096;
+const POST_EXIT_DRAIN_WINDOW: Duration = Duration::from_millis(50);
+const PGID_WAIT_BUDGET: Duration = Duration::from_millis(500);
+const MAX_VERIFY_OUTPUT: usize = 64 * 1024;
 
 /// Strips setuid/setgid/sticky and group/world write bits, preserving safe read/exec bits with
 /// owner `rwx` (`0700..=0755`).
@@ -143,7 +146,6 @@ pub fn validate_appimage_header(path: &Path) -> Result<(), String> {
             if f.seek(SeekFrom::Start(off)).is_ok() && f.read_exact(&mut sh).is_ok() {
                 let sh_type = u32::from_le_bytes([sh[4], sh[5], sh[6], sh[7]]);
                 if sh_type != 8 {
-                    // Skip SHT_NOBITS
                     let sh_offset = read_u64(&sh[24..32]);
                     let sh_size = read_u64(&sh[32..40]);
                     max_end = max_end.max(sh_offset.saturating_add(sh_size));
@@ -176,9 +178,7 @@ pub fn has_usable_fuse() -> bool {
         return false;
     }
     let rdev = meta.rdev();
-    let major = libc::major(rdev);
-    let minor = libc::minor(rdev);
-    major == 10 && minor == 229
+    libc::major(rdev) == 10 && libc::minor(rdev) == 229
 }
 
 struct RemoveDirGuard(PathBuf);
@@ -193,6 +193,63 @@ enum VerifyOutcome {
     Matched,
     VersionMismatch(String),
     ExecFailed(String),
+}
+
+fn set_nonblock(fd: RawFd) {
+    // SAFETY: `fd` is an open pipe read end owned by `run_version_probe`.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+}
+
+/// Drains `fd` non-blockingly into `out` up to `MAX_VERIFY_OUTPUT` bytes (discarding excess bytes
+/// so a noisy child can never block on a full pipe). Returns `true` on EOF or fatal error.
+fn drain_pipe_bounded(fd: RawFd, out: &mut Vec<u8>) -> bool {
+    let mut buf = [0u8; 4096];
+    loop {
+        // SAFETY: `fd` is an open non-blocking pipe read descriptor.
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n > 0 {
+            let take = (n as usize).min(MAX_VERIFY_OUTPUT.saturating_sub(out.len()));
+            out.extend_from_slice(&buf[..take]);
+            continue;
+        }
+        if n == 0 {
+            return true;
+        }
+        match io::Error::last_os_error().raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EAGAIN) => return false,
+            _ => return true,
+        }
+    }
+}
+
+fn pgid_gone(pgid: libc::pid_t) -> bool {
+    if pgid <= 0 {
+        return true;
+    }
+    // SAFETY: `kill(-pgid, 0)` only probes whether any member of the process group still exists.
+    let rc = unsafe { libc::kill(-pgid, 0) };
+    rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+/// Forcefully terminates the child's entire process group (`-pgid`), reaps the leader, and waits
+/// (bounded) until `kill(-pgid, 0)` confirms `ESRCH` so no lingering grandchild can hold pipes or
+/// race `extract-tmp` cleanup.
+fn kill_and_drain_pgrp(child: &mut Child, pgid: libc::pid_t) {
+    if pgid > 0 {
+        // SAFETY: `child` was spawned with `.process_group(0)`, so `-pgid` is its isolated pgrp.
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+    }
+    child.wait().ok();
+    let deadline = rune::time::Instant::now() + PGID_WAIT_BUDGET;
+    while !pgid_gone(pgid) && rune::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn run_version_probe(
@@ -224,21 +281,61 @@ fn run_version_probe(
         Ok(c) => c,
         Err(e) => return VerifyOutcome::ExecFailed(format!("could not run staged AppImage --version: {e}")),
     };
-    let pid = child.id() as libc::pid_t;
+    let pgid = child.id() as libc::pid_t;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    if let Some(ref f) = stdout_pipe {
+        set_nonblock(f.as_raw_fd());
+    }
+    if let Some(ref f) = stderr_pipe {
+        set_nonblock(f.as_raw_fd());
+    }
+
+    let mut stdout_buf = Vec::new();
+    let mut stderr_buf = Vec::new();
     let deadline = rune::time::Instant::now() + timeout;
+    let mut exit_status = None;
+    let mut post_exit_deadline: Option<rune::time::Instant> = None;
+
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let mut raw = String::new();
-                if let Some(stdout) = child.stdout.take() {
-                    stdout.take(MAX_VERIFY_OUTPUT).read_to_string(&mut raw).ok();
+        if let Some(ref f) = stdout_pipe
+            && drain_pipe_bounded(f.as_raw_fd(), &mut stdout_buf)
+        {
+            stdout_pipe = None;
+        }
+        if let Some(ref f) = stderr_pipe
+            && drain_pipe_bounded(f.as_raw_fd(), &mut stderr_buf)
+        {
+            stderr_pipe = None;
+        }
+
+        if exit_status.is_none() {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    exit_status = Some(status);
+                    post_exit_deadline = Some(rune::time::Instant::now() + POST_EXIT_DRAIN_WINDOW);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    kill_and_drain_pgrp(&mut child, pgid);
+                    return VerifyOutcome::ExecFailed(format!(
+                        "failed waiting on staged AppImage --version: {e}"
+                    ));
+                }
+            }
+        }
+
+        let now = rune::time::Instant::now();
+        if let Some(status) = exit_status {
+            let pipes_done = stdout_pipe.is_none() && stderr_pipe.is_none();
+            let drain_expired = post_exit_deadline.is_some_and(|d| now >= d);
+            if pipes_done || drain_expired || now >= deadline {
+                if !pgid_gone(pgid) {
+                    kill_and_drain_pgrp(&mut child, pgid);
                 }
                 if !status.success() {
-                    let mut err_out = String::new();
-                    if let Some(stderr) = child.stderr.take() {
-                        stderr.take(MAX_VERIFY_OUTPUT).read_to_string(&mut err_out).ok();
-                    }
-                    let detail = err_out.trim();
+                    let err_raw = String::from_utf8_lossy(&stderr_buf);
+                    let detail = err_raw.trim();
                     let msg = if detail.is_empty() {
                         format!("staged AppImage --version exited with {status}")
                     } else {
@@ -246,6 +343,7 @@ fn run_version_probe(
                     };
                     return VerifyOutcome::ExecFailed(msg);
                 }
+                let raw = String::from_utf8_lossy(&stdout_buf);
                 let reported = raw.trim();
                 let expected = format!("opencode-rune {expected_version} ({expected_channel})");
                 let matches = if allow_any_channel {
@@ -261,35 +359,32 @@ fn run_version_probe(
                 }
                 return VerifyOutcome::Matched;
             }
-            Ok(None) if rune::time::Instant::now() >= deadline => {
-                kill_process_group(pid);
-                child.wait().ok();
-                return VerifyOutcome::ExecFailed("staged AppImage --version timed out".into());
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            Err(e) => {
-                kill_process_group(pid);
-                child.wait().ok();
-                return VerifyOutcome::ExecFailed(format!(
-                    "failed waiting on staged AppImage --version: {e}"
-                ));
-            }
+        } else if now >= deadline {
+            kill_and_drain_pgrp(&mut child, pgid);
+            return VerifyOutcome::ExecFailed("staged AppImage --version timed out".into());
         }
-    }
-}
 
-fn kill_process_group(pgid: libc::pid_t) {
-    if pgid <= 0 {
-        return;
-    }
-    // SAFETY: terminating the process group of the child we spawned with `.process_group(0)`.
-    unsafe {
-        libc::kill(-pgid, libc::SIGKILL);
+        let cap_deadline = post_exit_deadline.map_or(deadline, |d| d.min(deadline));
+        let rem_ms = cap_deadline.saturating_duration_since(now).as_millis().clamp(1, 10) as libc::c_int;
+        let mut pfds = [
+            libc::pollfd {
+                fd: stdout_pipe.as_ref().map_or(-1, |f| f.as_raw_fd()),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: stderr_pipe.as_ref().map_or(-1, |f| f.as_raw_fd()),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: `pfds` is a valid 2-element `pollfd` array.
+        let _ = unsafe { libc::poll(pfds.as_mut_ptr(), 2, rem_ms) };
     }
 }
 
 /// Validates the staged AppImage binary header (`ELF64` + host arch + SquashFS `hsqs`), then
-/// verifies `--version` via FUSE natively (~35 ms, `0 B` extracted) when `/dev/fuse` is usable.
+/// verifies `--version` via FUSE natively (~21 ms, `0 B` extracted) when `/dev/fuse` is usable.
 /// Falls back to `APPIMAGE_EXTRACT_AND_RUN=1` inside a private `0700` `stage_dir/extract-tmp`
 /// (cleaned up unconditionally via RAII drop guard, even on timeout/error) only when FUSE is
 /// unavailable or fails, returning `Ok(needs_extract_and_run)`.

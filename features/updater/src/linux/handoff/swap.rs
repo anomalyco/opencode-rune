@@ -1,5 +1,6 @@
-//! Reversible atomic AppImage swap (`RENAME_EXCHANGE` -> `linkat`+`renameat` -> 3-step sibling
-//! `renameat` + `EXDEV` verified sibling copy fallback) and `POSIX_FADV_WILLNEED` prewarming.
+//! Reversible atomic AppImage swap with zero missing-executable window (`RENAME_EXCHANGE` ->
+//! `linkat`+`renameat` -> copy-backup+`renameat` + `EXDEV` verified sibling fallback) and
+//! `POSIX_FADV_WILLNEED` prewarming.
 
 use std::ffi::{CString, OsStr};
 use std::fs::{self, File};
@@ -46,9 +47,12 @@ impl SwapRecord {
                 self.dest_dir.rename_entry(bak_name, &self.dest_name)
             }
         };
+        if let Err(e) = res {
+            return Err(format!("rollback swap ({}) failed: {e}", self.method));
+        }
         self.dest_dir.sync().ok();
         self.ready_dir.sync().ok();
-        res.map_err(|e| format!("rollback swap failed: {e}"))
+        Ok(())
     }
 
     /// Removes any sibling backup left inside `dest_dir` after the replacement is live.
@@ -84,8 +88,45 @@ pub(super) fn prewarm_files(staged_file: &File, data_dir: Option<&Path>, updates
     }
 }
 
+/// Copies `dest_dir/dest_name` into a brand-new `dest_dir/bak_name` and flushes it so the
+/// subsequent `renameat` into `dest_name` has zero missing-executable window on filesystems
+/// without `RENAME_EXCHANGE` or `linkat` (FAT/exFAT).
+fn copy_dest_backup(
+    dest_dir: &VerifiedDir,
+    dest_name: &CString,
+    bak_name: &CString,
+    target_mode: u32,
+) -> Result<(), String> {
+    dest_dir.unlink_entry(bak_name).ok();
+    let mut src = dest_dir
+        .open_regular_ro(dest_name)
+        .map_err(|e| format!("could not open current AppImage for backup: {e}"))?;
+    let mut dst = dest_dir
+        .create_new_file(bak_name, 0o600)
+        .map_err(|e| format!("could not create rollback backup: {e}"))?;
+    let copy_res = (|| -> io::Result<()> {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            dst.write_all(&buf[..n])?;
+        }
+        dst.set_permissions(fs::Permissions::from_mode(target_mode))?;
+        dst.sync_data()
+    })();
+    drop(dst);
+    if let Err(e) = copy_res {
+        dest_dir.unlink_entry(bak_name).ok();
+        return Err(format!("could not copy rollback backup: {e}"));
+    }
+    Ok(())
+}
+
 /// Pins `dest`'s parent directory and `ready_dir`, verifies `staged` matches `expected_meta`,
-/// sanitizes permissions, prewarms page cache, and performs an atomic reversible swap into `dest`.
+/// sanitizes permissions, prewarms page cache, and performs an atomic reversible swap into `dest`
+/// with zero missing-executable window.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prewarm_and_swap(
     dest: &Path,
@@ -150,6 +191,7 @@ pub(super) fn prewarm_and_swap(
 
     dest_dir.verify_pinned(dest_parent, expected_parent, uid)?;
 
+    // 1. O(1) atomic RENAME_EXCHANGE (zero missing-executable window).
     match ready_dir.exchange_with(&staged_name, &dest_dir, &dest_name) {
         Ok(()) => {
             dest_dir.sync().ok();
@@ -179,6 +221,7 @@ pub(super) fn prewarm_and_swap(
         Err(e) => return Err(format!("could not swap AppImage into place: {e}")),
     }
 
+    // 2. O(1) hardlink backup + atomic renameat (zero missing-executable window).
     let bak_in_ready = c"rollback.bak".to_owned();
     ready_dir.unlink_entry(&bak_in_ready).ok();
     if dest_dir.link_to(&dest_name, &ready_dir, &bak_in_ready).is_ok() {
@@ -202,14 +245,12 @@ pub(super) fn prewarm_and_swap(
         }
     }
 
+    // 3. Copy-backup + atomic renameat (FAT/exFAT without RENAME_EXCHANGE/linkat: zero missing-exe window).
     let bak_str = format!(".{}.rollback-{}.bak", dest_file_name.to_string_lossy(), std::process::id());
     let bak_name = dirfd::entry_name_cstring(OsStr::new(&bak_str), "rollback backup name")?;
-    dest_dir.unlink_entry(&bak_name).ok();
-    dest_dir
-        .rename_entry(&dest_name, &bak_name)
-        .map_err(|e| format!("could not move previous AppImage aside: {e}"))?;
+    copy_dest_backup(&dest_dir, &dest_name, &bak_name, target_mode)?;
     if let Err(e) = ready_dir.rename_to(&staged_name, &dest_dir, &dest_name) {
-        dest_dir.rename_entry(&bak_name, &dest_name).ok();
+        dest_dir.unlink_entry(&bak_name).ok();
         return Err(format!("could not move staged AppImage into place: {e}"));
     }
     dest_dir.sync().ok();
@@ -219,7 +260,7 @@ pub(super) fn prewarm_and_swap(
         ready_dir,
         dest_name,
         staged_name,
-        method: "sibling_renameat",
+        method: "copy_backup_renameat",
         rollback: RollbackKind::SiblingBackup { bak_name },
     })
 }
@@ -282,15 +323,19 @@ fn swap_cross_device(
             rollback: RollbackKind::SiblingBackup { bak_name: tmp_name },
         });
     }
+
     let bak_str = format!(".{}.rollback-{}.bak", dest_file_name.to_string_lossy(), std::process::id());
     let bak_name = dirfd::entry_name_cstring(OsStr::new(&bak_str), "xdev rollback name")?;
     dest_dir.unlink_entry(&bak_name).ok();
-    dest_dir.rename_entry(&dest_name, &bak_name).map_err(|e| {
+    let backup_via_link = dest_dir.link_to(&dest_name, &dest_dir, &bak_name).is_ok();
+    if !backup_via_link
+        && let Err(e) = copy_dest_backup(&dest_dir, &dest_name, &bak_name, target_mode)
+    {
         dest_dir.unlink_entry(&tmp_name).ok();
-        format!("could not move previous AppImage aside: {e}")
-    })?;
+        return Err(e);
+    }
     if let Err(e) = dest_dir.rename_entry(&tmp_name, &dest_name) {
-        dest_dir.rename_entry(&bak_name, &dest_name).ok();
+        dest_dir.unlink_entry(&bak_name).ok();
         dest_dir.unlink_entry(&tmp_name).ok();
         return Err(format!("could not move sibling temp into place: {e}"));
     }
@@ -300,7 +345,7 @@ fn swap_cross_device(
         ready_dir,
         dest_name,
         staged_name,
-        method: "xdev_sibling_renameat",
+        method: if backup_via_link { "xdev_linkat_renameat" } else { "xdev_copy_backup_renameat" },
         rollback: RollbackKind::SiblingBackup { bak_name },
     })
 }

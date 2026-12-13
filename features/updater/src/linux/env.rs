@@ -32,13 +32,13 @@ const SCRUB_KEYS: &[&str] = &[
 ];
 
 /// Colon-delimited search path variables from which `$OLD_APPDIR` segments must be stripped.
+/// (`LD_PRELOAD` is handled separately because `ld.so(8)` splits it on both `:` and whitespace.)
 const PATH_LIST_KEYS: &[&str] = &[
     "LD_LIBRARY_PATH",
     "PATH",
     "XDG_DATA_DIRS",
     "QT_PLUGIN_PATH",
     "GST_PLUGIN_SYSTEM_PATH",
-    "LD_PRELOAD",
 ];
 
 /// Detects whether this process was launched in AppImage extract-and-run mode (either via
@@ -85,6 +85,34 @@ fn strip_appdir_segments(val: &OsStr, old_appdir: &Path) -> Option<OsString> {
     let raw = val.as_bytes();
     let mut kept: Vec<&[u8]> = Vec::new();
     for seg in raw.split(|&b| b == b':') {
+        if seg.is_empty() {
+            continue;
+        }
+        if path_is_inside(Path::new(OsStr::from_bytes(seg)), old_appdir) {
+            continue;
+        }
+        kept.push(seg);
+    }
+    if kept.is_empty() {
+        return None;
+    }
+    let total_len: usize = kept.iter().map(|s| s.len()).sum::<usize>() + kept.len().saturating_sub(1);
+    let mut out = Vec::with_capacity(total_len);
+    for (i, seg) in kept.iter().enumerate() {
+        if i > 0 {
+            out.push(b':');
+        }
+        out.extend_from_slice(seg);
+    }
+    Some(OsString::from(OsStr::from_bytes(&out)))
+}
+
+/// Strips `$OLD_APPDIR` entries from `LD_PRELOAD`, splitting on both `:` and ASCII whitespace
+/// (`ld.so(8)` treats spaces/tabs as delimiters in `LD_PRELOAD`). Returns `None` when empty.
+fn strip_appdir_ld_preload(val: &OsStr, old_appdir: &Path) -> Option<OsString> {
+    let raw = val.as_bytes();
+    let mut kept: Vec<&[u8]> = Vec::new();
+    for seg in raw.split(|&b| b == b':' || b.is_ascii_whitespace()) {
         if seg.is_empty() {
             continue;
         }
@@ -160,6 +188,14 @@ pub fn scrub_appimage_env_vars(
             if ks == "APPIMAGELAUNCHER_DISABLE" {
                 has_ail_disable = true;
                 out.push((k.clone(), OsString::from("1")));
+                continue;
+            }
+            if ks == "LD_PRELOAD"
+                && let Some(ad) = old_appdir
+            {
+                if let Some(cleaned) = strip_appdir_ld_preload(v, ad) {
+                    out.push((k.clone(), cleaned));
+                }
                 continue;
             }
             if PATH_LIST_KEYS.contains(&ks)
