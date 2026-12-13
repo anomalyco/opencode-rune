@@ -255,9 +255,11 @@ fn header_in_with_toggle(
     let mut location = row().key(session_scoped(scope, info, "header-location")).gap(0.0).center_y();
     let mut title_box = row().key(session_scoped(scope, info, "header-title")).gap(TITLE_GAP).center_y().grow(1.0).min_w(0.0);
     if let Some(info) = info {
-        let trigger = super::location::trigger(s, p, project, &proj, worktree.as_deref(), fit.collapse());
+        let launch = scope.is_empty() && launching(s, info);
+        let slash_beat = 2 + usize::from(worktree.is_some());
+        let trigger = super::location::trigger(s, p, project, &proj, worktree.as_deref(), fit.collapse(), launch);
         location = location.child(trigger);
-        location = location.child(separator(p, !trail.is_empty()));
+        location = location.child(crumb(separator(p, !trail.is_empty()).key("session-slash"), launch, slash_beat));
         if !trail.is_empty() {
             // Beside a subagent's ancestors the location takes at most 60% and gives way first.
             location = location.shrink().min_w(0.0);
@@ -298,7 +300,7 @@ fn header_in_with_toggle(
         if info.parent.is_some() && s.subtree_running(&info.id) {
             title_box = title_box.child(row().key("working").size(16.0, 16.0).ml(4.0).mr(2.0).center().child(activity_ring_sized(p, 16.0)));
         }
-        title_box = title_box.children(header_title(s, p, info));
+        title_box = title_box.children(header_title(s, p, info, launch, slash_beat + 1));
     }
     let crumbs = row().key("crumbs").gap(0.0).center_y().grow(1.0).min_w(0.0).child(location).child(title_box);
     // The actions: the Find bar and the `session.header` triggers (native context ring &
@@ -342,6 +344,28 @@ fn header_in_with_toggle(
     // Mounted as a pinned top overlay sibling of `timeline-area` (while `header-sticky-spacer`
     // holds `.sticky_top(0.0)` inside the scroll view for `below_sticky` fade and 48 pt clearance).
     bar
+}
+
+/// The token survives server acks. Only animate when the draft was on screen
+/// just before this commit, even if header fitting takes several layout passes.
+fn launching(s: &App, info: &SessionInfo) -> bool {
+    if *s.appearance_state.reduced_motion || s.queue.starts.launch_token(&info.id).is_none() {
+        return false;
+    }
+    let from_draft = rune::memo::layout_with("draft", |_| ()).is_some();
+    *rune::memo::snapshot("header-from-draft", &from_draft)
+}
+
+/// Move only the ink. Rune reserves the final width at mount and owns the entire
+/// entrance, including the delay. The optional worktree takes one extra beat.
+pub(super) fn crumb(ink: El, launch: bool, beat: usize) -> El {
+    use rune::{Anim, Curve, Easing, Transition};
+    if !launch {
+        return ink.transition(Transition::none());
+    }
+    ink.transition(Transition::offset(-6.0, 0.0).combined(Transition::opacity()))
+        .transition_motion(Curve::tween(0.160, Easing::ENTER), Anim::INSTANT)
+        .enter_delay(beat as f32 * 0.025)
 }
 
 /// `SessionHeaderSeparator`: a 13 pt `/` in `icon-faint`, `before` and `after` points of margin.
@@ -512,7 +536,7 @@ fn header_key(scope: &str) -> String {
 /// The header's session title (`h1`: 13/530, 4 by 6 padding), truncating last. A root
 /// session's has Desktop's menu (a right-click, or the ⋯ button beside it) and renames when
 /// clicked; a subagent's is plain and takes at most 45% of the header.
-fn header_title(s: &App, p: &Pal, info: &SessionInfo) -> Vec<El> {
+fn header_title(s: &App, p: &Pal, info: &SessionInfo, launch: bool, beat: usize) -> Vec<El> {
     if info.parent.is_some() {
         // The page's one level-1 heading, as official's `<h1>`.
         return vec![text(title_of(info)).key("title").role("heading").level(1).font(CRUMB).color(p.text).truncate_fade().px(4.0).py(6.0).shrink().min_w(0.0).dir(rune::Direction::Auto)];
@@ -533,13 +557,14 @@ fn header_title(s: &App, p: &Pal, info: &SessionInfo) -> Vec<El> {
                 tx.instant();
                 s.begin_rename(&action);
             });
-            let b = b
-                // While the server generates a new title the present one shimmers (`message-timeline.tsx:702-704`).
-                .child(if s.kernel.slots.get(&crate::session_menu::MENUS).generating(crate::servers::runtime::active(s), &info.id) {
-                    session_view::working::shimmer(s, p, &title_of(info), CRUMB).key("title-generating")
-                } else {
-                    crate::title_change::title(&s.diag.knobs, &format!("title-{}", info.id), title_of(info), CRUMB, p.text)
-                });
+            // Keep the entrance on a stable layer when a server rename replaces
+            // the words mid-flight. The button and its hit area stay in place.
+            let words = if s.kernel.slots.get(&crate::session_menu::MENUS).generating(crate::servers::runtime::active(s), &info.id) {
+                session_view::working::shimmer(s, p, &title_of(info), CRUMB).key("title-generating")
+            } else {
+                crate::title_change::title(&s.diag.knobs, &format!("title-{}", info.id), title_of(info), CRUMB, p.text)
+            };
+            let b = b.child(crumb(row().key("title-ink").min_w(0.0).shrink().child(words), launch, beat));
             let t = row().key("title").dir(rune::Direction::Auto).role("heading").level(1).label(title_of(info)).min_w(0.0).shrink().child(b);
             crate::session_menu::on(t, target)
         }
@@ -548,7 +573,7 @@ fn header_title(s: &App, p: &Pal, info: &SessionInfo) -> Vec<El> {
     // `icon-button.css`), dropping hover; the title takes none.
     let dots = el().key("header-more").role("button").label_static(t!("common.moreOptions")).expanded(marked).size(28.0, 28.0).radius(6.0).center().focus_default(p).hover_motion(INSTANT, INSTANT)
         .menu_button("header-more", move |s: &mut App, tx: &mut Tx| crate::session_menu::open(s, dots_target.clone(), "header-more", tx))
-        .child(icon(&ic::OUTLINE_DOTS, 16.0).color(if marked { p.icon } else { p.icon_muted }));
+        .child(crumb(icon(&ic::OUTLINE_DOTS, 16.0).color(if marked { p.icon } else { p.icon_muted }), launch, beat));
     let dots = if marked { dots.fill(p.pressed) } else { dots.hover(p.hover).press(p.pressed) };
     vec![title, dots]
 }
