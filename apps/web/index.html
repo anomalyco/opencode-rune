@@ -353,10 +353,10 @@
     </div>
   </main>
 </div>
-<form id="connect" class="box" method="post" action="#">
+<form id="connect" class="box" method="post" action="#" novalidate>
   <h1 data-say="rune.web.connect.title"></h1>
   <label for="server" data-say="rune.web.connect.server"></label>
-  <input id="server" name="url" type="url" autocomplete="url" placeholder="http://127.0.0.1:4096" required>
+  <input id="server" name="url" type="text" inputmode="url" autocapitalize="off" autocomplete="url" spellcheck="false" placeholder="http://127.0.0.1:4096" required>
   <!-- The server's user is always opencode: here so a password manager saves and fills the pair. -->
   <input name="username" autocomplete="username" value="opencode" hidden>
   <label for="password" data-say="rune.web.connect.password"></label>

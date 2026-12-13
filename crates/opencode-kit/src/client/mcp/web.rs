@@ -706,6 +706,7 @@ async fn fetch_ticket(server: &Server, options: &ClientMcpOptions, control: &Rc<
     params.push(format!("name={}", encode_component(&options.name)));
     let init = web_sys::RequestInit::new();
     init.set_method("POST");
+    init.set_credentials(web_sys::RequestCredentials::Omit);
     init.set_signal(Some(&guard.abort.signal()));
     let headers = web_sys::Headers::new().map_err(|_| Ticket::Failed)?;
     headers.set("x-opencode-ticket", "1").ok();

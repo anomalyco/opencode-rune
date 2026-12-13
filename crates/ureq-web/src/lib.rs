@@ -642,6 +642,7 @@ fn take_started(url: &str, headers: &[(&str, &str)], can_wait: bool, requested_l
 fn build(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>, signal: Option<&web_sys::AbortSignal>, manual_redirect: bool) -> Result<web_sys::Request, JsValue> {
     let init = web_sys::RequestInit::new();
     init.set_method(method);
+    init.set_credentials(web_sys::RequestCredentials::Omit);
     if manual_redirect {
         init.set_redirect(web_sys::RequestRedirect::Manual);
     }

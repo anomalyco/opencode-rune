@@ -238,6 +238,7 @@ async fn events_inner(
     let connect_ms = CONNECT_TIMEOUT.as_millis() as u64;
     let init = web_sys::RequestInit::new();
     init.set_method("GET");
+    init.set_credentials(web_sys::RequestCredentials::Omit);
     init.set_signal(Some(&guard.abort().signal()));
     init.set_cache(web_sys::RequestCache::NoStore);
     init.set_redirect(web_sys::RequestRedirect::Manual);
@@ -555,6 +556,7 @@ async fn fetch_info_once(server: &Server, timeout: Duration) -> InfoAttempt {
     }
     let init = web_sys::RequestInit::new();
     init.set_method("GET");
+    init.set_credentials(web_sys::RequestCredentials::Omit);
     init.set_signal(Some(&abort.signal()));
     init.set_cache(web_sys::RequestCache::NoStore);
     init.set_redirect(web_sys::RequestRedirect::Manual);

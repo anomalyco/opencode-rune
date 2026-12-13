@@ -396,7 +396,7 @@ if (!needsSlash) {
 }
 async function fetchLocaleCatalog(id) {
   try {
-    const response = await fetch(`i18n/${id}.json`);
+    const response = await fetch(`i18n/${id}.json`, { credentials: 'omit' });
     if (response.ok) {
       const raw = await response.text();
       window.opencodeInitialLocale = [id, raw];
@@ -435,12 +435,13 @@ const stage = (name, value = '') => {
 // `?check=1`: the phone check over the app (`check.js`), started before the app so it reports
 // one that never draws too.
 if (!needsSlash && params.has('check')) import('./check.js').then(check => check.start({ say, ready: messagesReady })).catch(error => console.error(error));
-// A password never stays in the address: taken out before anything loads, and kept only in
-// this page's memory (the app sends it as the Authorization header) unless the user asks to
-// stay signed in.
+// Credentials and pairing codes never stay in the address: parsed out of `location.hash`
+// (`#pair=<code>`, `#token=<tok>`) and `location.search` (`?password=`, `?auth_token=`) and
+// stripped via `history.replaceState` before anything loads or `app.start()` runs so
+// `browser_history.rs` never preserves secrets in the URL bar.
 // Matches `packages/app/src/runtime/server/api.ts:9-20` and
 // `packages/server/src/middleware/authorization.ts:22-38`: `?auth_token=` is
-// `base64("opencode:<password>")`, while `?password=` is raw plaintext.
+// `base64("opencode:<password>")`, while `#token=` and `?password=` are raw plaintext tokens.
 // Unlike official `authFromToken`, fall back to `raw` when not valid UTF-8 `user:password`
 // so legacy plaintext tokens still work without decoding alphanumeric strings into garbage.
 function decodeAuthToken(raw) {
@@ -456,15 +457,48 @@ function decodeAuthToken(raw) {
     return raw;
   }
 }
+function extractHashAuth(rawHash) {
+  const body = rawHash.startsWith('#') ? rawHash.slice(1) : '';
+  if (!body) return { pairCode: null, hashToken: null, cleanHash: rawHash, stripped: false };
+  const hashParams = new URLSearchParams(body);
+  if (!hashParams.has('pair') && !hashParams.has('token')) {
+    return { pairCode: null, hashToken: null, cleanHash: rawHash, stripped: false };
+  }
+  const pairCode = hashParams.get('pair')?.trim() || null;
+  const rawHashToken = hashParams.get('token');
+  const hashToken = rawHashToken !== null ? (rawHashToken.trim() || null) : null;
+  const keptParts = body.split('&').filter(part => {
+    if (!part) return false;
+    const eq = part.indexOf('=');
+    const rawKey = eq >= 0 ? part.slice(0, eq) : part;
+    let key = rawKey;
+    try { key = decodeURIComponent(rawKey.replace(/\+/g, ' ')); } catch {}
+    return key !== 'pair' && key !== 'token';
+  });
+  return {
+    pairCode,
+    hashToken,
+    cleanHash: keptParts.length ? `#${keptParts.join('&')}` : '',
+    stripped: true,
+  };
+}
+const hashAuth = !needsSlash
+  ? extractHashAuth(location.hash)
+  : { pairCode: null, hashToken: null, cleanHash: location.hash, stripped: false };
+let pendingPairCode = hashAuth.pairCode;
 const rawPassword = params.get('password');
 const rawAuthToken = params.get('auth_token');
-const rawCredential = rawPassword !== null ? rawPassword : decodeAuthToken(rawAuthToken);
+const rawCredential = hashAuth.hashToken !== null
+  ? hashAuth.hashToken
+  : rawPassword !== null
+    ? rawPassword
+    : decodeAuthToken(rawAuthToken);
 let password = rawCredential?.trim() || null;
-if (!needsSlash && (rawPassword !== null || rawAuthToken !== null)) {
+if (!needsSlash && (rawPassword !== null || rawAuthToken !== null || hashAuth.stripped)) {
   params.delete('password');
   params.delete('auth_token');
   const q = params.toString();
-  history.replaceState(null, '', location.pathname + (q ? `?${q}` : '') + location.hash);
+  history.replaceState(null, '', location.pathname + (q ? `?${q}` : '') + hashAuth.cleanHash);
 }
 // The module, fetched and stream-compiled as the page starts so every supported browser
 // (including Safari/WebKit) compiles Wasm in the background during `/api/info`, sign-in, i18n,
@@ -719,7 +753,6 @@ function startFirstReads(targetServer = server ?? params.get('server'), targetPa
     return;
   }
   clearFirstReads();
-  const fetchCredentials = isSameOrigin(base) ? 'include' : 'same-origin';
   const paths = ['/api/project', '/api/session?parentID=null&archived=false&order=desc&limit=500', '/api/session/active'];
   const rawSid = (params.get('session')?.trim() ?? '').replace(/^@session:/, '');
   const sessionPath = /^ses_[A-Za-z0-9_-]+$/.test(rawSid) ? `/api/session/${encodeURIComponent(rawSid)}/message?limit=12&order=desc` : null;
@@ -737,7 +770,7 @@ function startFirstReads(targetServer = server ?? params.get('server'), targetPa
     const controller = new AbortController();
     controllers.push(controller);
     const entry = { auth, controller, promise: null, done: undefined };
-    entry.promise = fetch(url, { headers, credentials: fetchCredentials, cache: 'no-store', redirect: 'manual', signal: controller.signal }).then(async (r) => {
+    entry.promise = fetch(url, { headers, credentials: 'omit', cache: 'no-store', redirect: 'manual', signal: controller.signal }).then(async (r) => {
       // Only discard 401/403 and opaque/explicit 3xx redirects while `map` is still speculative
       // (`window.opencodeStarted === map`). Once Wasm has adopted `map`, preserve
       // `{ status, headers, body, type, redirected }` so `ureq_web` surfaces HTTP 3xx / 401 / 403
@@ -772,6 +805,7 @@ function postDiag(payload) {
   if (!diagSupported || hostedByServer) return Promise.resolve(false);
   return fetch('diag', {
     method: 'POST',
+    credentials: 'omit',
     headers: { 'content-type': 'application/json' },
     keepalive: true,
     body: JSON.stringify(payload),
@@ -1264,7 +1298,7 @@ function forgetRememberedServer(at) {
   try {
     if (localStorage.getItem(SERVER_KEY) === at) localStorage.removeItem(SERVER_KEY);
   } catch {}
-  if (readCookie(SERVER_COOKIE) === at) writeCookie(SERVER_COOKIE, null);
+  clearLegacyCookies();
 }
 const hasCachedProfileState = () => {
   try {
@@ -1496,31 +1530,68 @@ async function boot() {
     console.error(error);
   }
 }
-// The last server this page connected to: its URL only, never the password. An app on a
-// phone's Home Screen opens at the manifest's start (no `?server=`), with storage of its own:
-// iOS copies a tab's cookies, and nothing else, into one added from it, so the URL is in a
-// cookie of the page's folder too.
+// The last server this page connected to: its URL only, never the token/password.
 const SERVER_KEY = 'opencode-rune.server';
-const SERVER_COOKIE = 'opencode-rune-server';
 const NOTICE_KEY = 'opencode-rune.notice-seen';
-// Stay signed in, only when the user says so: the password for a server, on this device, in
-// this page's storage and in a cookie of the page's folder, because iOS copies a tab's cookies,
-// and nothing else, into a Home Screen app added from it, which then opens signed in. The cookie
-// is renewed on each open (Safari keeps a script's cookie for 7 days). Sign out (Settings ›
-// Server) and a password the server turns down remove it. Where the browser has a password
-// store a page can offer to (`PasswordCredential`: Chrome, Edge, Android) it's offered there
-// too, so its own autofill has it, but never relied on: `store()` resolves whether or not the
-// user saved it, and a silent `get()` answers nothing without the browser's auto sign-in.
+// Explicit token auth with zero cookies:
+// - Redeemed pairing tokens and verified session tokens live in `sessionStorage` keyed by server
+//   origin (`SESSION_TOKEN_KEY`) so tab reloads keep working without writing cookies.
+// - Persistent sign-in lives in `localStorage` (`SIGNIN_KEY`) ONLY when the user opts into
+//   "Stay signed in" (`keep()`). Sign out (Settings › Server) and any 401/403 clear both stores
+//   and expire any legacy cookies from earlier builds.
+// - Where the browser exposes `PasswordCredential` (Chrome, Edge, Android), `keep()` offers it
+//   for autofill without relying on it or on browser cookies.
 const SIGNIN_KEY = 'opencode-rune.signin';
+const SESSION_TOKEN_KEY = 'opencode-rune.session-token';
 const DECLINED_KEY = 'opencode-rune.signin-declined';
 const AUTH_HINT_KEY = 'opencode-rune.auth-origins';
 const MAX_AUTH_HINTS = 32;
-const COOKIE = 'opencode-rune-signin';
 const folder = location.pathname.replace(/[^/]*$/, '');
 const credentials = 'PasswordCredential' in window && !!navigator.credentials;
 const readJson = (key, fallback) => { try { return JSON.parse(localStorage.getItem(key) ?? 'null') ?? fallback; } catch { return fallback; } };
 const writeJson = (key, value) => { try { localStorage.setItem(key, JSON.stringify(value)); } catch {} };
 const authOriginKey = at => originOf(at) || (at ?? '').trim().replace(/\/+$/, '');
+function readSessionTokens() {
+  try {
+    const parsed = JSON.parse(sessionStorage.getItem(SESSION_TOKEN_KEY) ?? 'null');
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+function writeSessionTokens(map) {
+  try {
+    if (Object.keys(map).length) sessionStorage.setItem(SESSION_TOKEN_KEY, JSON.stringify(map));
+    else sessionStorage.removeItem(SESSION_TOKEN_KEY);
+  } catch {}
+}
+function readSessionToken(at) {
+  const key = authOriginKey(at);
+  if (!key) return null;
+  const tok = readSessionTokens()[key];
+  return typeof tok === 'string' && tok.trim() ? tok.trim() : null;
+}
+function storeSessionToken(at, tok) {
+  const key = authOriginKey(at);
+  if (!key) return;
+  const value = tok?.trim() || '';
+  const map = readSessionTokens();
+  if (value) map[key] = value;
+  else delete map[key];
+  writeSessionTokens(map);
+}
+function clearSessionToken(at) {
+  storeSessionToken(at, null);
+}
+function clearLegacyCookies() {
+  const secure = location.protocol === 'https:' ? '; Secure' : '';
+  const paths = new Set([folder, '/']);
+  for (const name of ['opencode-rune-signin', 'opencode-rune-server']) {
+    for (const path of paths) {
+      document.cookie = `${name}=; Path=${path}; Max-Age=0; SameSite=Strict${secure}`;
+    }
+  }
+}
 function readHintList(getStore) {
   try {
     const list = JSON.parse(getStore().getItem(AUTH_HINT_KEY) ?? 'null');
@@ -1550,56 +1621,174 @@ function setAuthHint(at, required) {
     writeHintList(getStore, list);
   }
 }
-function readCookie(name) {
-  const found = document.cookie.match(new RegExp(`(?:^|; )${name}=([^;]*)`));
-  return found ? decodeURIComponent(found[1]) : null;
-}
-// `null` removes it.
-function writeCookie(name, value) {
-  const secure = location.protocol === 'https:' ? '; Secure' : '';
-  document.cookie = `${name}=${value === null ? '' : encodeURIComponent(value)}; Path=${folder}; Max-Age=${value === null ? 0 : 34560000}; SameSite=Strict${secure}`;
-}
-function cookieKept() {
-  try { return JSON.parse(readCookie(COOKIE) ?? '{}') ?? {}; } catch { return {}; }
-}
-const setCookie = kept => writeCookie(COOKIE, Object.keys(kept).length ? JSON.stringify(kept) : null);
-function readKeptSync(server) {
+function readLocalKept(at) {
   const page = readJson(SIGNIN_KEY, {});
-  // A Home Screen app's first open: nothing in its own storage, the cookie copied from Safari.
-  return (page[server] ?? cookieKept()[server] ?? null)?.trim() || null;
+  const trimmed = (at ?? '').trim().replace(/\/+$/, '');
+  const origin = authOriginKey(at);
+  return (page[at] ?? (trimmed ? page[trimmed] : null) ?? (origin ? page[origin] : null) ?? null)?.trim() || null;
 }
-async function keptPassword(server, { allowSilent = false } = {}) {
-  const kept = readKeptSync(server);
-  if (kept) {
-    writeJson(SIGNIN_KEY, { ...readJson(SIGNIN_KEY, {}), [server]: kept });
-    setCookie({ ...cookieKept(), [server]: kept });
-    return kept;
-  }
+function readKeptSync(at) {
+  return readSessionToken(at) ?? readLocalKept(at);
+}
+const signInKind = (at, tok, { fromSilent = false } = {}) => (!tok ? 'none' : (fromSilent || readLocalKept(at) === tok) ? 'kept' : 'offer');
+async function keptPassword(at, { allowSilent = false } = {}) {
+  const kept = readKeptSync(at);
+  if (kept) return { pw: kept, fromSilent: false };
   // Skip `navigator.credentials.get()` IPC (`15-80 ms` on Chromium/Android) on the initial
   // unauthenticated probe unless storage indicates this origin previously required auth, or the
   // caller is immediately handling a `401`/`403` challenge (`allowSilent`).
-  if (!credentials || (!allowSilent && !authHinted(server))) return null;
+  if (!credentials || (!allowSilent && !authHinted(at))) return { pw: null, fromSilent: false };
   const found = await navigator.credentials.get({ password: true, mediation: 'silent' }).catch(() => null);
-  return found?.id === 'opencode' && found.name === server ? (found.password?.trim() || null) : null;
+  const pw = found?.id === 'opencode' && found.name === at ? (found.password?.trim() || null) : null;
+  return { pw, fromSilent: !!pw };
 }
-async function keep(server, pw) {
-  writeJson(SIGNIN_KEY, { ...readJson(SIGNIN_KEY, {}), [server]: pw });
-  setCookie({ ...cookieKept(), [server]: pw });
-  setAuthHint(server, true);
-  if (credentials) await navigator.credentials.store(new PasswordCredential({ id: 'opencode', password: pw, name: server })).catch(() => {});
+async function keep(at, pw) {
+  writeJson(SIGNIN_KEY, { ...readJson(SIGNIN_KEY, {}), [at]: pw });
+  storeSessionToken(at, pw);
+  setAuthHint(at, true);
+  if (credentials) await navigator.credentials.store(new PasswordCredential({ id: 'opencode', password: pw, name: at })).catch(() => {});
 }
-async function forget(server) {
+async function forget(at) {
   const page = readJson(SIGNIN_KEY, {});
-  delete page[server];
+  const trimmed = (at ?? '').trim().replace(/\/+$/, '');
+  const origin = authOriginKey(at);
+  delete page[at];
+  if (trimmed) delete page[trimmed];
+  if (origin) delete page[origin];
   writeJson(SIGNIN_KEY, page);
-  const cookie = cookieKept();
-  delete cookie[server];
-  setCookie(cookie);
-  setAuthHint(server, false);
+  clearSessionToken(at);
+  clearLegacyCookies();
+  setAuthHint(at, false);
   if (credentials) await navigator.credentials.preventSilentAccess().catch(() => {});
 }
-const remembered = () => { try { return localStorage.getItem(SERVER_KEY) ?? readCookie(SERVER_COOKIE); } catch { return readCookie(SERVER_COOKIE); } };
+const remembered = () => { try { return localStorage.getItem(SERVER_KEY); } catch { return null; } };
 const hostOf = at => at.trim().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+const VALID_PAIR_CODE = /^[A-Za-z0-9_-]+$/;
+const REDEEM_TIMEOUT_MS = 10000;
+const REDEEM_MAX_BYTES = 65536;
+function normalizeServerBase(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/.test(trimmed)) return null;
+  const parsed = parseUrl(trimmed);
+  if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) return null;
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) return null;
+  const path = parsed.pathname.replace(/\/+$/, '');
+  return `${parsed.origin}${path}`;
+}
+// Matches `crates/opencode-runtime/src/pairing.rs::pairing_link`: accepts `<server>/auth/connect/<code>`,
+// `<server>/#pair=<code>`, and QR JSON `{"code":"...","urls":["..."]}`.
+function parsePairingInput(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('{')) {
+    let parsed = null;
+    try { parsed = JSON.parse(trimmed); } catch { return null; }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const code = typeof parsed.code === 'string' ? parsed.code.trim() : '';
+    if (!VALID_PAIR_CODE.test(code) || !Array.isArray(parsed.urls)) return null;
+    const urls = [];
+    for (const item of parsed.urls) {
+      const normalized = normalizeServerBase(item);
+      if (!normalized) return null;
+      if (!urls.includes(normalized)) urls.push(normalized);
+    }
+    return urls.length ? { urls, code } : null;
+  }
+  const u = parseUrl(trimmed);
+  if (!u || (u.protocol !== 'http:' && u.protocol !== 'https:') || u.username || u.password) return null;
+  const match = u.pathname.match(/^(.*)\/auth\/connect\/([^/]+)\/?$/);
+  if (match) {
+    const code = match[2];
+    if (!VALID_PAIR_CODE.test(code)) return null;
+    const prefix = match[1].replace(/\/+$/, '');
+    return { urls: [`${u.origin}${prefix}`], code };
+  }
+  if (u.hash) {
+    const embedded = extractHashAuth(u.hash);
+    if (embedded.pairCode && VALID_PAIR_CODE.test(embedded.pairCode)) {
+      const target = normalizeServerBase(u.searchParams.get('server') ?? u.origin);
+      if (target) return { urls: [target], code: embedded.pairCode };
+    }
+  }
+  return null;
+}
+function pairExpiredMessage() {
+  const msg = say('server.connect.link.expired');
+  return msg === 'server.connect.link.expired'
+    ? 'This pairing link expired or was already used. Run opencode pair to get a new one.'
+    : msg;
+}
+// Redeems a single-use pairing code via `POST /auth/connect/:code` with `credentials: 'omit'`
+// so link previews / GET unfurlers never burn codes and browser cookies are never used.
+async function redeemPairingCode(base, code) {
+  const cleanBase = (base ?? '').trim().replace(/\/+$/, '');
+  const cleanCode = (code ?? '').trim();
+  if (!cleanBase || !VALID_PAIR_CODE.test(cleanCode)) return { kind: 'notServer' };
+  if (isBlockedHttp(cleanBase)) return { kind: 'insecure' };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REDEEM_TIMEOUT_MS);
+  try {
+    const redeemUrl = `${cleanBase}/auth/connect/${encodeURIComponent(cleanCode)}`;
+    const response = await fetch(redeemUrl, {
+      method: 'POST',
+      headers: { Accept: 'application/json' },
+      credentials: 'omit',
+      cache: 'no-store',
+      redirect: 'manual',
+      signal: controller.signal,
+    });
+    if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+      return { kind: 'notServer' };
+    }
+    if (response.status === 401 || response.status === 403 || response.status === 410) {
+      return { kind: 'expired' };
+    }
+    if (response.status === 502 || response.status === 503 || response.status === 504) {
+      return { kind: 'unreachable' };
+    }
+    if (!response.ok) return { kind: 'notServer' };
+    const contentType = response.headers.get('content-type') ?? '';
+    if (contentType && !/\bjson\b/i.test(contentType)) return { kind: 'notServer' };
+    const done = await readBoundedBody(response, redeemUrl, REDEEM_MAX_BYTES);
+    if (done.exceeded) return { kind: 'notServer' };
+    let body = null;
+    try { body = JSON.parse(new TextDecoder().decode(done.body)); } catch {}
+    const token = (
+      typeof body?.token === 'string'
+        ? body.token
+        : typeof body?.data?.token === 'string'
+          ? body.data.token
+          : ''
+    ).trim();
+    if (!token) return { kind: 'notServer' };
+    return { kind: 'ok', server: cleanBase, token };
+  } catch {
+    return { kind: 'unreachable' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function redeemPairingLink(link) {
+  let sawExpired = false;
+  let sawInsecure = false;
+  let sawNotServer = false;
+  for (const base of link.urls) {
+    const res = await redeemPairingCode(base, link.code);
+    if (res.kind === 'ok') return res;
+    if (res.kind === 'expired') {
+      sawExpired = true;
+      break;
+    }
+    if (res.kind === 'insecure') sawInsecure = true;
+    else if (res.kind === 'notServer') sawNotServer = true;
+  }
+  if (sawExpired) return { kind: 'expired' };
+  if (sawInsecure && !sawNotServer) return { kind: 'insecure' };
+  if (sawNotServer) return { kind: 'notServer' };
+  return { kind: 'unreachable' };
+}
 // What the server says to this credential: 'ok' (an OpenCode server's `/api/info`: 200 JSON with
 // its version), 'password' (401/403: it wants one, or another), 'notServer' (the address answers,
 // but not as an OpenCode server), 'insecure' (this page is on https and the server's address is
@@ -1619,7 +1808,7 @@ async function knock(server, pw) {
     const auth = authOf(pw);
     const response = await fetch(infoUrl, {
       headers: auth ? { Authorization: auth } : {},
-      credentials: isSameOrigin(base) ? 'include' : 'same-origin',
+      credentials: 'omit',
       cache: 'no-store',
       redirect: 'manual',
       signal: controller.signal,
@@ -1668,25 +1857,28 @@ async function knock(server, pw) {
 }
 // Why the form asks again, for an answer that isn't 'ok' or 'password'.
 const problem = answer => say({ unreachable: 'rune.web.connect.unreachable', notServer: 'rune.web.connect.notServer', insecure: 'rune.web.connect.insecure' }[answer]);
-// A pasted password often comes with quotes, spaces, a line break or invisible characters
+// A pasted password/token often comes with quotes, spaces, a line break or invisible characters
 // around or inside it, or with its hyphens turned into dashes by the app it was copied from: the
-// password as given is tried first, then without them. A server that turns both down but
-// answers with no password at all (the browser's own sign-in to it, or the server's session
-// cookie) is used as it is.
+// credential as given is tried first, then without them. Never fall back to an unauthenticated
+// probe when an explicit credential was rejected with 401/403.
 const tidy = pw => pw.replace(/\u2014/g, '--').replace(/[\u2010-\u2013\u2212]/g, '-').replace(/[\s\u00A0\u200B-\u200D\u2060\uFEFF]/g, '').replace(/^["'\u2018\u2019\u201C\u201D`]+|["'\u2018\u2019\u201C\u201D`]+$/g, '');
 async function knockAny(server, pw) {
   const first = await knock(server, pw);
   if (first !== 'password' || !pw) return { answer: first, pw };
-  if (tidy(pw) !== pw.trim() && await knock(server, tidy(pw)) === 'ok') return { answer: 'ok', pw: tidy(pw) };
-  const seen = lastKnock;
-  if (await knock(server, null) === 'ok') return { answer: 'ok', pw: null };
-  lastKnock = seen;
+  const cleaned = tidy(pw);
+  if (cleaned && cleaned !== pw.trim()) {
+    const seen = lastKnock;
+    if (await knock(server, cleaned) === 'ok') return { answer: 'ok', pw: cleaned };
+    lastKnock = seen;
+  }
   return { answer: first, pw };
 }
 async function knockWithStoredAuth(at, { recoverOnUnreachable = false } = {}) {
   const fromUrl = password?.trim() || null;
   const triedSilent = !fromUrl && credentials && authHinted(at);
-  let kept = fromUrl ? null : await keptPassword(at);
+  const stored = fromUrl ? { pw: null, fromSilent: false } : await keptPassword(at);
+  let kept = stored.pw;
+  let fromSilent = stored.fromSilent;
   let given = fromUrl ?? kept;
   // Fire `knock(/api/info)` ahead of Tier-0 prefetches so it claims socket #1 and never queues
   // behind slower endpoints under HTTP/1.1's 6-socket per-origin cap.
@@ -1700,9 +1892,10 @@ async function knockWithStoredAuth(at, { recoverOnUnreachable = false } = {}) {
     if (credentials && !triedSilent) {
       clearFirstReads();
       const silent = await keptPassword(at, { allowSilent: true });
-      if (silent) {
-        kept = silent;
-        given = silent;
+      if (silent.pw) {
+        kept = silent.pw;
+        fromSilent = silent.fromSilent;
+        given = silent.pw;
         const retryKnock = knockAny(at, given);
         try { startFirstReads(at, given); } catch {}
         result = await retryKnock;
@@ -1716,14 +1909,15 @@ async function knockWithStoredAuth(at, { recoverOnUnreachable = false } = {}) {
     // Transient `503`/`502`/`504` (server restarting) or brief disconnect before Wasm starts:
     // check the browser password store once so Wasm's reconnect loop keeps any saved credential.
     const silent = await keptPassword(at, { allowSilent: true });
-    if (silent) {
-      kept = silent;
-      result = { answer: result.answer, pw: silent };
+    if (silent.pw) {
+      kept = silent.pw;
+      fromSilent = silent.fromSilent;
+      result = { answer: result.answer, pw: silent.pw };
     }
   }
   const nextPassword = result.pw?.trim() || null;
   if (result.answer !== 'ok' || authOf(nextPassword) !== authOf(given)) clearFirstReads();
-  return { result, given, kept, nextPassword };
+  return { result, given, kept, fromSilent, nextPassword };
 }
 // Which server turned the password down, and how long the password it was sent was, so a wrong
 // server or a partial paste shows.
@@ -1733,8 +1927,7 @@ const refused = (server, pw) => say('rune.web.connect.refused', { host: hostOf(s
 async function report(stage, server, pw, source) {
   if (!diagSupported || hostedByServer) return;
   const seen = lastKnock ?? {};
-  const bare = await knock(server, null);
-  const body = { stage, source, host: hostOf(server), status: seen.status ?? 0, bodyTag: seen.bodyTag ?? '', challenge: !!seen.challenge, length: [...(pw ?? '').trim()].length, tidied: !!pw && tidy(pw) !== pw.trim(), bare, ua: navigator.userAgent, standalone: matchMedia('(display-mode: standalone)').matches || navigator.standalone === true };
+  const body = { stage, source, host: hostOf(server), status: seen.status ?? 0, bodyTag: seen.bodyTag ?? '', challenge: !!seen.challenge, length: [...(pw ?? '').trim()].length, tidied: !!pw && tidy(pw) !== pw.trim(), bare: '', ua: navigator.userAgent, standalone: matchMedia('(display-mode: standalone)').matches || navigator.standalone === true };
   postDiag(body);
 }
 // How this open signed in: 'offer' (with a password typed or in the address: the page offers to
@@ -1810,10 +2003,15 @@ window.addEventListener('runepanic', (event) => {
   showPanicRecovery(event.detail);
 });
 
-// Settings › Server › Sign out (the app calls it): the kept password goes, and the page asks again,
-// preserving `?session=<id>` and other active URL query params across re-authentication.
+// Settings › Server › Sign out (the app calls it): clears stored tokens + legacy cookies, and
+// asks again while preserving `?session=<id>` and other active URL query params.
 window.opencodeSignOut = async () => {
-  if (server) await forget(server);
+  if (server) {
+    await forget(server);
+  } else {
+    writeSessionTokens({});
+    clearLegacyCookies();
+  }
   const target = new URL(folder, window.location.origin);
   const next = new URLSearchParams(window.location.search);
   next.delete('password');
@@ -1834,26 +2032,26 @@ function connect(next, answered) {
   history.replaceState(null, '', `${location.pathname}?${params}${location.hash}`);
   if (answered) {
     try { localStorage.setItem(SERVER_KEY, next); } catch {}
-    writeCookie(SERVER_COOKIE, next);
   } else {
     clearFirstReads();
   }
   boot();
 }
-// When neither `?server=` nor a saved server is present, probe `location.origin` with cookie
-// credentials (`opencode serve` / `opencode pair` after `/auth/connect/<code>`). If it answers
-// 200 JSON as an OpenCode server, auto-connect seamlessly; otherwise fall back to the form.
+// When neither `?server=` nor a saved server is present, probe `location.origin` using explicit
+// token auth (`credentials: 'omit'`, never cookies): succeeds with a stored/supplied token or on
+// a genuinely passwordless same-origin server; otherwise prompts in `#connect`.
 async function probeSameOrigin({ fallback = true } = {}) {
   const origin = location.origin;
   if (!origin || origin === 'null') {
     if (fallback) ask(null, null, 'no server');
     return false;
   }
-  const { result, given, kept, nextPassword } = await knockWithStoredAuth(origin);
+  const { result, given, kept, fromSilent, nextPassword } = await knockWithStoredAuth(origin);
   if (result.answer === 'ok') {
     hostedByServer = true;
     password = nextPassword;
-    signIn = kept && password === kept ? 'kept' : password ? 'offer' : 'none';
+    if (password) storeSessionToken(origin, password);
+    signIn = signInKind(origin, password, { fromSilent });
     connect(origin, true);
     return true;
   }
@@ -1861,15 +2059,61 @@ async function probeSameOrigin({ fallback = true } = {}) {
     hostedByServer = true;
     if (given) report('open', origin, given, kept ? 'kept' : 'address');
     if (kept) await forget(origin);
+    else {
+      clearSessionToken(origin);
+      clearLegacyCookies();
+    }
     ask(origin, given ? () => refused(origin, given) : () => say('rune.web.connect.needsPassword'), given ? (kept ? 'kept password refused' : 'password in the address refused') : 'needs a password');
     return true;
   }
   if (fallback) ask(null, null, 'no server');
   return false;
 }
-// Asks for a server URL and password (offering the page's origin when not on loopback), and
-// starts without reloading so the password never enters an address. A server that wants a
-// password and has none is asked for one here, before the app starts.
+// Redeems a `#pair=<code>` hash code via `POST /auth/connect/:code` (`credentials: 'omit'`)
+// before starting Tier-0 prefetches and `app.start(token)` so `ureq-web` adopts prefetches in 0 ms.
+async function redeemAndOpen(targetBase, code) {
+  if (!targetBase) {
+    ask(null, queryServer ? () => problem('notServer') : null, 'pairing link missing server');
+    return;
+  }
+  const redeemed = await redeemPairingCode(targetBase, code);
+  if (redeemed.kind !== 'ok') {
+    if (isSameOrigin(targetBase) && redeemed.kind === 'expired') hostedByServer = true;
+    if (redeemed.kind === 'expired') {
+      clearSessionToken(targetBase);
+      clearLegacyCookies();
+      ask(targetBase, () => pairExpiredMessage(), 'pairing link expired');
+    } else {
+      ask(targetBase, () => problem(redeemed.kind), `pairing ${redeemed.kind}`);
+    }
+    return;
+  }
+  const { server: base, token } = redeemed;
+  storeSessionToken(base, token);
+  setAuthHint(base, true);
+  const knockPromise = knock(base, token);
+  try { startFirstReads(base, token); } catch {}
+  const answer = await knockPromise;
+  if (isSameOrigin(base) && (answer === 'ok' || answer === 'password')) hostedByServer = true;
+  if (answer === 'password') {
+    clearFirstReads();
+    await forget(base);
+    ask(base, () => refused(base, token), 'redeemed token refused');
+    return;
+  }
+  if (answer === 'notServer' || answer === 'insecure') {
+    clearFirstReads();
+    clearSessionToken(base);
+    ask(base, () => problem(answer), answer);
+    return;
+  }
+  if (answer !== 'ok') clearFirstReads();
+  password = token;
+  signIn = signInKind(base, token);
+  connect(base, answer === 'ok');
+}
+// Asks for a server URL (or pairing link / QR JSON) and password (offering the page's origin
+// when not on loopback), and starts without reloading so secrets never enter the URL bar.
 // `error` says why it asks: a function of the page's messages, which may not be in yet.
 async function ask(at, error, why) {
   await messagesReady;
@@ -1906,8 +2150,66 @@ async function ask(at, error, why) {
     event.preventDefault();
     if (connected) return;
     const seq = ++submitSeq;
-    const next = url.value.trim();
-    const typed = field.value.trim() || null;
+    const rawUrl = url.value.trim();
+    const rawField = field.value.trim();
+    const pairLink = parsePairingInput(rawUrl) ?? parsePairingInput(rawField);
+    if (pairLink) {
+      const redeemed = await redeemPairingLink(pairLink);
+      if (connected || seq !== submitSeq) return;
+      if (redeemed.kind !== 'ok') {
+        const firstAddr = pairLink.urls[0] ?? '';
+        if (isSameOrigin(firstAddr) && redeemed.kind === 'expired') hostedByServer = true;
+        if (redeemed.kind === 'expired') {
+          clearSessionToken(firstAddr);
+          clearLegacyCookies();
+        }
+        stage('form', `pairing refused: ${redeemed.kind}`);
+        message.textContent = redeemed.kind === 'expired' ? pairExpiredMessage() : problem(redeemed.kind);
+        message.style.display = 'block';
+        offerOrigin(firstAddr);
+        url.focus();
+        return;
+      }
+      const { server: next, token } = redeemed;
+      storeSessionToken(next, token);
+      const knockPromise = knock(next, token);
+      try { startFirstReads(next, token); } catch {}
+      const answer = await knockPromise;
+      if (connected || seq !== submitSeq) return;
+      if (answer !== 'ok') clearFirstReads();
+      if (isSameOrigin(next) && (answer === 'ok' || answer === 'password')) hostedByServer = true;
+      if (answer !== 'ok') {
+        if (answer === 'password') {
+          setAuthHint(next, true);
+          clearSessionToken(next);
+          clearLegacyCookies();
+        }
+        stage('form', `refused: ${answer}`);
+        message.textContent = answer === 'password' ? refused(next, token) : problem(answer);
+        message.style.display = 'block';
+        offerOrigin(next);
+        (answer === 'password' ? field : url).focus();
+        return;
+      }
+      setAuthHint(next, true);
+      connected = true;
+      password = token;
+      signIn = signInKind(next, token);
+      form.remove();
+      delete document.documentElement.dataset.connect;
+      window.scrollTo(0, 0);
+      connect(next, true);
+      return;
+    }
+    const next = rawUrl.replace(/\/+$/, '');
+    const parsedNext = parseUrl(next);
+    if (!next || !parsedNext || (parsedNext.protocol !== 'http:' && parsedNext.protocol !== 'https:') || parsedNext.username || parsedNext.password) {
+      message.textContent = problem('notServer');
+      message.style.display = 'block';
+      url.focus();
+      return;
+    }
+    const typed = rawField || null;
     const knockPromise = knockAny(next, typed);
     try { startFirstReads(next, typed); } catch {}
     const result = await knockPromise;
@@ -1916,7 +2218,11 @@ async function ask(at, error, why) {
     if (result.answer !== 'ok' || authOf(nextPassword) !== authOf(typed)) clearFirstReads();
     if (isSameOrigin(next) && (result.answer === 'ok' || result.answer === 'password')) hostedByServer = true;
     if (result.answer !== 'ok') {
-      if (result.answer === 'password') setAuthHint(next, true);
+      if (result.answer === 'password') {
+        setAuthHint(next, true);
+        clearSessionToken(next);
+        clearLegacyCookies();
+      }
       if (result.answer === 'password' && typed) report('form', next, typed, 'form');
       stage('form', `refused: ${result.answer}${typed ? `, ${typed.length} characters` : ''}`);
       message.textContent = result.answer !== 'password' ? problem(result.answer) : typed ? refused(next, typed) : say('rune.web.connect.needsPassword');
@@ -1925,17 +2231,18 @@ async function ask(at, error, why) {
       (result.answer === 'password' ? field : url).focus();
       return;
     }
+    if (nextPassword) storeSessionToken(next, nextPassword);
     setAuthHint(next, !!nextPassword);
     connected = true;
     password = nextPassword;
-    signIn = password ? 'offer' : 'none';
+    signIn = signInKind(next, password);
     form.remove();
     delete document.documentElement.dataset.connect;
     window.scrollTo(0, 0);
     connect(next, true);
   };
 }
-// An address that came with its password, a server with none, or one whose password is kept
+// An address that came with its password, a server with none, or one whose token is kept
 // here starts at once; one that turns the credential down asks for its password first (and a
 // kept one it turned down is forgotten). A server that doesn't answer starts too: the app says
 // it can't reach it, and keeps trying.
@@ -1970,12 +2277,16 @@ async function open(at, { fromRemembered = false } = {}) {
     dispatchBootGate({ type: 'beginOptimistic', at, given: optimisticGiven, restoreUrl });
     boot();
   }
-  const { result, given, kept, nextPassword } = await knockPromise;
+  const { result, given, kept, fromSilent, nextPassword } = await knockPromise;
   if (isSameOrigin(at) && (result.answer === 'ok' || result.answer === 'password')) hostedByServer = true;
   if (result.answer === 'password') {
     const action = optimistic ? dispatchBootGate({ type: 'reject' }) : 'abortBoot';
     if (given) report('open', at, given, kept ? 'kept' : 'address');
     if (kept) await forget(at);
+    else {
+      clearSessionToken(at);
+      clearLegacyCookies();
+    }
     const why = given ? (kept ? 'kept password refused' : 'password in the address refused') : 'needs a password';
     if (action === 'reloadForAuth') {
       const rejection = {
@@ -2009,7 +2320,7 @@ async function open(at, { fromRemembered = false } = {}) {
         const probe = await knockWithStoredAuth(origin);
         if (probe.result.answer === 'ok') {
           try { localStorage.setItem(SERVER_KEY, origin); } catch {}
-          writeCookie(SERVER_COOKIE, origin);
+          if (probe.nextPassword) storeSessionToken(origin, probe.nextPassword);
           const nextParams = new URLSearchParams(params);
           nextParams.set('server', origin);
           const targetUrl = `${location.pathname}?${nextParams}${location.hash}`;
@@ -2018,6 +2329,10 @@ async function open(at, { fromRemembered = false } = {}) {
         if (probe.result.answer === 'password') {
           if (probe.given) report('open', origin, probe.given, probe.kept ? 'kept' : 'address');
           if (probe.kept) await forget(origin);
+          else {
+            clearSessionToken(origin);
+            clearLegacyCookies();
+          }
           forgetRememberedServer(at);
           const why = probe.given ? (probe.kept ? 'kept password refused' : 'password in the address refused') : 'needs a password';
           const rejection = {
@@ -2034,7 +2349,8 @@ async function open(at, { fromRemembered = false } = {}) {
       if (await probeSameOrigin({ fallback: false })) return;
       if (optimistic) {
         password = nextPassword;
-        signIn = kept && password === kept ? 'kept' : password ? 'offer' : 'none';
+        if (password) storeSessionToken(at, password);
+        signIn = signInKind(at, password, { fromSilent });
         connect(at, false);
         return;
       }
@@ -2046,15 +2362,18 @@ async function open(at, { fromRemembered = false } = {}) {
     const authChanged = authOf(nextPassword) !== authOf(optimisticGiven);
     if (authChanged && bootGate.kind === 'startedOptimistic') {
       if (kept && !nextPassword) await forget(at);
-      if (nextPassword) setAuthHint(at, true);
+      if (nextPassword) {
+        storeSessionToken(at, nextPassword);
+        setAuthHint(at, true);
+      }
       if (reloadWithOptimisticFallback(restoreUrl)) return;
     }
     password = nextPassword;
-    signIn = kept && password === kept ? 'kept' : password ? 'offer' : 'none';
+    if (password) storeSessionToken(at, password);
+    signIn = signInKind(at, password, { fromSilent });
     if (result.answer === 'ok') {
       serverVerified = true;
       try { localStorage.setItem(SERVER_KEY, at); } catch {}
-      writeCookie(SERVER_COOKIE, at);
       if (authChanged) {
         try { startFirstReads(at, nextPassword); } catch {}
       }
@@ -2069,7 +2388,8 @@ async function open(at, { fromRemembered = false } = {}) {
     return;
   }
   password = nextPassword;
-  signIn = kept && password === kept ? 'kept' : password ? 'offer' : 'none';
+  if (password) storeSessionToken(at, password);
+  signIn = signInKind(at, password, { fromSilent });
   connect(at, result.answer === 'ok');
 }
 function showOptimisticRejection(rejection) {
@@ -2093,6 +2413,13 @@ if (!needsSlash) {
     });
   } else if (isPlayground) {
     boot();
+  } else if (pendingPairCode) {
+    const pairCode = pendingPairCode;
+    pendingPairCode = null;
+    const pairTarget = queryServer
+      ? normalizeServerBase(queryServer)
+      : (location.origin && location.origin !== 'null' ? location.origin : null);
+    redeemAndOpen(pairTarget, pairCode);
   } else if (optimisticRejection) {
     showOptimisticRejection(optimisticRejection);
   } else if (server) {
