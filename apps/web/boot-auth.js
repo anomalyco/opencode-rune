@@ -105,12 +105,12 @@ export function readPendingCandidate(at) {
 }
 export function readActivePendingCandidate(preferredServer = null) {
   const store = readPendingStore();
-  if (preferredServer) {
-    const key = serverKey(preferredServer);
-    if (!key) return null;
-    return normalizeCandidateEntry(key, store.byServer[key]);
-  }
   if (!store.active) return null;
+  const preferred = typeof preferredServer === 'string' ? preferredServer.trim() : '';
+  if (preferred) {
+    const key = serverKey(preferred);
+    if (!key || store.active !== key) return null;
+  }
   return normalizeCandidateEntry(store.active, store.byServer[store.active]);
 }
 export function findPendingCandidateByCode(urls, code) {
@@ -164,13 +164,12 @@ export function revokePendingCandidate(at, rejectedAuth) {
   clearLegacyCookies();
   return removed;
 }
-export function promoteVerifiedToken(at, tok, candidateAuth = null) {
+export function promoteVerifiedToken(at, tok) {
   const value = tok?.trim() || '';
   if (!value) return;
   storeSessionToken(at, value);
   setAuthHint(at, true);
-  clearPendingCandidate(at, candidateAuth ?? authOf(value));
-  clearActivePendingTarget(at);
+  clearPendingCandidate(at);
 }
 
 export function clearLegacyCookies() {
@@ -617,6 +616,20 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
     }
   }
 
+  function syncServerQueryParam(target) {
+    const canonical = serverKey(target);
+    if (!canonical) return;
+    if (params && typeof params.set === 'function') params.set('server', canonical);
+    if (typeof location === 'undefined' || typeof history === 'undefined' || typeof history.replaceState !== 'function') return;
+    const nextParams = params && typeof params.set === 'function' ? params : new URLSearchParams(location.search);
+    if (nextParams !== params) nextParams.set('server', canonical);
+    const query = nextParams.toString();
+    const nextUrl = `${location.pathname}${query ? `?${query}` : ''}${location.hash}`;
+    if (`${location.pathname}${location.search}${location.hash}` !== nextUrl) {
+      try { history.replaceState(null, '', nextUrl); } catch {}
+    }
+  }
+
   function dispatchConnect(event) {
     const { state, effects } = stepConnect(connectState, event);
     connectState = state;
@@ -625,9 +638,11 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
     for (const effect of effects) {
       if (effect.type === 'storeCandidate') {
         storePendingCandidate(effect.server, effect.token, effect.code, effect.candidateKind);
+        syncServerQueryParam(effect.server);
       } else if (effect.type === 'promoteToken') {
-        promoteVerifiedToken(effect.server, effect.token, effect.candidateAuth);
-      } else if (effect.type === 'clearActiveCandidate') {
+        promoteVerifiedToken(effect.server, effect.token);
+      } else if (effect.type === 'retireCandidate') {
+        clearPendingCandidate(effect.server);
         clearActivePendingTarget();
       } else if (effect.type === 'setAuthHint') {
         setAuthHint(effect.server, effect.required);

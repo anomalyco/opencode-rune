@@ -21,6 +21,8 @@ import {
   NOTICE_KEY,
   SERVER_KEY,
   authHinted,
+  clearActivePendingTarget,
+  clearPendingCandidate,
   createAuthRuntime,
   forgetRememberedServer,
   keep,
@@ -761,8 +763,13 @@ function connect(next, answered) {
   if (isSameOrigin(canonical)) hostedByServer = true;
   params.set('server', canonical);
   history.replaceState(null, '', `${location.pathname}?${params}${location.hash}`);
-  if (answered) { try { localStorage.setItem(SERVER_KEY, canonical); } catch {} }
-  else auth.clearFirstReads();
+  if (answered) {
+    clearPendingCandidate(canonical);
+    clearActivePendingTarget();
+    try { localStorage.setItem(SERVER_KEY, canonical); } catch {}
+  } else {
+    auth.clearFirstReads();
+  }
   boot();
 }
 
@@ -896,6 +903,8 @@ async function open(at, { fromRemembered = false } = {}) {
     if (password && verified) promoteVerifiedToken(canonical, password);
     signIn = verified ? signInKind(canonical, password, { fromSilent }) : 'none';
     if (verified) {
+      clearPendingCandidate(canonical);
+      clearActivePendingTarget();
       try { localStorage.setItem(SERVER_KEY, canonical); } catch {}
       if (authChanged) { try { auth.startFirstReads(canonical, nextPassword); } catch {} }
     }

@@ -237,7 +237,10 @@ export function stepConnect(state, event) {
         const candidateKind = event.candidateKind === 'url' ? 'url' : 'pair';
         return {
           state: { kind: 'verifyingCandidate', reqId: event.reqId, source: event.source, server: event.server, token: event.token, code: event.code ?? null, candidateKind },
-          effects: [{ type: 'verifyCandidate', reqId: event.reqId, server: event.server, token: event.token, candidateKind }],
+          effects: [
+            { type: 'storeCandidate', server: event.server, token: event.token, code: event.code ?? null, candidateKind },
+            { type: 'verifyCandidate', reqId: event.reqId, server: event.server, token: event.token, candidateKind },
+          ],
         };
       }
       return { state, effects: [] };
@@ -273,7 +276,7 @@ export function stepConnect(state, event) {
       const finalToken = event.token ?? state.token;
       const effects = [];
       if (authOf(finalToken) !== authOf(state.token)) effects.push({ type: 'clearFirstReads' });
-      effects.push({ type: 'promoteToken', server: state.server, token: finalToken, candidateAuth: authOf(state.token) });
+      effects.push({ type: 'promoteToken', server: state.server, token: finalToken });
       effects.push({ type: 'connect', server: state.server, token: finalToken });
       return { state: { kind: 'connected', server: state.server, token: finalToken }, effects };
     }
@@ -310,7 +313,7 @@ export function stepConnect(state, event) {
       if (authOf(event.token) !== authOf(state.typed)) effects.push({ type: 'clearFirstReads' });
       if (event.token) effects.push({ type: 'promoteToken', server: state.server, token: event.token });
       else effects.push({ type: 'setAuthHint', server: state.server, required: false });
-      effects.push({ type: 'clearActiveCandidate', server: state.server });
+      effects.push({ type: 'retireCandidate', server: state.server });
       effects.push({ type: 'connect', server: state.server, token: event.token });
       return { state: { kind: 'connected', server: state.server, token: event.token }, effects };
     }
