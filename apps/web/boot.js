@@ -13,6 +13,7 @@ import {
   isBlockedHttp,
   isRetryableReason,
   isSameOrigin,
+  normalizeBase,
   normalizeServerBase,
 } from './boot-pairing.js';
 import {
@@ -23,13 +24,14 @@ import {
   createAuthRuntime,
   forgetRememberedServer,
   keep,
+  promoteVerifiedToken,
   readJson,
   readKeptSync,
   remembered,
+  revokePendingCandidate,
   revokeRejectedCredential,
-  setAuthHint,
   signInKind,
-  storeSessionToken,
+  storePendingCandidate,
   writeJson,
 } from './boot-auth.js';
 
@@ -346,18 +348,73 @@ const hasCachedProfileState = () => {
 
 let bootGate = { kind: 'idle' };
 let bootSeq = 0;
+let verifySeq = 0;
+let activeVerifyController = null;
+function invalidateActiveVerification() {
+  verifySeq += 1;
+  if (activeVerifyController) {
+    activeVerifyController.abort();
+    activeVerifyController = null;
+  }
+}
 function stepBootGate(state, event) {
   switch (event.type) {
-    case 'beginOptimistic':
-      return { state: { kind: 'pending', at: event.at, given: event.given, restoreUrl: event.restoreUrl }, action: 'none' };
+    case 'beginOptimistic': {
+      const normalized = normalizeBase(event.at);
+      return {
+        state: { kind: 'pending', verifyId: event.verifyId, at: event.at, server: normalized, given: event.given, authHeader: authOf(event.given), restoreUrl: event.restoreUrl },
+        action: 'none',
+      };
+    }
     case 'startApp':
       if (state.kind === 'rejected') return { state, action: 'abortBoot' };
-      if (state.kind === 'pending') return { state: { kind: 'startedOptimistic', at: state.at, given: state.given, restoreUrl: state.restoreUrl }, action: 'startOptimisticApp' };
-      return { state: { kind: 'verified' }, action: 'startApp' };
+      if (state.kind === 'pending') {
+        return {
+          state: { kind: 'startedOptimistic', verifyId: state.verifyId, at: state.at, server: state.server, given: state.given, authHeader: state.authHeader, restoreUrl: state.restoreUrl },
+          action: 'startOptimisticApp',
+        };
+      }
+      return {
+        state: { kind: 'verified', server: normalizeBase(event.server), authHeader: event.authHeader ?? '' },
+        action: 'startApp',
+      };
     case 'verifyOk':
-      return { state: { kind: 'verified' }, action: 'clearSkip' };
+      if ((state.kind !== 'pending' && state.kind !== 'startedOptimistic') || state.verifyId !== event.verifyId) {
+        return { state, action: 'ignore' };
+      }
+      return {
+        state: { kind: 'verified', server: event.server ?? state.server, authHeader: event.authHeader ?? state.authHeader },
+        action: 'clearSkip',
+      };
+    case 'verifyUnreachable':
+      if ((state.kind !== 'pending' && state.kind !== 'startedOptimistic') || state.verifyId !== event.verifyId) {
+        return { state, action: 'ignore' };
+      }
+      if (state.kind === 'pending') {
+        return {
+          state: { ...state, given: event.given, authHeader: authOf(event.given) },
+          action: 'none',
+        };
+      }
+      return { state, action: 'none' };
     case 'reject':
-      return state.kind === 'startedOptimistic' ? { state: { kind: 'rejected' }, action: 'reloadForAuth' } : { state: { kind: 'rejected' }, action: 'abortBoot' };
+      if (state.kind === 'rejected') return { state, action: 'ignore' };
+      if ((state.kind === 'pending' || state.kind === 'startedOptimistic') && event.verifyId !== undefined && state.verifyId !== event.verifyId) {
+        return { state, action: 'ignore' };
+      }
+      return state.kind === 'startedOptimistic'
+        ? { state: { kind: 'rejected', server: state.server, authHeader: state.authHeader, source: 'probe' }, action: 'reloadForAuth' }
+        : { state: { kind: 'rejected', server: state.server ?? '', authHeader: state.authHeader ?? '', source: 'probe' }, action: 'abortBoot' };
+    case 'runtimeAuthRejected': {
+      const matches = (state.kind === 'pending' || state.kind === 'startedOptimistic' || state.kind === 'verified')
+        && state.server === event.server
+        && state.authHeader === event.authHeader;
+      if (!matches) return { state, action: 'none' };
+      return {
+        state: { kind: 'rejected', server: state.server, authHeader: state.authHeader, source: 'runtime' },
+        action: state.kind === 'startedOptimistic' ? 'markSkip' : 'none',
+      };
+    }
     case 'reset':
       return { state: { kind: 'idle' }, action: 'none' };
     default:
@@ -368,6 +425,7 @@ function dispatchBootGate(event) {
   const { state, action } = stepBootGate(bootGate, event);
   bootGate = state;
   if (action === 'clearSkip') clearOptimisticSkip();
+  else if (action === 'markSkip') markOptimisticSkip();
   return action;
 }
 
@@ -392,6 +450,10 @@ const auth = createAuthRuntime({
     password = tok;
     signIn = nextSignIn;
     connect(next, answered);
+  },
+  onAuthRejected: (rejectedServer, rejectedAuthHeader) => {
+    invalidateActiveVerification();
+    dispatchBootGate({ type: 'runtimeAuthRejected', server: rejectedServer, authHeader: rejectedAuthHeader });
   },
 });
 
@@ -446,7 +508,7 @@ async function boot() {
     stage('compiled');
     await localeLoadPromise;
     if (seq !== bootSeq || bootGate.kind === 'rejected') { abortPendingBoot(); return; }
-    const startAction = dispatchBootGate({ type: 'startApp' });
+    const startAction = dispatchBootGate({ type: 'startApp', server, authHeader: authOf(password) });
     if (startAction === 'abortBoot') { abortPendingBoot(); return; }
     const optimisticAt = startAction === 'startOptimisticApp' ? bootGate.at : null;
     const startPassword = startAction === 'startOptimisticApp' ? bootGate.given : password;
@@ -456,7 +518,7 @@ async function boot() {
       history.replaceState(null, '', `${location.pathname}?${params}${location.hash}`);
     }
     stopWarming();
-    const offer = !isPlayground && startAction !== 'startOptimisticApp' && signIn === 'offer' && !readJson(DECLINED_KEY, []).includes(server) ? { server, password } : null;
+    const offer = !isPlayground && startAction !== 'startOptimisticApp' && serverVerified && signIn === 'offer' && !readJson(DECLINED_KEY, []).includes(server) ? { server, password } : null;
     document.addEventListener('runepresent', () => {
       if (noFrameTimer !== null) { clearTimeout(noFrameTimer); noFrameTimer = null; }
       stopWarming();
@@ -486,7 +548,7 @@ async function boot() {
       navigator.serviceWorker?.register('sw.js', { scope: './' })
         .then(sw.watchServiceWorkerRegistration)
         .catch(() => {});
-      if (!offer) { notice(); return; }
+      if (!offer || bootGate.kind === 'rejected') { notice(); return; }
       const box = document.querySelector('#stay');
       document.querySelector('#stay-body').textContent = say('rune.web.stay.body', { server: offer.server });
       box.style.display = 'block';
@@ -538,6 +600,7 @@ async function boot() {
 }
 
 function connect(next, answered) {
+  invalidateActiveVerification();
   dispatchBootGate({ type: 'reset' });
   server = next;
   serverVerified = !!answered;
@@ -552,11 +615,11 @@ function connect(next, answered) {
 async function probeSameOrigin({ fallback = true } = {}) {
   const origin = location.origin;
   if (!origin || origin === 'null') { if (fallback) auth.ask(null, null, 'no server'); return false; }
-  const { result, given, kept, fromSilent, nextPassword } = await auth.knockWithStoredAuth(origin);
+  const { result, given, kept, fromSilent, fromCandidate, nextPassword } = await auth.knockWithStoredAuth(origin);
   if (result.answer === 'ok') {
     hostedByServer = true;
     password = nextPassword;
-    if (password) storeSessionToken(origin, password);
+    if (password) promoteVerifiedToken(origin, password);
     signIn = signInKind(origin, password, { fromSilent });
     connect(origin, true);
     return true;
@@ -564,7 +627,8 @@ async function probeSameOrigin({ fallback = true } = {}) {
   if (result.answer === 'password') {
     hostedByServer = true;
     if (given) auth.report('open', origin, given, kept ? 'kept' : 'address');
-    await revokeRejectedCredential(origin, authOf(given));
+    if (fromCandidate && !kept) await revokePendingCandidate(origin, authOf(given));
+    else await revokeRejectedCredential(origin, authOf(given));
     auth.ask(origin, given ? () => auth.refused(origin, given) : () => say('rune.web.connect.needsPassword'), given ? (kept ? 'kept password refused' : 'password in the address refused') : 'needs a password');
     return true;
   }
@@ -584,23 +648,31 @@ function reloadWithOptimisticFallback(restoreUrl, rejection = null) {
 }
 
 async function open(at, { fromRemembered = false } = {}) {
+  invalidateActiveVerification();
+  const verifyId = verifySeq;
+  const verifyController = new AbortController();
+  activeVerifyController = verifyController;
   const fromUrl = password?.trim() || null;
   const keptSync = fromUrl ? null : readKeptSync(at);
   const optimistic = canOptimisticBoot(at, { fromUrl, keptSync });
   const optimisticGiven = keptSync;
   const restoreUrl = `${location.pathname}${location.search}${location.hash}`;
-  const knockPromise = auth.knockWithStoredAuth(at, { recoverOnUnreachable: true });
+  const knockPromise = auth.knockWithStoredAuth(at, { recoverOnUnreachable: true, signal: verifyController.signal });
   if (optimistic) {
     serverVerified = false;
-    dispatchBootGate({ type: 'beginOptimistic', at, given: optimisticGiven, restoreUrl });
+    dispatchBootGate({ type: 'beginOptimistic', verifyId, at, given: optimisticGiven, restoreUrl });
     boot();
   }
-  const { result, given, kept, fromSilent, nextPassword } = await knockPromise;
+  const { result, given, kept, fromSilent, fromCandidate, candidateCode, nextPassword } = await knockPromise;
+  if (activeVerifyController === verifyController) activeVerifyController = null;
+  if (verifyId !== verifySeq || bootGate.kind === 'rejected') return;
   if (isSameOrigin(at) && (result.answer === 'ok' || result.answer === 'password')) hostedByServer = true;
   if (result.answer === 'password') {
-    const action = optimistic ? dispatchBootGate({ type: 'reject' }) : 'abortBoot';
+    const action = optimistic ? dispatchBootGate({ type: 'reject', verifyId }) : 'abortBoot';
+    if (action === 'ignore') return;
     if (given) auth.report('open', at, given, kept ? 'kept' : 'address');
-    await revokeRejectedCredential(at, authOf(given));
+    if (fromCandidate && !fromUrl) await revokePendingCandidate(at, authOf(given));
+    else await revokeRejectedCredential(at, authOf(given));
     const why = given ? (kept ? 'kept password refused' : 'password in the address refused') : 'needs a password';
     if (action === 'reloadForAuth') {
       const rejection = { kind: 'password', at, why, refusedCount: given ? [...given.trim()].length : null };
@@ -610,7 +682,8 @@ async function open(at, { fromRemembered = false } = {}) {
     return;
   }
   if (result.answer === 'notServer' || result.answer === 'insecure') {
-    const action = optimistic ? dispatchBootGate({ type: 'reject' }) : 'abortBoot';
+    const action = optimistic ? dispatchBootGate({ type: 'reject', verifyId }) : 'abortBoot';
+    if (action === 'ignore') return;
     forgetRememberedServer(at);
     if (action === 'reloadForAuth') {
       const rejection = { kind: result.answer, at, why: result.answer };
@@ -623,17 +696,19 @@ async function open(at, { fromRemembered = false } = {}) {
     if (optimistic && bootGate.kind === 'startedOptimistic') {
       const origin = location.origin;
       if (origin && origin !== 'null') {
-        const probe = await auth.knockWithStoredAuth(origin);
+        const probe = await auth.knockWithStoredAuth(origin, { signal: verifyController.signal });
+        if (verifyId !== verifySeq || bootGate.kind === 'rejected') return;
         if (probe.result.answer === 'ok') {
           try { localStorage.setItem(SERVER_KEY, origin); } catch {}
-          if (probe.nextPassword) storeSessionToken(origin, probe.nextPassword);
+          if (probe.nextPassword) promoteVerifiedToken(origin, probe.nextPassword);
           const nextParams = new URLSearchParams(params);
           nextParams.set('server', origin);
           if (reloadWithOptimisticFallback(`${location.pathname}?${nextParams}${location.hash}`)) return;
         }
         if (probe.result.answer === 'password') {
           if (probe.given) auth.report('open', origin, probe.given, probe.kept ? 'kept' : 'address');
-          await revokeRejectedCredential(origin, authOf(probe.given));
+          if (probe.fromCandidate && !probe.kept) await revokePendingCandidate(origin, authOf(probe.given));
+          else await revokeRejectedCredential(origin, authOf(probe.given));
           forgetRememberedServer(at);
           const why = probe.given ? (probe.kept ? 'kept password refused' : 'password in the address refused') : 'needs a password';
           const rejection = { kind: 'password', at: origin, why, refusedCount: probe.given ? [...probe.given.trim()].length : null };
@@ -641,28 +716,37 @@ async function open(at, { fromRemembered = false } = {}) {
         }
       }
     } else {
-      if (optimistic) dispatchBootGate({ type: 'reject' });
+      if (optimistic) dispatchBootGate({ type: 'reject', verifyId });
       if (await probeSameOrigin({ fallback: false })) return;
+      if (verifyId !== verifySeq || (bootGate.kind === 'rejected' && bootGate.source === 'runtime')) return;
       if (optimistic) {
         password = nextPassword;
-        if (password) storeSessionToken(at, password);
-        signIn = signInKind(at, password, { fromSilent });
+        if (password && fromCandidate) storePendingCandidate(at, password, candidateCode);
+        signIn = 'none';
         connect(at, false);
         return;
       }
     }
   }
+  const verified = result.answer === 'ok';
   if (optimistic) {
+    if (verifyId !== verifySeq || bootGate.kind === 'rejected') return;
     const authChanged = authOf(nextPassword) !== authOf(optimisticGiven);
     if (authChanged && bootGate.kind === 'startedOptimistic') {
       if (kept && !nextPassword) await revokeRejectedCredential(at, authOf(kept));
-      if (nextPassword) { storeSessionToken(at, nextPassword); setAuthHint(at, true); }
+      if (nextPassword) {
+        if (verified) promoteVerifiedToken(at, nextPassword);
+        else if (fromCandidate) storePendingCandidate(at, nextPassword, candidateCode);
+      }
       if (reloadWithOptimisticFallback(restoreUrl)) return;
     }
     password = nextPassword;
-    if (password) storeSessionToken(at, password);
-    signIn = signInKind(at, password, { fromSilent });
-    if (result.answer === 'ok') {
+    if (password) {
+      if (verified) promoteVerifiedToken(at, password);
+      else if (fromCandidate) storePendingCandidate(at, password, candidateCode);
+    }
+    signIn = verified ? signInKind(at, password, { fromSilent }) : 'none';
+    if (verified) {
       serverVerified = true;
       try { localStorage.setItem(SERVER_KEY, at); } catch {}
       if (authChanged) { try { auth.startFirstReads(at, nextPassword); } catch {} }
@@ -672,13 +756,20 @@ async function open(at, { fromRemembered = false } = {}) {
       params.set('server', at);
       history.replaceState(null, '', `${location.pathname}?${params}${location.hash}`);
     }
-    dispatchBootGate({ type: 'verifyOk' });
+    if (verified) {
+      dispatchBootGate({ type: 'verifyOk', verifyId, server: normalizeBase(at), authHeader: authOf(nextPassword) });
+    } else {
+      dispatchBootGate({ type: 'verifyUnreachable', verifyId, given: nextPassword });
+    }
     return;
   }
   password = nextPassword;
-  if (password) storeSessionToken(at, password);
-  signIn = signInKind(at, password, { fromSilent });
-  connect(at, result.answer === 'ok');
+  if (password) {
+    if (verified) promoteVerifiedToken(at, password);
+    else if (fromCandidate) storePendingCandidate(at, password, candidateCode);
+  }
+  signIn = verified ? signInKind(at, password, { fromSilent }) : 'none';
+  connect(at, verified);
 }
 
 function showOptimisticRejection(rejection) {

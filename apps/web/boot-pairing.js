@@ -1,5 +1,5 @@
-// Pure URL/hash/pairing parsers, shared bounded response reader, `POST /auth/connect/:code`
-// redemption, and the unified explicit connect/pairing state machine (`stepConnect`).
+// Pure URL/hash/pairing parsers, shared bounded response reader, `GET /auth/connect/:code`
+// (`Accept: application/json`) redemption, and the unified explicit connect/pairing state machine (`stepConnect`).
 
 /* bounded-response-reader */
 // When `scripts/web-page.mjs` runs, it injects `crates/ureq-web/src/body.js` above (`boundedBody`).
@@ -178,6 +178,12 @@ export function stepConnect(state, event) {
           effects: [{ type: 'verifyPair', reqId: event.reqId, server: state.server, token: state.token }],
         };
       }
+      if (event.cachedCandidate?.server && event.cachedCandidate?.token) {
+        return {
+          state: { kind: 'verifyingPair', reqId: event.reqId, source: event.source, server: event.cachedCandidate.server, token: event.cachedCandidate.token, code: event.link.code },
+          effects: [{ type: 'verifyPair', reqId: event.reqId, server: event.cachedCandidate.server, token: event.cachedCandidate.token }],
+        };
+      }
       const targetBase = event.link.urls[0] ?? '';
       return {
         state: { kind: 'redeeming', reqId: event.reqId, source: event.source, link: event.link, targetBase },
@@ -185,11 +191,19 @@ export function stepConnect(state, event) {
       };
     }
     case 'retryVerify': {
-      if (state.kind !== 'retryablePair') return { state, effects: [] };
-      return {
-        state: { kind: 'verifyingPair', reqId: event.reqId, source: event.source, server: state.server, token: state.token, code: state.code },
-        effects: [{ type: 'verifyPair', reqId: event.reqId, server: state.server, token: state.token }],
-      };
+      if (state.kind === 'retryablePair') {
+        return {
+          state: { kind: 'verifyingPair', reqId: event.reqId, source: event.source, server: state.server, token: state.token, code: state.code },
+          effects: [{ type: 'verifyPair', reqId: event.reqId, server: state.server, token: state.token }],
+        };
+      }
+      if (state.kind === 'idle' && event.server && event.token) {
+        return {
+          state: { kind: 'verifyingPair', reqId: event.reqId, source: event.source, server: event.server, token: event.token, code: event.code ?? null },
+          effects: [{ type: 'verifyPair', reqId: event.reqId, server: event.server, token: event.token }],
+        };
+      }
+      return { state, effects: [] };
     }
     case 'submitPassword': {
       if (isBusyState(state)) return { state, effects: [] };
@@ -200,10 +214,11 @@ export function stepConnect(state, event) {
     }
     case 'redeemSucceeded': {
       if (state.kind !== 'redeeming' || state.reqId !== event.reqId) return { state, effects: [] };
+      // Keep the unverified candidate separate from the verified session slot until /api/info succeeds.
       return {
         state: { kind: 'verifyingPair', reqId: event.reqId, source: state.source, server: event.server, token: event.token, code: state.link.code },
         effects: [
-          { type: 'storeToken', server: event.server, token: event.token },
+          { type: 'storeCandidate', server: event.server, token: event.token, code: state.link.code },
           { type: 'verifyPair', reqId: event.reqId, server: event.server, token: event.token },
         ],
       };
@@ -221,28 +236,31 @@ export function stepConnect(state, event) {
       return {
         state: { kind: 'connected', server: state.server, token: state.token },
         effects: [
-          { type: 'setAuthHint', server: state.server, required: true },
+          { type: 'promoteToken', server: state.server, token: state.token },
           { type: 'connect', server: state.server, token: state.token },
         ],
       };
     }
     case 'pairVerifyFailed': {
       if (state.kind !== 'verifyingPair' || state.reqId !== event.reqId) return { state, effects: [] };
-      if (isRetryableReason(event.reason)) {
+      // Revoke a redeemed candidate ONLY on definitive credential refusal (401/403). For non-auth
+      // failures (transient 408/429/5xx, network timeout, temporary redirect, HTML maintenance
+      // page, malformed 200), keep the redeemed candidate bound to its server for retry.
+      if (event.reason === 'password') {
         return {
-          state: { kind: 'retryablePair', source: state.source, server: state.server, token: state.token, code: state.code, reason: event.reason },
+          state: { kind: 'idle' },
           effects: [
             { type: 'clearFirstReads' },
-            { type: 'showError', source: state.source, server: state.server, reason: event.reason, keepToken: true, isPairing: true },
+            { type: 'revokeCandidate', server: state.server, rejectedAuth: authOf(state.token) },
+            { type: 'showError', source: state.source, server: state.server, reason: event.reason, token: state.token, isPairing: true },
           ],
         };
       }
       return {
-        state: { kind: 'idle' },
+        state: { kind: 'retryablePair', source: state.source, server: state.server, token: state.token, code: state.code, reason: event.reason },
         effects: [
           { type: 'clearFirstReads' },
-          { type: 'revokeRejectedToken', server: state.server, rejectedAuth: authOf(state.token) },
-          { type: 'showError', source: state.source, server: state.server, reason: event.reason, token: state.token, isPairing: true },
+          { type: 'showError', source: state.source, server: state.server, reason: event.reason, keepToken: true, isPairing: true },
         ],
       };
     }
@@ -250,8 +268,8 @@ export function stepConnect(state, event) {
       if (state.kind !== 'verifyingPassword' || state.reqId !== event.reqId) return { state, effects: [] };
       const effects = [];
       if (authOf(event.token) !== authOf(state.typed)) effects.push({ type: 'clearFirstReads' });
-      if (event.token) effects.push({ type: 'storeToken', server: state.server, token: event.token });
-      effects.push({ type: 'setAuthHint', server: state.server, required: !!event.token });
+      if (event.token) effects.push({ type: 'promoteToken', server: state.server, token: event.token });
+      else effects.push({ type: 'setAuthHint', server: state.server, required: false });
       effects.push({ type: 'connect', server: state.server, token: event.token });
       return { state: { kind: 'connected', server: state.server, token: event.token }, effects };
     }
@@ -273,6 +291,8 @@ export function stepConnect(state, event) {
   }
 }
 
+// Matches `packages/server/src/handlers/server.ts:46-61`: `GET /auth/connect/:code` with
+// `Accept: application/json` redeems the code and returns `{ token }` with zero cookies.
 export async function redeemPairingCode(base, code) {
   const cleanBase = normalizeBase(base);
   const cleanCode = (code ?? '').trim();
@@ -283,7 +303,7 @@ export async function redeemPairingCode(base, code) {
   try {
     const redeemUrl = `${cleanBase}/auth/connect/${encodeURIComponent(cleanCode)}`;
     const response = await fetch(redeemUrl, {
-      method: 'POST',
+      method: 'GET',
       headers: { Accept: 'application/json' },
       credentials: 'omit',
       cache: 'no-store',

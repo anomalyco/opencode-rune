@@ -23,6 +23,7 @@ export const SERVER_KEY = 'opencode-rune.server';
 export const NOTICE_KEY = 'opencode-rune.notice-seen';
 export const SIGNIN_KEY = 'opencode-rune.signin';
 export const SESSION_TOKEN_KEY = 'opencode-rune.session-token';
+export const PENDING_TOKEN_KEY = 'opencode-rune.pending-token';
 export const DECLINED_KEY = 'opencode-rune.signin-declined';
 const AUTH_HINT_KEY = 'opencode-rune.auth-origins';
 const MAX_AUTH_HINTS = 32;
@@ -61,6 +62,79 @@ export function storeSessionToken(at, tok) {
   writeSessionTokens(map);
 }
 export function clearSessionToken(at) { storeSessionToken(at, null); }
+
+// Unverified candidate credentials (redeemed pairing tokens or unverified URL credentials) live in
+// a separate `sessionStorage` slot keyed by normalized server base URL so they never clobber an
+// already-verified session token and are promoted only after `/api/info` succeeds.
+export function readPendingCandidates() {
+  try {
+    const parsed = JSON.parse(sessionStorage.getItem(PENDING_TOKEN_KEY) ?? 'null');
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch { return {}; }
+}
+export function writePendingCandidates(map) {
+  try {
+    if (Object.keys(map).length) sessionStorage.setItem(PENDING_TOKEN_KEY, JSON.stringify(map));
+    else sessionStorage.removeItem(PENDING_TOKEN_KEY);
+  } catch {}
+}
+export function readPendingCandidate(at) {
+  const key = normalizeBase(at);
+  if (!key) return null;
+  const entry = readPendingCandidates()[key];
+  if (!entry || typeof entry !== 'object') return null;
+  const token = typeof entry.token === 'string' && entry.token.trim() ? entry.token.trim() : null;
+  if (!token) return null;
+  const code = typeof entry.code === 'string' && entry.code.trim() ? entry.code.trim() : null;
+  return { server: key, token, code };
+}
+export function findPendingCandidateByCode(urls, code) {
+  const cleanCode = typeof code === 'string' ? code.trim() : '';
+  if (!cleanCode || !Array.isArray(urls)) return null;
+  const map = readPendingCandidates();
+  for (const url of urls) {
+    const key = normalizeBase(url);
+    const entry = key ? map[key] : null;
+    const token = typeof entry?.token === 'string' ? entry.token.trim() : '';
+    const storedCode = typeof entry?.code === 'string' ? entry.code.trim() : '';
+    if (token && storedCode === cleanCode) return { server: key, token, code: storedCode };
+  }
+  return null;
+}
+export function storePendingCandidate(at, tok, code = null) {
+  const key = normalizeBase(at);
+  if (!key) return;
+  const value = tok?.trim() || '';
+  const map = readPendingCandidates();
+  if (value) map[key] = { token: value, code: code?.trim() || null };
+  else delete map[key];
+  writePendingCandidates(map);
+}
+export function clearPendingCandidate(at, expectedAuth = null) {
+  const key = normalizeBase(at);
+  if (!key) return false;
+  const map = readPendingCandidates();
+  const entry = map[key];
+  if (!entry || typeof entry !== 'object') return false;
+  const token = typeof entry.token === 'string' ? entry.token.trim() : '';
+  if (expectedAuth !== null && (!token || authOf(token) !== expectedAuth)) return false;
+  delete map[key];
+  writePendingCandidates(map);
+  return true;
+}
+export function revokePendingCandidate(at, rejectedAuth) {
+  const expected = typeof rejectedAuth === 'string' ? rejectedAuth : '';
+  const removed = expected ? clearPendingCandidate(at, expected) : false;
+  clearLegacyCookies();
+  return removed;
+}
+export function promoteVerifiedToken(at, tok) {
+  const value = tok?.trim() || '';
+  if (!value) return;
+  storeSessionToken(at, value);
+  setAuthHint(at, true);
+  clearPendingCandidate(at, authOf(value));
+}
 
 export function clearLegacyCookies() {
   const secure = location.protocol === 'https:' ? '; Secure' : '';
@@ -137,11 +211,14 @@ export async function keep(at, pw) {
 // deletes a different/newer token saved in another tab or session.
 export async function revokeRejectedCredential(at, rejectedAuth) {
   const expected = typeof rejectedAuth === 'string' ? rejectedAuth : '';
+  let removedVerified = false;
   let removedAny = false;
   if (expected) {
+    if (clearPendingCandidate(at, expected)) removedAny = true;
     const sessTok = readSessionToken(at);
     if (sessTok && authOf(sessTok) === expected) {
       clearSessionToken(at);
+      removedVerified = true;
       removedAny = true;
     }
     const page = readJson(SIGNIN_KEY, {});
@@ -153,13 +230,14 @@ export async function revokeRejectedCredential(at, rejectedAuth) {
       if (stored && authOf(stored) === expected) {
         delete page[key];
         localChanged = true;
+        removedVerified = true;
         removedAny = true;
       }
     }
     if (localChanged) writeJson(SIGNIN_KEY, page);
   }
   clearLegacyCookies();
-  if (removedAny && credentials) {
+  if (removedVerified && credentials) {
     await navigator.credentials.preventSilentAccess().catch(() => {});
   }
   return removedAny;
@@ -168,6 +246,7 @@ export async function revokeRejectedCredential(at, rejectedAuth) {
 export async function forget(at) {
   removeAllLocalKept(at);
   clearSessionToken(at);
+  clearPendingCandidate(at);
   clearLegacyCookies();
   setAuthHint(at, false);
   if (credentials) await navigator.credentials.preventSilentAccess().catch(() => {});
@@ -178,7 +257,7 @@ export function forgetRememberedServer(at) {
   clearLegacyCookies();
 }
 
-export function createAuthRuntime({ params, say, messagesReady, setStatus, stage, postDiag, getServer, getPassword, setHostedByServer, isHostedByServer, onConnect }) {
+export function createAuthRuntime({ params, say, messagesReady, setStatus, stage, postDiag, getServer, getPassword, setHostedByServer, isHostedByServer, onConnect, onAuthRejected }) {
   let firstReads = { kind: 'idle' };
   let lastKnockInfo = null;
   let lastKnock = null;
@@ -255,12 +334,15 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
   }
   const pairForbiddenMessage = srv => `Pairing was denied by ${hostOf(srv) || 'the server'} (HTTP 403). Check server access policy or enter the server password.`;
 
-  async function knock(srv, pw) {
+  async function knock(srv, pw, signal = null) {
     const base = normalizeBase(srv);
     lastKnock = { status: 0, challenge: false, bodyTag: '' };
     lastKnockInfo = null;
     if (isBlockedHttp(base)) return 'insecure';
+    if (signal?.aborted) return 'unreachable';
     const controller = new AbortController();
+    const onAbort = () => controller.abort();
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
     const timer = setTimeout(() => controller.abort(), KNOCK_TIMEOUT_MS);
     try {
       const infoUrl = `${base}/api/info`;
@@ -302,42 +384,56 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
       return 'unreachable';
     } finally {
       clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
     }
   }
 
   // Never fall back to an unauthenticated probe when an explicit credential was rejected with 401/403.
-  async function knockAny(srv, pw) {
-    const first = await knock(srv, pw);
-    if (first !== 'password' || !pw) return { answer: first, pw };
+  async function knockAny(srv, pw, signal = null) {
+    const first = await knock(srv, pw, signal);
+    if (first !== 'password' || !pw || signal?.aborted) return { answer: first, pw };
     const cleaned = tidy(pw);
     if (cleaned && cleaned !== pw.trim()) {
       const seen = lastKnock;
-      if (await knock(srv, cleaned) === 'ok') return { answer: 'ok', pw: cleaned };
+      if (await knock(srv, cleaned, signal) === 'ok') return { answer: 'ok', pw: cleaned };
       lastKnock = seen;
     }
     return { answer: first, pw };
   }
 
-  async function knockWithStoredAuth(at, { recoverOnUnreachable = false } = {}) {
+  async function knockWithStoredAuth(at, { recoverOnUnreachable = false, signal = null } = {}) {
     const fromUrl = getPassword()?.trim() || null;
     const triedSilent = !fromUrl && credentials && authHinted(at);
     const stored = fromUrl ? { pw: null, fromSilent: false } : await keptPassword(at);
+    const pending = !fromUrl && !stored.pw ? readPendingCandidate(at) : null;
     let kept = stored.pw;
     let fromSilent = stored.fromSilent;
-    let given = fromUrl ?? kept;
-    const knockPromise = knockAny(at, given);
+    let fromCandidate = !!fromUrl || !!pending;
+    let candidateCode = pending?.code ?? null;
+    let given = fromUrl ?? kept ?? pending?.token ?? null;
+    const knockPromise = knockAny(at, given, signal);
     try { startFirstReads(at, given); } catch {}
     let result = await knockPromise;
+    if (signal?.aborted) {
+      clearFirstReads();
+      return { result: { answer: 'unreachable', pw: given }, given, kept, fromSilent, fromCandidate, candidateCode, nextPassword: given?.trim() || null };
+    }
     if (result.answer === 'password' && !given) {
       setAuthHint(at, true);
       if (credentials && !triedSilent) {
         clearFirstReads();
         const silent = await keptPassword(at, { allowSilent: true });
+        if (signal?.aborted) {
+          clearFirstReads();
+          return { result: { answer: 'unreachable', pw: given }, given, kept, fromSilent, fromCandidate, candidateCode, nextPassword: given?.trim() || null };
+        }
         if (silent.pw) {
           kept = silent.pw;
           fromSilent = silent.fromSilent;
+          fromCandidate = false;
+          candidateCode = null;
           given = silent.pw;
-          const retryKnock = knockAny(at, given);
+          const retryKnock = knockAny(at, given, signal);
           try { startFirstReads(at, given); } catch {}
           result = await retryKnock;
         }
@@ -348,11 +444,11 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
       setAuthHint(at, false);
     } else if (recoverOnUnreachable && isRetryableReason(result.answer) && !given && credentials && !triedSilent) {
       const silent = await keptPassword(at, { allowSilent: true });
-      if (silent.pw) { kept = silent.pw; fromSilent = silent.fromSilent; result = { answer: result.answer, pw: silent.pw }; }
+      if (silent.pw) { kept = silent.pw; fromSilent = silent.fromSilent; fromCandidate = false; candidateCode = null; result = { answer: result.answer, pw: silent.pw }; }
     }
     const nextPassword = result.pw?.trim() || null;
     if (result.answer !== 'ok' || authOf(nextPassword) !== authOf(given)) clearFirstReads();
-    return { result, given, kept, fromSilent, nextPassword };
+    return { result, given, kept, fromSilent, fromCandidate, candidateCode, nextPassword };
   }
 
   async function report(stageName, srv, pw, source) {
@@ -402,13 +498,16 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
     connectState = state;
     syncFormBusy();
     for (const effect of effects) {
-      if (effect.type === 'storeToken') {
-        storeSessionToken(effect.server, effect.token);
-        setAuthHint(effect.server, true);
+      if (effect.type === 'storeCandidate') {
+        storePendingCandidate(effect.server, effect.token, effect.code);
+      } else if (effect.type === 'promoteToken') {
+        promoteVerifiedToken(effect.server, effect.token);
       } else if (effect.type === 'setAuthHint') {
         setAuthHint(effect.server, effect.required);
       } else if (effect.type === 'clearFirstReads') {
         clearFirstReads();
+      } else if (effect.type === 'revokeCandidate') {
+        revokePendingCandidate(effect.server, effect.rejectedAuth);
       } else if (effect.type === 'revokeRejectedToken') {
         revokeRejectedCredential(effect.server, effect.rejectedAuth);
       } else if (effect.type === 'reportRefused') {
@@ -462,7 +561,9 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
       ask(null, params.get('server') ? () => problem('notServer') : null, 'pairing link missing server');
       return;
     }
-    dispatchConnect({ type: 'submitLink', source: 'hash', link: { urls: [targetBase], code }, reqId: ++connectSeq });
+    const link = { urls: [targetBase], code };
+    const cachedCandidate = findPendingCandidateByCode(link.urls, link.code);
+    dispatchConnect({ type: 'submitLink', source: 'hash', link, cachedCandidate, reqId: ++connectSeq });
   }
 
   async function ask(at, error, why) {
@@ -504,7 +605,8 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
       const rawField = field.value.trim();
       const pairLink = parsePairingInput(rawUrl) ?? parsePairingInput(rawField);
       if (pairLink) {
-        dispatchConnect({ type: 'submitLink', source: 'form', link: pairLink, reqId: ++connectSeq });
+        const cachedCandidate = findPendingCandidateByCode(pairLink.urls, pairLink.code);
+        dispatchConnect({ type: 'submitLink', source: 'form', link: pairLink, cachedCandidate, reqId: ++connectSeq });
         return;
       }
       if (connectState.kind === 'retryablePair' && normalizeBase(rawUrl) === connectState.server && !rawField) {
@@ -519,6 +621,13 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
         url.focus();
         return;
       }
+      if (connectState.kind === 'idle' && !rawField) {
+        const pending = readPendingCandidate(next);
+        if (pending) {
+          dispatchConnect({ type: 'retryVerify', source: 'form', server: pending.server, token: pending.token, code: pending.code, reqId: ++connectSeq });
+          return;
+        }
+      }
       dispatchConnect({ type: 'submitPassword', server: next, typed: rawField || null, reqId: ++connectSeq });
     };
   }
@@ -528,24 +637,27 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
   }
 
   // Runtime auth refusal hook invoked by `opencode-kit` on confirmed 401 (or /api/info-confirmed
-  // 403) refusals after `app.start()`. Uses compare-before-delete for the active page server only.
+  // 403) refusals after `app.start()`. Uses compare-before-delete for the active page server only
+  // and notifies the boot state machine so any outstanding verification probe is invalidated.
   window.opencodeAuthRejected = (rejectedBase, rejectedAuth) => {
     if (!activeSession) return;
     const target = normalizeBase(rejectedBase);
     if (!target || target !== activeSession.server) return;
     const expectedAuth = typeof rejectedAuth === 'string' ? rejectedAuth : '';
     if (expectedAuth !== activeSession.authHeader) return;
+    activeSession = null;
+    clearFirstReads();
     revokeRejectedCredential(target, expectedAuth);
     setAuthHint(target, true);
     document.querySelector('#stay')?.remove();
-    activeSession = null;
+    onAuthRejected?.(target, expectedAuth);
   };
 
   window.opencodeSignOut = async () => {
     const srv = getServer();
     activeSession = null;
     if (srv) await forget(srv);
-    else { writeSessionTokens({}); clearLegacyCookies(); }
+    else { writeSessionTokens({}); writePendingCandidates({}); clearLegacyCookies(); }
     const target = new URL(folder, window.location.origin);
     const next = new URLSearchParams(window.location.search);
     next.delete('password');
