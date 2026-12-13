@@ -25,6 +25,7 @@ pub(crate) mod fallback;
 mod files;
 mod lists;
 mod log;
+pub mod media;
 pub mod script;
 pub mod secret;
 pub(crate) mod plain;
@@ -262,6 +263,7 @@ pub fn shows_body_with<S: TimelineHost>(s: &S, cx: Ctx, c: &Call, after_changes:
                 && (output_len(c) > 8192 || websearch_has_urls(c));
             Display::of(s, cx, c, opens).open()
         }
+        name if media::media_tool(name).is_some() => media::shows_body(s, cx, c),
         name if crate::turns::codemode::split_tool_namespace(name).is_some() => {
             let sum = c.summary();
             let opens = codemode::mcp_expandable(s, cx.session, sum, name, sum.repeat_count());
@@ -310,6 +312,7 @@ pub fn view_with<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, after_chang
             "webfetch" => lists::webfetch(s, p, cx, c),
             "websearch" => lists::websearch(s, p, cx, c),
             "skill" => lists::skill_group(s, p, cx, &[*c]),
+            name if media::media_tool(name).is_some() => media::tool(s, p, cx, c),
             name if crate::turns::codemode::split_tool_namespace(name).is_some() => codemode::mcp_tool(s, p, cx, c),
             _ => lists::generic(s, p, cx, c),
         }
@@ -355,10 +358,15 @@ pub(super) fn cached_tag<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call
 
 fn cached_with<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call], after_changes: bool, tag: (u8, u64), build: impl FnOnce() -> El) -> El {
     let Some(first) = calls.first() else { return col() };
+    // Media tool rows reflect live image decode, video/audio playback, job progress, and prose dedup state.
+    if calls.iter().any(|c| media::media_tool(c.name).is_some()) {
+        return build();
+    }
     let _viewable_pass = execute::enter_viewable_pass();
     let mut h = std::hash::DefaultHasher::new();
     let shimmer_knobs = cx.live.then(|| crate::knobs::working_shimmer_knobs(s.knobs()));
-    (cx.session, cx.live, cx.sticky.to_bits(), crate::scroller::device_scale().to_bits(), p.theme, p.generation, p.dark, opencode_i18n::locale().id(), [crate::style::hover_none(), s.reduced_motion(), s.software_decorative_reduced()], s.session_directory(cx.session), s.timeline_detail()).hash(&mut h);
+    let fold_knobs = (crate::disclosure::springing(s), s.knobs().get(&crate::disclosure::FOLD_SPEED).to_bits());
+    (cx.session, cx.live, cx.sticky.to_bits(), crate::scroller::device_scale().to_bits(), p.theme, p.generation, p.dark, opencode_i18n::locale().id(), [crate::style::hover_none(), s.reduced_motion(), s.software_decorative_reduced()], s.session_directory(cx.session), s.timeline_detail(), fold_knobs).hash(&mut h);
     shimmer_knobs.hash(&mut h);
     let flatten = s.flatten_code_mode();
     let flat = s.full_codemode(cx.session) && !flatten;
@@ -409,6 +417,7 @@ pub struct Trigger {
     /// after it.
     pub compact: bool,
     pub subtitle: Option<String>,
+    pub console_command: bool,
     pub args: Vec<String>,
     /// "(3 matches)" after a dot, from a search's count.
     pub matches: Option<String>,
@@ -457,6 +466,7 @@ pub fn trigger<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, d: Display, t
         // Intentionally align the monospace command onto the sans label's baseline (`basic-tool.css:79`,
         // `shell-submessage.css:5`) rather than copying `timeline-next.css:713-717`'s `vertical-align: top`
         // CSS line-box workaround, which leaves OpenMono sitting 1-2 px above Inter.
+        let sub_el = if t.console_command { console::command_ink(s, sub_el, !d.open()) } else { sub_el };
         words = words.child(if t.code { crate::style::align_baseline(sub_el, UI, font) } else { sub_el });
     }
     for (k, a) in t.args.into_iter().enumerate() {
@@ -484,7 +494,7 @@ pub fn trigger<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, d: Display, t
     if let Press::Toggle(k) = press {
         let a = el().key("arrow").w(if t.compact { 16.0 } else { 24.0 }).h(24.0).center().frame_motion(INSTANT).child(arrow(p, d.open()));
         button = button
-            .child(if d.open() || crate::style::hover_none() { a } else { a.group_opacity(0.0, 1.0) })
+            .child(a.group_opacity(if d.open() || crate::style::hover_none() { 1.0 } else { 0.0 }, 1.0))
             .role("button")
             .label(t.title.into_owned())
             .expanded(d.open())

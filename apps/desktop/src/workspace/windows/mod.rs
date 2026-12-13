@@ -100,6 +100,11 @@ pub struct Window {
     pub scale: f32,
     /// It holds the keyboard (`on_focus`): only then does it report what's seen as viewed.
     pub focused: bool,
+    /// True once `.on_close` has finished quit teardown (`is_quit == true`) for this window,
+    /// preventing Rune's immediate post-close `.on_quit` pass from repeating quit teardown while
+    /// keeping direct `.on_quit` -> `.on_close` paths and cancelled OS shutdowns unlocked.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) quit_closed: bool,
 }
 
 impl Window {
@@ -704,6 +709,24 @@ pub fn handle(_id: &str) -> Option<WindowHandle> {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn handle(id: &str) -> Option<WindowHandle> {
     OPEN.with(|o| o.borrow().iter().find(|w| w.id == id && w.life != life::Life::Kept).map(|w| w.handle.clone()))
+}
+
+/// Window `id`'s app handle, while it's open.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn app_for(id: &str) -> Option<AppHandle<App>> {
+    OPEN.with(|o| o.borrow().iter().find(|w| w.id == id && w.life != life::Life::Kept).map(|w| w.app.clone()))
+}
+
+/// All currently open main windows' app handles (excluding `exclude_id`).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn other_main_apps(exclude_id: &str) -> Vec<AppHandle<App>> {
+    OPEN.with(|o| {
+        o.borrow()
+            .iter()
+            .filter(|w| w.id != exclude_id && w.life != life::Life::Kept && !w.life.is_settings())
+            .map(|w| w.app.clone())
+            .collect()
+    })
 }
 
 /// The most recently focused open main window (`Life::Open`): its id, native handle, and app

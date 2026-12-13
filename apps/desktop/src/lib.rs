@@ -444,6 +444,7 @@ pub(crate) fn rune_app(spec: AppSpec<App>) -> rune::App<App> {
                 if !focused {
                     popup::dismiss_rune_fallback(s, tx);
                 }
+                crate::connect::go_onboarding::on_focus(s, focused, tx);
             })
             .on_open_url(deep_links::open)
             // A sleep stops the window's clock but not the wall's: snoozed tabs re-check on wake.
@@ -588,6 +589,7 @@ pub fn run_native() {
         telemetry::startup("launch.gpu", rune::prewarm_gpu);
     }
     launch::last_exit::init_hooks();
+    let _unwind_guard = launch::last_exit::MainUnwindGuard::arm();
     notifications::take_activation(rune::extra_args());
     // A jump list from before the swap from OpenCode Desktop's Electron app starts the app with a task flag.
     #[cfg(windows)]
@@ -723,6 +725,7 @@ pub fn run_native() {
                 popup::dismiss_rune_fallback(s, tx);
             }
             crate::view::tab_preview::on_window_focus(s, focused, tx);
+            crate::connect::go_onboarding::on_focus(s, focused, tx);
         })
         .on_close(|s, _| {
             plugin_host::on_app_before_quit(Some(s));
