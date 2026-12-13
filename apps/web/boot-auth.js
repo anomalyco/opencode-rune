@@ -15,7 +15,7 @@ import {
   parsePairingInput,
   parseUrl,
   readBoundedBody,
-  redeemPairingLink,
+  redeemPairingCode,
   serverKey,
   stepConnect,
   tidy,
@@ -330,7 +330,7 @@ export function forgetRememberedServer(at) {
   clearLegacyCookies();
 }
 
-export function createAuthRuntime({ params, say, messagesReady, setStatus, stage, postDiag, getServer, setServer, getPassword, setHostedByServer, isHostedByServer, onConnect, onAuthRejected, onSignOut }) {
+export function createAuthRuntime({ params, say, messagesReady, setStatus, stage, postDiag, getServer, setServer, getBootTarget, getPassword, setHostedByServer, isHostedByServer, onConnect, onAuthRejected, onSignOut }) {
   let firstReads = { kind: 'idle' };
   let lastKnockInfo = null;
   let lastKnock = null;
@@ -640,7 +640,7 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
   }
 
   function resolveSignOutTarget() {
-    const inFlight = connectState.kind === 'verifyingCandidate'
+    const inFlightConnect = connectState.kind === 'verifyingCandidate'
       || connectState.kind === 'retryableCandidate'
       || connectState.kind === 'verifyingPassword'
       || connectState.kind === 'connected'
@@ -648,16 +648,18 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
       : connectState.kind === 'redeeming'
         ? connectState.targetBase
         : null;
-    return serverKey(inFlight ?? activeSession?.server ?? getServer() ?? params.get('server')) || null;
+    const inFlightBoot = getBootTarget?.() ?? null;
+    return serverKey(inFlightConnect ?? inFlightBoot ?? activeSession?.server ?? getServer() ?? params.get('server')) || null;
   }
 
   function dispatchConnect(event) {
     const { state, effects } = stepConnect(connectState, event);
     connectState = state;
-    if (event.type === 'signOut') abortConnectProbe();
     syncFormBusy();
     for (const effect of effects) {
-      if (effect.type === 'storeCandidate') {
+      if (effect.type === 'abortConnect') {
+        abortConnectProbe();
+      } else if (effect.type === 'storeCandidate') {
         storePendingCandidate(effect.server, effect.token, effect.code, effect.candidateKind);
         syncServerTarget(effect.server);
       } else if (effect.type === 'promoteToken') {
@@ -679,12 +681,16 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
           setHostedByServer(true);
         }
         showConnectError(effect);
-      } else if (effect.type === 'redeem') {
-        redeemPairingLink(effect.link).then(res => {
+      } else if (effect.type === 'redeemAttempt') {
+        abortConnectProbe();
+        const controller = new AbortController();
+        connectAbort = controller;
+        redeemPairingCode(effect.base, effect.code, controller.signal).then(res => {
+          if (connectAbort === controller) connectAbort = null;
           if (res.kind === 'ok') {
-            dispatchConnect({ type: 'redeemSucceeded', reqId: effect.reqId, server: res.server, token: res.token });
+            dispatchConnect({ type: 'redeemSucceeded', reqId: effect.reqId, urlIndex: effect.urlIndex, server: res.server, token: res.token });
           } else {
-            dispatchConnect({ type: 'redeemFailed', reqId: effect.reqId, reason: res.kind });
+            dispatchConnect({ type: 'redeemFailed', reqId: effect.reqId, urlIndex: effect.urlIndex, reason: res.kind });
           }
         });
       } else if (effect.type === 'verifyCandidate') {

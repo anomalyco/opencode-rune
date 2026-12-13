@@ -171,6 +171,19 @@ const isBusyState = state => (
   || state.kind === 'signedOut'
 );
 
+const REDEEM_FAILURE_RANK = {
+  unreachable: 1,
+  insecure: 2,
+  notServer: 3,
+  retryable: 4,
+  forbidden: 5,
+  expired: 6,
+};
+function mergeRedeemFailure(prev, next) {
+  if (!prev) return next;
+  return (REDEEM_FAILURE_RANK[next] ?? 0) > (REDEEM_FAILURE_RANK[prev] ?? 0) ? next : prev;
+}
+
 // Unified explicit connect/candidate state machine shared by `#pair=<code>` links, explicit URL
 // credentials (`#token=`/`?password=`/`?auth_token=`), reload resumption of outstanding pending
 // candidates, and `#connect` form submissions.
@@ -180,7 +193,7 @@ export function stepConnect(state, event) {
   if (state.kind === 'signedOut') return { state, effects: [] };
   switch (event.type) {
     case 'signOut':
-      return { state: { kind: 'signedOut' }, effects: [{ type: 'clearFirstReads' }] };
+      return { state: { kind: 'signedOut' }, effects: [{ type: 'abortConnect' }, { type: 'clearFirstReads' }] };
     case 'submitLink': {
       if (isBusyState(state)) return { state, effects: [] };
       if (state.kind === 'retryableCandidate' && state.candidateKind === 'pair' && event.link.code === state.code) {
@@ -200,8 +213,8 @@ export function stepConnect(state, event) {
       }
       const targetBase = event.link.urls[0] ?? '';
       return {
-        state: { kind: 'redeeming', reqId: event.reqId, source: event.source, link: event.link, targetBase },
-        effects: [{ type: 'redeem', reqId: event.reqId, link: event.link }],
+        state: { kind: 'redeeming', reqId: event.reqId, source: event.source, link: event.link, urlIndex: 0, targetBase, bestFailure: null },
+        effects: [{ type: 'redeemAttempt', reqId: event.reqId, urlIndex: 0, base: targetBase, code: event.link.code }],
       };
     }
     case 'submitUrlCandidate': {
@@ -254,6 +267,7 @@ export function stepConnect(state, event) {
     }
     case 'redeemSucceeded': {
       if (state.kind !== 'redeeming' || state.reqId !== event.reqId) return { state, effects: [] };
+      if (event.urlIndex !== undefined && event.urlIndex !== state.urlIndex) return { state, effects: [] };
       // Keep the unverified candidate separate from the verified session slot until /api/info succeeds.
       return {
         state: { kind: 'verifyingCandidate', reqId: event.reqId, source: state.source, server: event.server, token: event.token, code: state.link.code, candidateKind: 'pair' },
@@ -265,10 +279,29 @@ export function stepConnect(state, event) {
     }
     case 'redeemFailed': {
       if (state.kind !== 'redeeming' || state.reqId !== event.reqId) return { state, effects: [] };
+      if (event.urlIndex !== undefined && event.urlIndex !== state.urlIndex) return { state, effects: [] };
+      if (event.reason === 'aborted') {
+        return { state: { kind: 'idle' }, effects: [] };
+      }
+      if (event.reason === 'expired') {
+        return {
+          state: { kind: 'idle' },
+          effects: [{ type: 'showError', source: state.source, server: state.targetBase, reason: 'expired', isPairing: true }],
+        };
+      }
+      const bestFailure = mergeRedeemFailure(state.bestFailure, event.reason);
+      const nextIndex = state.urlIndex + 1;
+      if (nextIndex < state.link.urls.length) {
+        const nextBase = state.link.urls[nextIndex];
+        return {
+          state: { ...state, urlIndex: nextIndex, targetBase: nextBase, bestFailure },
+          effects: [{ type: 'redeemAttempt', reqId: state.reqId, urlIndex: nextIndex, base: nextBase, code: state.link.code }],
+        };
+      }
       // Redemption sent no existing stored token, so leave any stored sessions untouched.
       return {
         state: { kind: 'idle' },
-        effects: [{ type: 'showError', source: state.source, server: state.targetBase, reason: event.reason, isPairing: true }],
+        effects: [{ type: 'showError', source: state.source, server: state.link.urls[0] ?? state.targetBase, reason: bestFailure ?? event.reason, isPairing: true }],
       };
     }
     case 'candidateVerifySucceeded': {
@@ -340,12 +373,15 @@ export function stepConnect(state, event) {
 
 // Matches `packages/server/src/handlers/server.ts:46-61`: `GET /auth/connect/:code` with
 // `Accept: application/json` redeems the code and returns `{ token }` with zero cookies.
-export async function redeemPairingCode(base, code) {
+export async function redeemPairingCode(base, code, signal = null) {
   const cleanBase = normalizeBase(base);
   const cleanCode = (code ?? '').trim();
+  if (signal?.aborted) return { kind: 'aborted' };
   if (!cleanBase || !VALID_PAIR_CODE.test(cleanCode)) return { kind: 'notServer' };
   if (isBlockedHttp(cleanBase)) return { kind: 'insecure' };
   const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  if (signal) signal.addEventListener('abort', onAbort, { once: true });
   const timer = setTimeout(() => controller.abort(), REDEEM_TIMEOUT_MS);
   try {
     const redeemUrl = `${cleanBase}/auth/connect/${encodeURIComponent(cleanCode)}`;
@@ -357,6 +393,10 @@ export async function redeemPairingCode(base, code) {
       redirect: 'manual',
       signal: controller.signal,
     });
+    if (signal?.aborted) {
+      response.body?.cancel().catch(() => {});
+      return { kind: 'aborted' };
+    }
     if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) return { kind: 'notServer' };
     if (response.status === 401 || response.status === 410) return { kind: 'expired' };
     if (response.status === 403) return { kind: 'forbidden' };
@@ -365,6 +405,7 @@ export async function redeemPairingCode(base, code) {
     const contentType = response.headers.get('content-type') ?? '';
     if (contentType && !/\bjson\b/i.test(contentType)) return { kind: 'notServer' };
     const done = await readBoundedBody(response, redeemUrl, REDEEM_MAX_BYTES);
+    if (signal?.aborted) return { kind: 'aborted' };
     if (done.exceeded) return { kind: 'notServer' };
     let body = null;
     try { body = JSON.parse(new TextDecoder().decode(done.body)); } catch {}
@@ -372,31 +413,20 @@ export async function redeemPairingCode(base, code) {
     if (!token) return { kind: 'notServer' };
     return { kind: 'ok', server: cleanBase, token };
   } catch {
-    return { kind: 'unreachable' };
+    return signal?.aborted ? { kind: 'aborted' } : { kind: 'unreachable' };
   } finally {
     clearTimeout(timer);
+    if (signal) signal.removeEventListener('abort', onAbort);
   }
 }
 
-export async function redeemPairingLink(link) {
-  let sawExpired = false;
-  let sawForbidden = false;
-  let sawRetryable = false;
-  let sawInsecure = false;
-  let sawNotServer = false;
+export async function redeemPairingLink(link, signal = null) {
+  let bestFailure = null;
   for (const base of link.urls) {
-    const res = await redeemPairingCode(base, link.code);
-    if (res.kind === 'ok') return res;
-    if (res.kind === 'expired') { sawExpired = true; break; }
-    if (res.kind === 'forbidden') sawForbidden = true;
-    else if (res.kind === 'retryable') sawRetryable = true;
-    else if (res.kind === 'insecure') sawInsecure = true;
-    else if (res.kind === 'notServer') sawNotServer = true;
+    if (signal?.aborted) return { kind: 'aborted' };
+    const res = await redeemPairingCode(base, link.code, signal);
+    if (res.kind === 'ok' || res.kind === 'aborted' || res.kind === 'expired') return res;
+    bestFailure = mergeRedeemFailure(bestFailure, res.kind);
   }
-  if (sawExpired) return { kind: 'expired' };
-  if (sawForbidden) return { kind: 'forbidden' };
-  if (sawRetryable) return { kind: 'retryable' };
-  if (sawInsecure && !sawNotServer) return { kind: 'insecure' };
-  if (sawNotServer) return { kind: 'notServer' };
-  return { kind: 'unreachable' };
+  return { kind: bestFailure ?? 'unreachable' };
 }

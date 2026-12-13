@@ -76,48 +76,117 @@ function localeId() {
   return 'en';
 }
 const initialLocale = needsSlash ? 'en' : localeId();
-let localeReady = initialLocale === 'en';
-let localeLoaded = initialLocale === 'en';
+
+// Explicit locale catalog state machine:
+// `idle | loading | fallback | retrying | loaded`.
+let localeState = { kind: 'idle', id: initialLocale, promise: Promise.resolve() };
+const isLocaleReady = () => localeState.kind === 'loaded' || localeState.kind === 'fallback' || localeState.kind === 'retrying';
 
 const { setStatus, refreshStatus } = createStatusController({
   status: statusEl,
   skeleton: skeletonEl,
   say,
-  isLocaleReady: () => localeReady,
+  isLocaleReady,
 });
+
+function stepLocale(state, event) {
+  switch (event.type) {
+    case 'start':
+      if (state.kind !== 'idle') return { state, effects: [] };
+      if (event.needsSlash) {
+        return { state: { kind: 'loaded', id: state.id, promise: event.donePromise }, effects: [] };
+      }
+      if (state.id === 'en') {
+        return {
+          state: { kind: 'loaded', id: state.id, promise: event.donePromise },
+          effects: [{ type: 'applyDocumentMeta', id: state.id }, { type: 'applyMessages' }, { type: 'refreshStatus' }],
+        };
+      }
+      return {
+        state: { kind: 'loading', id: state.id, promise: event.promise, resolve: event.resolve },
+        effects: [{ type: 'applyDocumentMeta', id: state.id }, { type: 'fetchCatalog', id: state.id }],
+      };
+    case 'fetchSucceeded':
+      if (state.kind !== 'loading' && state.kind !== 'retrying') return { state, effects: [] };
+      return {
+        state: { kind: 'loaded', id: state.id, promise: state.promise },
+        effects: [
+          { type: 'installCatalog', id: state.id, raw: event.raw, parsed: event.parsed },
+          { type: 'applyMessages' },
+          ...(state.kind === 'loading' ? [{ type: 'refreshStatus' }] : []),
+          { type: 'resolveWaiter', resolve: state.resolve },
+        ],
+      };
+    case 'fetchFailed':
+      if (state.kind !== 'loading' && state.kind !== 'retrying') return { state, effects: [] };
+      return {
+        state: { kind: 'fallback', id: state.id, promise: state.promise },
+        effects: [
+          ...(state.kind === 'loading' ? [{ type: 'applyMessages' }, { type: 'refreshStatus' }] : []),
+          { type: 'resolveWaiter', resolve: state.resolve },
+        ],
+      };
+    case 'retry':
+      if (state.kind !== 'fallback') return { state, effects: [] };
+      return {
+        state: { kind: 'retrying', id: state.id, promise: event.promise, resolve: event.resolve },
+        effects: [{ type: 'fetchCatalog', id: state.id }],
+      };
+    default:
+      return { state, effects: [] };
+  }
+}
+
+function dispatchLocale(event) {
+  const { state, effects } = stepLocale(localeState, event);
+  localeState = state;
+  for (const effect of effects) {
+    if (effect.type === 'applyDocumentMeta') {
+      const meta = (PAGE.locales ?? []).find(([k]) => k === effect.id);
+      document.documentElement.lang = meta?.[1] ?? effect.id;
+      document.documentElement.dir = meta?.[2] ? 'rtl' : 'ltr';
+    } else if (effect.type === 'installCatalog') {
+      window.opencodeInitialLocale = [effect.id, effect.raw];
+      messages = effect.parsed;
+    } else if (effect.type === 'applyMessages') {
+      for (const el of document.querySelectorAll('[data-say]')) el.textContent = say(el.dataset.say);
+    } else if (effect.type === 'refreshStatus') {
+      refreshStatus();
+    } else if (effect.type === 'resolveWaiter') {
+      effect.resolve?.();
+    } else if (effect.type === 'fetchCatalog') {
+      fetch(`i18n/${effect.id}.json`, { credentials: 'omit' })
+        .then(async response => {
+          if (!response.ok) { dispatchLocale({ type: 'fetchFailed' }); return; }
+          const raw = await response.text();
+          const parsed = JSON.parse(raw);
+          dispatchLocale({ type: 'fetchSucceeded', raw, parsed });
+        })
+        .catch(() => dispatchLocale({ type: 'fetchFailed' }));
+    }
+  }
+}
+
+let resolveInitialMessages = null;
+const initialMessagesPromise = new Promise(resolve => { resolveInitialMessages = resolve; });
+dispatchLocale({
+  type: 'start',
+  needsSlash,
+  donePromise: Promise.resolve(),
+  promise: initialMessagesPromise,
+  resolve: resolveInitialMessages,
+});
+const messagesReady = localeState.promise;
 
 if (!needsSlash) {
   setStatus(hasJspi ? { kind: 'loading' } : { kind: 'error', key: 'rune.web.needsJspi', text: say('rune.web.needsJspi') });
 }
 
-async function fetchLocaleCatalog(id) {
-  try {
-    const response = await fetch(`i18n/${id}.json`, { credentials: 'omit' });
-    if (response.ok) {
-      const raw = await response.text();
-      window.opencodeInitialLocale = [id, raw];
-      messages = JSON.parse(raw);
-      localeLoaded = true;
-    }
-  } catch {}
-}
-const messagesReady = (async () => {
-  if (needsSlash) return;
-  const id = initialLocale;
-  const meta = (PAGE.locales ?? []).find(([k]) => k === id);
-  document.documentElement.lang = meta?.[1] ?? id;
-  document.documentElement.dir = meta?.[2] ? 'rtl' : 'ltr';
-  if (id !== 'en') await fetchLocaleCatalog(id);
-  localeReady = true;
-  for (const el of document.querySelectorAll('[data-say]')) el.textContent = say(el.dataset.say);
-  refreshStatus();
-})();
-let localeLoadPromise = messagesReady;
 function retryLocaleIfNeeded() {
-  if (localeLoaded || initialLocale === 'en') return;
-  localeLoadPromise = fetchLocaleCatalog(initialLocale).then(() => {
-    for (const el of document.querySelectorAll('[data-say]')) el.textContent = say(el.dataset.say);
-  });
+  if (localeState.kind !== 'fallback') return;
+  let resolveRetry = null;
+  const retryPromise = new Promise(resolve => { resolveRetry = resolve; });
+  dispatchLocale({ type: 'retry', promise: retryPromise, resolve: resolveRetry });
 }
 
 const stages = window.runeStages = [];
@@ -161,18 +230,19 @@ function canReloadForPoisonedModule() {
   if (!navigator.onLine) return false;
   try { return !sessionStorage.getItem(OFFLINE_RELOAD_KEY); } catch { return false; }
 }
-function triggerPoisonedModuleReload() {
-  try { sessionStorage.setItem(OFFLINE_RELOAD_KEY, '1'); } catch { return false; }
+function writePoisonedReloadGuard() {
+  try { sessionStorage.setItem(OFFLINE_RELOAD_KEY, '1'); return true; } catch { return false; }
+}
+function performPoisonedModuleReload() {
   if (noFrameTimer !== null) { clearTimeout(noFrameTimer); noFrameTimer = null; }
   location.reload();
-  return true;
 }
 function clearOfflineReloadGuard() {
   try { sessionStorage.removeItem(OFFLINE_RELOAD_KEY); } catch {}
 }
 
 // Explicit Wasm load & offline recovery state machine:
-// `idle | retryingOffline | loading | loadingRetry | ready | failed(cause) | failedRetry(cause) | reloading`.
+// `idle | retryingOffline | loading | loadingRetry | ready | failed(cause) | failedRetry(cause) | requestingPoisonedReload | reloading`.
 let wasmLoadSeq = 0;
 let wasmState = { kind: 'idle', appModule: null };
 const isLoadingWasm = state => state.kind === 'loading' || state.kind === 'loadingRetry';
@@ -205,12 +275,22 @@ function stepWasmLoad(state, event) {
       return { state: next, effects: [{ type: 'startLoad', attemptId: event.attemptId, appModule: next.appModule }] };
     }
     case 'ensureBootLoad': {
-      if (isLoadingWasm(state) || state.kind === 'ready' || state.kind === 'reloading') {
+      if (isLoadingWasm(state) || state.kind === 'ready' || state.kind === 'reloading' || state.kind === 'requestingPoisonedReload') {
         return { state, effects: [] };
       }
       if (isFailedWasm(state)) {
         if (state.cause === 'offlinePoisoned' && event.online && event.canReloadPoisoned) {
-          return { state: { kind: 'reloading' }, effects: [{ type: 'reloadForPoisonedModule' }] };
+          return {
+            state: {
+              kind: 'requestingPoisonedReload',
+              origin: 'ensureBoot',
+              attemptId: event.attemptId,
+              appModule: state.appModule ?? null,
+              error: state.error,
+              failedKind: state.kind,
+            },
+            effects: [{ type: 'writePoisonedReloadGuard' }],
+          };
         }
         if (state.cause === 'wasmMismatch') {
           return {
@@ -274,8 +354,8 @@ function stepWasmLoad(state, event) {
       return { state, effects: [] };
     }
     case 'bootLoadFailed': {
-      if (state.kind === 'reloading') return { state, effects: [] };
-      if (event.attemptId !== null && 'attemptId' in state && state.attemptId !== event.attemptId) {
+      if (state.kind === 'reloading' || state.kind === 'requestingPoisonedReload') return { state, effects: [] };
+      if ('attemptId' in state && state.attemptId !== event.attemptId) {
         return { state, effects: [] };
       }
       const isRetry = state.kind === 'loadingRetry' || state.kind === 'failedRetry';
@@ -286,7 +366,17 @@ function stepWasmLoad(state, event) {
       const appModule = state.appModule ?? null;
       const nextFailedKind = isRetry ? 'failedRetry' : 'failed';
       if (cause === 'offlinePoisoned' && event.online && event.canReloadPoisoned) {
-        return { state: { kind: 'reloading' }, effects: [{ type: 'reloadForPoisonedModule' }] };
+        return {
+          state: {
+            kind: 'requestingPoisonedReload',
+            origin: 'bootFailed',
+            attemptId: event.attemptId,
+            appModule,
+            error: event.error,
+            failedKind: nextFailedKind,
+          },
+          effects: [{ type: 'writePoisonedReloadGuard' }],
+        };
       }
       if ((cause === 'offline' || cause === 'offlinePoisoned') && event.online && !isRetry) {
         return {
@@ -313,7 +403,52 @@ function stepWasmLoad(state, event) {
     }
     case 'retryFromOffline': {
       if (isFailedWasm(state) && state.cause === 'offlinePoisoned' && event.online && event.canReloadPoisoned) {
+        return {
+          state: {
+            kind: 'requestingPoisonedReload',
+            origin: 'retryFromOffline',
+            attemptId: state.attemptId,
+            appModule: state.appModule ?? null,
+            error: state.error,
+            failedKind: state.kind,
+          },
+          effects: [{ type: 'writePoisonedReloadGuard' }],
+        };
+      }
+      return {
+        state: { kind: 'idle', appModule: state.appModule ?? null },
+        effects: [{ type: 'retryBoot' }],
+      };
+    }
+    case 'poisonedReloadGuardResult': {
+      if (state.kind !== 'requestingPoisonedReload') return { state, effects: [] };
+      if (event.written) {
         return { state: { kind: 'reloading' }, effects: [{ type: 'reloadForPoisonedModule' }] };
+      }
+      // Guard write failed (for example sessionStorage quota); never enter reloading.
+      // Continue a bounded load retry or restore an actionable offline error state.
+      if (state.origin === 'ensureBoot') {
+        const next = {
+          kind: 'loadingRetry',
+          attemptId: state.attemptId,
+          appModule: state.appModule ?? null,
+          moduleStatus: 'pending',
+          compiled: null,
+          ready: null,
+        };
+        return { state: next, effects: [{ type: 'startLoad', attemptId: state.attemptId, appModule: next.appModule }] };
+      }
+      if (state.origin === 'bootFailed') {
+        if (state.failedKind === 'failed') {
+          return {
+            state: { kind: 'retryingOffline', appModule: state.appModule ?? null },
+            effects: [{ type: 'retryOfflineBoot' }],
+          };
+        }
+        return {
+          state: { kind: 'failedRetry', attemptId: state.attemptId, appModule: state.appModule ?? null, error: state.error, cause: 'offlinePoisoned' },
+          effects: [{ type: 'showOffline', error: state.error }],
+        };
       }
       return {
         state: { kind: 'idle', appModule: state.appModule ?? null },
@@ -378,17 +513,26 @@ function startWasmPromises(attemptId, cachedAppModule) {
 function dispatchWasmLoad(event) {
   const { state, effects } = stepWasmLoad(wasmState, event);
   wasmState = state;
+  const out = [];
   for (const effect of effects) {
     if (effect.type === 'startLoad') {
       const { compiled, ready } = startWasmPromises(effect.attemptId, effect.appModule);
       dispatchWasmLoad({ type: 'attachPromises', attemptId: effect.attemptId, compiled, ready });
+      out.push(effect);
+    } else if (effect.type === 'writePoisonedReloadGuard') {
+      const written = writePoisonedReloadGuard();
+      out.push(...dispatchWasmLoad({ type: 'poisonedReloadGuardResult', written }));
     } else if (effect.type === 'clearOfflineReloadGuard') {
       clearOfflineReloadGuard();
+      out.push(effect);
     } else if (effect.type === 'reloadForPoisonedModule') {
-      triggerPoisonedModuleReload();
+      performPoisonedModuleReload();
+      out.push(effect);
+    } else {
+      out.push(effect);
     }
   }
-  return effects;
+  return out;
 }
 if (!needsSlash && hasJspi) {
   dispatchWasmLoad({ type: 'startEager', attemptId: ++wasmLoadSeq });
@@ -607,6 +751,11 @@ function stepBootPhase(state, event) {
         effects: [],
         action: 'unverified',
       };
+    case 'probeFinished':
+      if (state.kind === 'probing' && state.verifyId === event.verifyId) {
+        return { state: { kind: 'idle' }, effects: [], action: 'none' };
+      }
+      return { state, effects: [], action: 'none' };
     case 'probeRejected':
       if (state.kind === 'rejected') return { state, effects: [], action: 'ignore' };
       if ((state.kind === 'probing' || state.kind === 'optimisticPending' || state.kind === 'optimisticRunning') && state.verifyId !== event.verifyId) {
@@ -654,6 +803,16 @@ const queryServer = params.get('server');
 const rememberedServer = isPlayground ? null : remembered();
 let server = isPlayground ? null : (queryServer ?? rememberedServer);
 
+const getBootTarget = () => (
+  bootPhase.kind === 'probing'
+  || bootPhase.kind === 'optimisticPending'
+  || bootPhase.kind === 'optimisticRunning'
+  || bootPhase.kind === 'readyVerified'
+  || bootPhase.kind === 'readyUnverified'
+    ? (bootPhase.server || null)
+    : null
+);
+
 const auth = createAuthRuntime({
   params,
   say,
@@ -663,6 +822,7 @@ const auth = createAuthRuntime({
   postDiag,
   getServer: () => server,
   setServer: v => { server = v; },
+  getBootTarget,
   getPassword: () => password,
   setHostedByServer: v => { hostedByServer = v; },
   isHostedByServer: () => hostedByServer,
@@ -696,18 +856,17 @@ async function boot() {
   const seq = ++bootSeq;
   stage(isPlayground ? 'playground' : 'signedin', isPlayground ? 'preview' : signIn);
   setStatus({ kind: 'loading' });
-  let drawn = false;
-  let compiled = false;
-  let loadAttemptId = null;
-  const onDrawn = () => { drawn = true; };
-  const abortPendingBoot = () => {
-    document.removeEventListener('runepresent', onDrawn);
+  const clearNoFrameTimer = () => {
     if (noFrameTimer !== null) { clearTimeout(noFrameTimer); noFrameTimer = null; }
   };
-  document.addEventListener('runepresent', onDrawn, { once: true });
-  if (noFrameTimer !== null) { clearTimeout(noFrameTimer); noFrameTimer = null; }
+  const abortPendingBoot = () => {
+    document.removeEventListener('runepresent', clearNoFrameTimer);
+    clearNoFrameTimer();
+  };
+  document.addEventListener('runepresent', clearNoFrameTimer, { once: true });
+  clearNoFrameTimer();
   if (!isPlayground) {
-    noFrameTimer = setTimeout(() => { if (!drawn) unstarted('no-frame-45s', statusEl?.textContent ?? ''); }, 45000);
+    noFrameTimer = setTimeout(() => { noFrameTimer = null; unstarted('no-frame-45s', statusEl?.textContent ?? ''); }, 45000);
     if (bootPhase.kind === 'optimisticPending') { try { auth.startFirstReads(bootPhase.at, bootPhase.given); } catch {} }
     else if (bootPhase.kind === 'readyVerified') { try { auth.startFirstReads(); } catch {} }
     else auth.clearFirstReads();
@@ -748,24 +907,49 @@ async function boot() {
     }
     return false;
   };
+  if (!hasJspi) {
+    await messagesReady;
+    if (seq !== bootSeq || bootPhase.kind === 'rejected' || bootPhase.kind === 'signedOut') { abortPendingBoot(); return; }
+    failBootWithError(new Error(say('rune.web.needsJspi')));
+    return;
+  }
+  const loadEffects = dispatchWasmLoad({
+    type: 'ensureBootLoad',
+    attemptId: ++wasmLoadSeq,
+    online: navigator.onLine,
+    canReloadPoisoned: canReloadForPoisonedModule(),
+    isPlayground,
+  });
+  if (wasmState.kind === 'reloading') { abortPendingBoot(); return; }
+  if (await applyWasmBootEffects(loadEffects)) return;
+  if (!isLoadingWasm(wasmState) && wasmState.kind !== 'ready') { abortPendingBoot(); return; }
+  const loadAttempt = { attemptId: wasmState.attemptId, ready: wasmState.ready };
+  let app = null;
   try {
-    if (!hasJspi) { await messagesReady; throw new Error(say('rune.web.needsJspi')); }
-    const loadEffects = dispatchWasmLoad({
-      type: 'ensureBootLoad',
-      attemptId: ++wasmLoadSeq,
+    ({ app } = await loadAttempt.ready);
+  } catch (caught) {
+    abortPendingBoot();
+    if (seq !== bootSeq || bootPhase.kind === 'rejected' || bootPhase.kind === 'signedOut') return;
+    const failure = unpackWasmFailure(caught);
+    const effects = dispatchWasmLoad({
+      type: 'bootLoadFailed',
+      attemptId: loadAttempt.attemptId,
+      error: failure.error,
+      stage: failure.stage,
+      failedOnline: failure.failedOnline,
       online: navigator.onLine,
+      isMismatch: isWasmMismatchError(failure.error),
       canReloadPoisoned: canReloadForPoisonedModule(),
       isPlayground,
     });
-    if (wasmState.kind === 'reloading') { abortPendingBoot(); return; }
-    if (await applyWasmBootEffects(loadEffects)) return;
-    if (isLoadingWasm(wasmState) || wasmState.kind === 'ready') loadAttemptId = wasmState.attemptId;
-    const readyPromise = wasmState.ready;
-    const { app } = await readyPromise;
-    if (seq !== bootSeq || bootPhase.kind === 'rejected' || bootPhase.kind === 'signedOut') { abortPendingBoot(); return; }
-    compiled = true;
+    if (await applyWasmBootEffects(effects)) return;
+    failBootWithError(failure.error);
+    return;
+  }
+  if (seq !== bootSeq || bootPhase.kind === 'rejected' || bootPhase.kind === 'signedOut') { abortPendingBoot(); return; }
+  try {
     stage('compiled');
-    await localeLoadPromise;
+    await localeState.promise;
     if (seq !== bootSeq || bootPhase.kind === 'rejected' || bootPhase.kind === 'signedOut') { abortPendingBoot(); return; }
     const startAction = dispatchBootPhase({ type: 'startApp' });
     if (startAction === 'abortBoot' || startAction === 'signedOut') { abortPendingBoot(); return; }
@@ -830,22 +1014,7 @@ async function boot() {
   } catch (caught) {
     abortPendingBoot();
     if (seq !== bootSeq || bootPhase.kind === 'rejected' || bootPhase.kind === 'signedOut') return;
-    const failure = unpackWasmFailure(caught);
-    if (!compiled && hasJspi) {
-      const effects = dispatchWasmLoad({
-        type: 'bootLoadFailed',
-        attemptId: loadAttemptId,
-        error: failure.error,
-        stage: failure.stage,
-        failedOnline: failure.failedOnline,
-        online: navigator.onLine,
-        isMismatch: isWasmMismatchError(failure.error),
-        canReloadPoisoned: canReloadForPoisonedModule(),
-        isPlayground,
-      });
-      if (await applyWasmBootEffects(effects)) return;
-    }
-    failBootWithError(failure.error);
+    failBootWithError(caught);
   }
 }
 
@@ -886,12 +1055,15 @@ async function probeSameOrigin({ fallback = true } = {}) {
     return true;
   }
   if (result.answer === 'password') {
+    dispatchBootPhase({ type: 'probeRejected', verifyId });
     hostedByServer = true;
+    server = serverKey(origin);
     if (given) auth.report('open', origin, given, kept ? 'kept' : 'address');
     await revokeRejectedCredential(origin, authOf(given));
     auth.ask(origin, given ? () => auth.refused(origin, given) : () => say('rune.web.connect.needsPassword'), given ? (kept ? 'kept password refused' : 'password in the address refused') : 'needs a password');
     return true;
   }
+  dispatchBootPhase({ type: 'probeFinished', verifyId });
   if (fallback) auth.ask(null, null, 'no server');
   return false;
 }
