@@ -2,8 +2,8 @@
 //! decide (`protocol::decide`), and stream the chosen archive or delta patch while hashing and
 //! reporting progress. Runs on the updater's worker thread.
 //!
-//! Every request names itself `User-Agent: opencode/<channel>/<version>` and nothing else about
-//! the install (no query string, no install id), and the manifest is revalidated with
+//! Every request names itself `User-Agent: opencode/<channel>/<version>/desktop` and nothing else
+//! about the install (no query string, no install id), and the manifest is revalidated with
 //! `If-None-Match` and the last `ETag` (`release:docs/protocol.md`, "URLs").
 
 use std::io::{Read as _, Write as _};
@@ -179,10 +179,11 @@ impl Engine {
         }
     }
 
-    /// `<app>/<channel>/<version>`: the app, the channel this build was published on and its
-    /// version, e.g. `opencode/dev/0.0.0-dev-171`.
+    /// `<app>/<channel>/<version>/desktop`: the app, the channel this build was published on, its
+    /// version, and the desktop client tag (e.g. `opencode/dev/0.0.0-dev-171/desktop`) so
+    /// `opencode.ai/update`'s semver parser never misparses desktop User-Agents.
     fn user_agent(&self) -> String {
-        format!("{}/{}/{}", protocol::APP_NAME, self.facts.channel, self.facts.version)
+        format!("{}/{}/{}/{}", protocol::APP_NAME, self.facts.channel, self.facts.version, protocol::UPDATE_NAME)
     }
 
     /// The manifest's text: fresh, or the cached one when the service answers 304.
@@ -424,7 +425,7 @@ impl Engine {
 
     /// Direct download URL for `target_slug` on this engine's feed and channel.
     pub fn artifact_url(&self, target_slug: &str) -> String {
-        format!("{}/{}/{}/{}/{target_slug}", self.facts.service.trim_end_matches('/'), protocol::APP_NAME, protocol::ARTIFACT_NAME, self.facts.channel)
+        protocol::artifact_url(&self.facts.service, &self.facts.channel, target_slug)
     }
 
     /// Validates an external update URL and records it for the harness; `Ok(None)` if recorded.

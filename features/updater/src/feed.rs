@@ -125,28 +125,35 @@ pub fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
 }
 
-/// True for an `http://` URL whose authority targets loopback (`127.0.0.1`, `localhost`, `[::1]`)
-/// with no userinfo.
-pub fn loopback(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("http://") else {
-        return false;
+/// Extracts `(host, path)` from an `http(s)://` URL with no userinfo, rejecting malformed IPv6
+/// brackets and empty hosts.
+pub(crate) fn url_host_and_path(url: &str) -> Option<(&str, &str)> {
+    let (_, rest) = url.split_once("://")?;
+    let without_qf = rest.split(['?', '#']).next().unwrap_or_default();
+    let (authority, path) = match without_qf.find('/') {
+        Some(idx) => (&without_qf[..idx], &without_qf[idx..]),
+        None => (without_qf, ""),
     };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     if authority.contains('@') {
-        return false;
+        return None;
     }
     let host = if let Some(after) = authority.strip_prefix('[') {
-        let Some((h, tail)) = after.split_once(']') else {
-            return false;
-        };
+        let (h, tail) = after.split_once(']')?;
         if !tail.is_empty() && !tail.starts_with(':') {
-            return false;
+            return None;
         }
         h
     } else {
         authority.split(':').next().unwrap_or_default()
     };
-    matches!(host, "127.0.0.1" | "localhost" | "::1")
+    (!host.is_empty()).then_some((host, path))
+}
+
+/// True for an `http://` URL whose authority targets loopback (`127.0.0.1`, `localhost`, `[::1]`)
+/// with no userinfo.
+pub fn loopback(url: &str) -> bool {
+    url.starts_with("http://")
+        && url_host_and_path(url).is_some_and(|(host, _)| matches!(host, "127.0.0.1" | "localhost" | "::1"))
 }
 
 /// True when `url` is permitted for update manifest or payload fetches: `https://` everywhere,
