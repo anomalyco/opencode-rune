@@ -667,9 +667,10 @@ fn has_row_in_span<S: TimelineHost>(s: &S, t: &Transcript, mi: usize, key: &str)
     span::project(s, t, &inp, start..end, end == inp.shown).chunks.iter().any(|c| c.iter().any(|r| r.key == key))
 }
 
-/// Whether transcript `t` has a row keyed `key`: answers common message-keyed rows (`u-`, `ui-`,
-/// `d-`, `cmp-`, `t-`, `e-`, `td-`, `th-`, `tail-`, `n-`, `c-msg_*`) via `TranscriptIndex`
-/// in O(1) or a single local turn span, falling back to full `rows(s, t)` only for tool-call keys.
+/// Whether transcript `t` has a row keyed `key`: answers unambiguous message-keyed rows (`u-`,
+/// `ui-`, `d-`, `cmp-`, `t-`, `e-`, `td-`, `th-`, `tail-`, non-switch `n-`) via `TranscriptIndex`
+/// in O(1) or a single local turn span, falling back to authoritative `rows(s, t)` for switch
+/// notices (which can collapse across blank prompts) and ambiguous tool-call / `c-*` keys.
 pub fn has_row<S: TimelineHost>(s: &S, t: &Transcript, key: &str) -> bool {
     let revert = s.session_revert(&t.session);
     let shown = t.visible_len(revert);
@@ -723,17 +724,16 @@ pub fn has_row<S: TimelineHost>(s: &S, t: &Transcript, key: &str) -> bool {
         if t.hot_index_of("").is_none() { return false; }
     }
     if let Some(id) = key.strip_prefix("n-") {
-        if let Some(mi) = t.hot_index_of(id) { return mi < shown && has_row_in_span(s, t, mi, key); }
-        let detail = s.timeline_detail();
-        return revert.is_none() && s.inbox_for(&t.session).is_some_and(|i| {
-            i.waiting_notices().any(|n| n.id == id && !echoes_user_shell_in(t, shown, n) && crate::detail::notice_placement(n, &detail) != crate::detail::Placement::Hidden && turns::notice_row_key(n, &detail) == key)
-        });
-    }
-    if let Some(rest) = key.strip_prefix("c-") && let Some((id, suf)) = rest.rsplit_once('-') && id.starts_with("msg_") && (is_digits(suf) || suf.strip_prefix('t').is_some_and(is_digits)) {
-        return t.hot_index_of(id).is_some_and(|mi| mi < shown && has_row_in_span(s, t, mi, key));
-    }
-    if let Some(id) = key.strip_prefix("c-ev-").or_else(|| key.strip_prefix("a-")).or_else(|| key.strip_prefix("c-")) && let Some(mi) = t.hot_index_of(id) {
-        return mi < shown && has_row_in_span(s, t, mi, key);
+        if let Some(mi) = t.hot_index_of(id) {
+            if mi >= shown { return false; }
+            let is_switch = matches!(t.messages.get(mi), Some(Message::Notice(n)) if matches!(n.kind, model::NoticeKind::Agent { .. } | model::NoticeKind::Model { .. } | model::NoticeKind::Moved { .. }));
+            if !is_switch { return has_row_in_span(s, t, mi, key); }
+        } else {
+            let detail = s.timeline_detail();
+            return revert.is_none() && s.inbox_for(&t.session).is_some_and(|i| {
+                i.waiting_notices().any(|n| n.id == id && !echoes_user_shell_in(t, shown, n) && crate::detail::notice_placement(n, &detail) != crate::detail::Placement::Hidden && turns::notice_row_key(n, &detail) == key)
+            });
+        }
     }
     rows(s, t).iter().any(|r| r.key == key)
 }

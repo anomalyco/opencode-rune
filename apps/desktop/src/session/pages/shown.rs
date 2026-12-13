@@ -15,12 +15,18 @@ impl Pages {
     /// tracking for `id` when its pagination cursors are invalidated (revert, compaction, or
     /// `400 InvalidCursorError`).
     pub(super) fn invalidate_session(&self, id: &str) {
-        let mut guard = self.shared.lock_mut();
-        let QueueState::Running(q) = &mut *guard else { return };
-        q.ready.retain(|e| e.page().key.id != id);
-        q.jobs.retain(|j| !(j.key.id == id && j.cursor.is_some() && !j.one));
-        q.failed.retain(|k, _| k.id != id);
-        q.bridge_users.remove(id);
+        let mut dropped = Vec::new();
+        {
+            let mut guard = self.shared.lock_mut();
+            let QueueState::Running(q) = &mut *guard else { return };
+            ready::evict_id(&mut q.ready, id, &mut dropped);
+            q.jobs.retain(|j| !(j.key.id == id && j.cursor.is_some() && !j.one));
+            q.failed.retain(|k, _| k.id != id);
+            q.bridge_users.remove(id);
+        }
+        if !dropped.is_empty() {
+            opencode_ui::drop_off_ui(dropped);
+        }
     }
 
     /// Whether `key` is already loaded (or live-synced + adopted), queued, or in flight at the
@@ -33,7 +39,7 @@ impl Pages {
         let QueueState::Running(q) = &*guard else { return false };
         ready::has_key(&q.ready, key, q.epoch)
             || (synced
-                && q.ready.iter().any(|e| {
+                && q.ready.entries.iter().any(|e| {
                     matches!(e, ready::ReadyEntry::Adopted(p) if p.epoch == q.epoch && p.key == *key && p.explicit_open)
                 }))
             || q.active.contains(&(q.epoch, key.clone(), None, true))
@@ -236,13 +242,12 @@ impl crate::App {
         let key = self.page_key(id);
         let cur_epoch = pages.epoch();
         let cached = if synced { pages.peek(id).map_or(ready::OpenCache::Miss, ready::OpenCache::Adopted) } else { pages.take_for_open(id) };
-        let fresh = matches!(&cached, ready::OpenCache::Loaded { entry, .. } if entry.page.epoch == cur_epoch && entry.page.key == key && entry.page.explicit_open)
+        let fresh = matches!(&cached, ready::OpenCache::ClaimedDelivery(e) | ready::OpenCache::Cached(e) if e.page.epoch == cur_epoch && e.page.key == key && e.page.explicit_open)
             || (has_t && matches!(&cached, ready::OpenCache::Adopted(p) if p.epoch == cur_epoch && p.key == key && p.explicit_open));
         if !synced || key.updated == 0 || crate::reconnect::down(self) || !fresh { pages.request(key, true); }
         match cached {
-            ready::OpenCache::Loaded { entry, unpolled } => {
-                if unpolled
-                    && entry.page.epoch == cur_epoch
+            ready::OpenCache::ClaimedDelivery(entry) => {
+                if entry.page.epoch == cur_epoch
                     && (entry.page.explicit_open || !self.pages.sync.live(&entry.page.key.id))
                 {
                     self.judge_sends_by_page(&entry.page.key.id, entry.messages());
@@ -250,6 +255,7 @@ impl crate::App {
                 }
                 self.show_page_owned(*entry, !fresh, tx);
             }
+            ready::OpenCache::Cached(entry) => self.show_page_owned(*entry, !fresh, tx),
             ready::OpenCache::Adopted(page) if synced => self.schedule_history(&page, tx),
             ready::OpenCache::Adopted(_) | ready::OpenCache::Miss => {}
         }
@@ -536,7 +542,7 @@ impl crate::App {
             }
             super::DeliveredOutcome::Ready { slot_id, key, explicit_open, read_of } => {
                 if let Some(pool) = &self.pages.pool {
-                    pool.mark_ready_polled(slot_id);
+                    pool.settle_unadopted_delivery(slot_id);
                 }
                 (key.id, read_of, explicit_open)
             }

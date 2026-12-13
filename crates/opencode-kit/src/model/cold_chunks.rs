@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 pub(super) use self::codec::{
     read_assistant_core, read_compaction, read_notice_core, write_assistant_core, write_compaction,
@@ -529,9 +529,27 @@ impl Transcript {
     }
 
     /// Prepends strictly older disjoint history `messages` before `self.cold.chunks()[0]` as raw
-    /// cold chunk(s) without decompressing any existing cold chunk on the UI thread.
+    /// cold chunk(s) without decompressing any existing cold chunk on the UI thread. Returns `false`
+    /// if incoming IDs are duplicate/empty, overlap any cold/hot message, or fail strict chronological
+    /// separation (`ts < earliest_existing`), so callers fall back to ordered merge.
     pub fn prepend_cold_messages(&mut self, messages: &[Message]) -> bool {
         if !self.has_cold() || messages.is_empty() { return false; }
+        let mut earliest_ts = i64::MAX;
+        for c in self.cold.chunks() {
+            if c.has_untimestamped() || c.min_created() <= 0 { return false; }
+            earliest_ts = earliest_ts.min(c.min_created());
+        }
+        for m in &self.messages {
+            let Some(ts) = super::transcript::order::own_created(m) else { return false };
+            earliest_ts = earliest_ts.min(ts);
+        }
+        if earliest_ts == i64::MAX || earliest_ts <= 0 { return false; }
+        let mut seen = FxHashSet::with_capacity_and_hasher(messages.len(), Default::default());
+        for m in messages {
+            let id = m.id();
+            let Some(ts) = super::transcript::order::own_created(m) else { return false };
+            if id.is_empty() || ts >= earliest_ts || !seen.insert(id) || self.contains_id(id) { return false; }
+        }
         let mut chunks = Vec::new();
         let mut offset = 0usize;
         while offset < messages.len() {

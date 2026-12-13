@@ -308,18 +308,19 @@ impl crate::App {
                         // explicit read while the speculative lane was still in flight.
                         if !explicit_open && self.pages.sync.live(&key.id) {
                             if let Some(pool) = &self.pages.pool {
-                                pool.mark_ready_polled(slot_id);
+                                pool.settle_unadopted_delivery(slot_id);
                             }
                             continue;
                         }
-                        let Some((owned, loaded_at)) = self
+                        let Some(delivery) = self
                             .pages
                             .pool
                             .as_ref()
-                            .and_then(|pool| pool.take_loaded_slot(slot_id))
+                            .and_then(|pool| pool.take_delivery(slot_id))
                         else {
                             continue;
                         };
+                        let (owned, loaded_at) = (delivery.entry, delivery.loaded_at);
                         // A prefetched page warms the cache. Resident transcripts also receive it
                         // below, so a later tab visit can reuse it without reading again.
                         changed |= self.judge_sends_by_page(&owned.page.key.id, owned.messages());
@@ -343,7 +344,7 @@ impl crate::App {
                                 );
                             }
                             if let Some(pool) = &self.pages.pool {
-                                pool.return_polled_loaded(slot_id, owned, loaded_at);
+                                pool.cache_delivered(owned, loaded_at);
                             }
                         }
                     }

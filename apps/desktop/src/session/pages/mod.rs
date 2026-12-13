@@ -116,10 +116,7 @@ impl State {
         if let Some(pool) = &self.pool {
             pool.tabs_ver.set(u64::MAX);
             pool.with_queue_mut((), |q| {
-                let mut i = 0;
-                while i < q.ready.len() {
-                    if keep(&q.ready[i].page().key.id) { i += 1; } else if let Some(e) = q.ready.remove(i) && e.is_loaded() { dropped.push(e); }
-                }
+                ready::evict_unkept(&mut q.ready, &keep, &mut dropped);
                 q.protected_tabs.retain(|id| keep(id));
                 q.bridge_users.retain(|id, _| keep(id));
             });
@@ -339,8 +336,7 @@ struct Queue {
     active_session: Option<String>,
     jobs: VecDeque<Job>,
     active: HashSet<(u64, Key, Option<String>, bool)>,
-    ready: VecDeque<ready::ReadyEntry>,
-    next_ready_id: u64,
+    ready: ready::ReadyCache,
     protected_tabs: HashSet<String>,
     bridge_users: HashMap<String, Vec<String>>,
     failed: HashMap<Key, Instant>,
@@ -446,9 +442,8 @@ impl Pages {
         let (send, fixture_results) = channel();
         let mut q = Queue::default();
         for arc in ready {
-            q.next_ready_id = q.next_ready_id.wrapping_add(1).max(1);
             let page = Arc::try_unwrap(arc).unwrap_or_else(|p| (*p).clone());
-            q.ready.push_back(ready::ReadyEntry::Loaded { slot_id: q.next_ready_id, entry: Box::new(OwnedPage { page, prepared: None }), loaded_at: Instant::now(), polled: true });
+            q.ready.entries.push_back(ready::ReadyEntry::Cached { entry: Box::new(OwnedPage { page, prepared: None }), loaded_at: Instant::now() });
         }
         (Self { shared: SharedQueue::new(QueueState::Running(Box::new(q))), pool: worker::PoolHandle::none(), results, fixture_results: Some(fixture_results), peeked: std::cell::RefCell::new(None), last_active: std::cell::RefCell::new(None), tabs_ver: std::cell::Cell::new(u64::MAX), wake: None, server: String::new(), early: None, io: None }, send)
     }
@@ -469,12 +464,12 @@ impl Pages {
         Self { shared, pool, results, fixture_results: None, peeked: std::cell::RefCell::new(None), last_active: std::cell::RefCell::new(None), tabs_ver: std::cell::Cell::new(u64::MAX), wake: Some(wake), server: String::new(), early: None, io: Some(io) }
     }
 
-    pub fn has_loaded(&self, id: &str) -> bool { self.with_queue(false, |q| q.ready.iter().any(|e| e.is_loaded() && e.page().key.id == id)) }
+    pub fn has_loaded(&self, id: &str) -> bool { self.with_queue(false, |q| q.ready.entries.iter().any(|e| e.is_loaded() && e.page().key.id == id)) }
     pub(crate) fn is_fetching_newest(&self, id: &str) -> bool { self.with_queue(false, |q| q.is_fetching_newest(id)) }
     pub(crate) fn has_pending_or_ready(&self, id: &str) -> bool {
         self.with_queue(false, |q| {
             q.is_fetching_newest(id)
-                || q.ready.iter().any(|e| matches!(e, ready::ReadyEntry::Loaded { entry, .. } if entry.page.epoch == q.epoch && entry.page.key.id == id && entry.page.explicit_open))
+                || q.ready.entries.iter().any(|e| e.is_loaded() && e.page().epoch == q.epoch && e.page().key.id == id && e.page().explicit_open)
         })
     }
     pub(crate) fn clear_ready(&self) { self.with_queue_mut((), Queue::bump_epoch); }
@@ -498,15 +493,27 @@ impl Pages {
     }
     /// Memory is ready before the worker wakes the app, so a click racing that wake can paint.
     pub fn peek(&self, id: &str) -> Option<Arc<Page>> { self.with_queue_mut(None, |q| ready::peek(&mut q.ready, id)) }
-    pub(super) fn take_loaded_slot(&self, slot_id: u64) -> Option<(Box<OwnedPage>, Instant)> { self.with_queue_mut(None, |q| ready::take_loaded_slot(&mut q.ready, slot_id)) }
-    pub(super) fn mark_ready_polled(&self, slot_id: u64) { self.with_queue_mut((), |q| ready::mark_ready_polled(&mut q.ready, slot_id)); }
-    pub(super) fn return_polled_loaded(&self, slot_id: u64, entry: Box<OwnedPage>, loaded_at: Instant) {
+    pub(super) fn take_delivery(&self, slot_id: u64) -> Option<ready::PendingDelivery> { self.with_queue_mut(None, |q| ready::take_delivery(&mut q.ready, slot_id)) }
+    pub(super) fn settle_unadopted_delivery(&self, slot_id: u64) {
         let mut evicted = Vec::new();
-        self.with_queue_mut((), |q| ready::return_polled_loaded(&mut q.ready, &q.protected_tabs, q.epoch, slot_id, entry, loaded_at, ENTRIES, MEMORY_BYTES, &mut evicted));
+        self.with_queue_mut((), |q| ready::settle_unadopted_delivery(&mut q.ready, &q.protected_tabs, slot_id, ENTRIES, MEMORY_BYTES, &mut evicted));
         if !evicted.is_empty() { opencode_ui::drop_off_ui(evicted); }
     }
-    pub(super) fn adopt_meta(&self, page: &Page) { self.with_queue_mut((), |q| ready::adopt_meta(&mut q.ready, &q.protected_tabs, page)); }
-    pub(super) fn evict_ready(&self, id: &str) { self.with_queue_mut((), |q| ready::evict_id(&mut q.ready, id)); }
+    pub(super) fn cache_delivered(&self, entry: Box<OwnedPage>, loaded_at: Instant) {
+        let mut evicted = Vec::new();
+        self.with_queue_mut((), |q| ready::cache_delivered(&mut q.ready, &q.protected_tabs, q.epoch, entry, loaded_at, ENTRIES, MEMORY_BYTES, &mut evicted));
+        if !evicted.is_empty() { opencode_ui::drop_off_ui(evicted); }
+    }
+    pub(super) fn adopt_meta(&self, page: &Page) {
+        let mut evicted = Vec::new();
+        self.with_queue_mut((), |q| ready::adopt_meta(&mut q.ready, &q.protected_tabs, page, &mut evicted));
+        if !evicted.is_empty() { opencode_ui::drop_off_ui(evicted); }
+    }
+    pub(super) fn evict_ready(&self, id: &str) {
+        let mut evicted = Vec::new();
+        self.with_queue_mut((), |q| ready::evict_id(&mut q.ready, id, &mut evicted));
+        if !evicted.is_empty() { opencode_ui::drop_off_ui(evicted); }
+    }
     pub(super) fn set_bridge_users(&self, id: String, uids: Vec<String>) {
         self.with_queue_mut((), |q| if uids.is_empty() { q.bridge_users.remove(&id); } else { q.bridge_users.insert(id, uids); });
     }
@@ -671,15 +678,16 @@ impl crate::App {
             let closed = island.is_some() && (page.cursor.is_none() || overlap_at.is_some());
             // Memory and older history must never rewind a live delta or local echo.
             let mut split_older = Vec::new();
+            let mut seen_new = HashSet::new();
             if page.history && island.is_some() {
                 if let Some(at) = overlap_at {
                     let newer = messages.split_off(at);
                     split_older = std::mem::replace(&mut messages, newer);
-                    split_older.retain(|m| !t.contains_id(m.id()));
+                    split_older.retain(|m| !t.contains_id(m.id()) && (m.id().is_empty() || seen_new.insert(m.id().to_owned())));
                 }
-                messages.retain(|m| !t.contains_id(m.id()));
+                messages.retain(|m| !t.contains_id(m.id()) && (m.id().is_empty() || seen_new.insert(m.id().to_owned())));
             } else if page.history || stale_cache {
-                messages.retain(|m| !t.contains_id(m.id()));
+                messages.retain(|m| !t.contains_id(m.id()) && (m.id().is_empty() || seen_new.insert(m.id().to_owned())));
             }
             let before_reconcile = t.messages.len();
             crate::attachments::reconcile(echoes, t, &messages);
@@ -692,26 +700,29 @@ impl crate::App {
             }
             let dirty = if page.history {
                 let prev_len = t.messages.len();
+                let mut cold_prepended = false;
                 match island {
                     Some(island) => {
                         let under = t.messages.iter().position(|m| m.id() == island).map_or(0, |i| i + 1);
                         t.messages.splice(under..under, messages);
                         if t.messages.len() != prev_len { t.bump_structural_rev(); }
-                        if !split_older.is_empty() && !t.prepend_cold_messages(&split_older) {
-                            if t.has_cold() { unpacked_cold |= t.unpack_all() > 0; }
-                            t.prepend_hot_messages(split_older);
+                        if !split_older.is_empty() {
+                            if t.has_cold() {
+                                if t.prepend_cold_messages(&split_older) { cold_prepended = true; }
+                                else if t.merge_from(split_older) != usize::MAX { unpacked_cold = true; }
+                            } else { t.prepend_hot_messages(split_older); }
                         }
                         if closed { gaps.remove(id.as_str()); }
                     }
                     None if !messages.is_empty() => {
-                        if !t.prepend_cold_messages(&messages) {
-                            if t.has_cold() { unpacked_cold |= t.unpack_all() > 0; }
-                            t.prepend_hot_messages(messages);
-                        }
+                        if t.has_cold() {
+                            if t.prepend_cold_messages(&messages) { cold_prepended = true; }
+                            else if t.merge_from(messages) != usize::MAX { unpacked_cold = true; }
+                        } else { t.prepend_hot_messages(messages); }
                     }
                     None => {}
                 }
-                if unpacked_cold || t.messages.len() != prev_len { 0 } else { usize::MAX }
+                if unpacked_cold || cold_prepended || t.messages.len() != prev_len { 0 } else { usize::MAX }
             } else if disjoint_preview {
                 if !stale_cache && let Some(gapped) = stream_gap {
                     let unseen = gapped.remove(opencode_kit::model::UNSEEN);

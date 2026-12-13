@@ -215,8 +215,9 @@ impl Transcript {
             clear_streaming_transcript(&prepared.messages);
             self.append_proofs.step(AppendEvent::ClearAll);
             self.messages = prepared.messages;
-            self.structural_rev = prepared.structural_rev;
+            self.advance_structural_rev();
             self.index = prepared.index;
+            self.index.get_mut().on_meta_only(true, &self.messages, self.structural_rev);
             return 0;
         }
         self.merge_from(prepared.messages)

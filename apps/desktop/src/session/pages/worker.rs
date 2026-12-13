@@ -253,10 +253,9 @@ pub(super) fn read(q: &Shared, fetch: &Fetch, out: &Sender<DeliveredPage>, wake:
             // Clear active before waking the UI thread so an immediate re-enqueue cannot race.
             inner.active.remove(&job.active_key());
             if job.epoch == inner.epoch && !owned.page.history && super::ready::should_store(&inner.ready, &owned.page) {
-                super::ready::insert_loaded(
+                super::ready::insert_awaiting(
                     &mut inner.ready,
                     &inner.protected_tabs,
-                    &mut inner.next_ready_id,
                     owned,
                     ENTRIES,
                     MEMORY_BYTES,

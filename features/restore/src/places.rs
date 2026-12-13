@@ -165,13 +165,6 @@ fn transcript_definitely_lacks_row(t: &opencode_kit::model::Transcript, row: &st
             .rsplit_once('-')
             .is_some_and(|(id, n)| is_digits(n) && missing(id) && missing(""));
     }
-    if let Some(rest) = row.strip_prefix("c-")
-        && let Some((id, suf)) = rest.rsplit_once('-')
-        && id.starts_with("msg_")
-        && (is_digits(suf) || suf.strip_prefix('t').is_some_and(is_digits))
-    {
-        return missing(id);
-    }
     false
 }
 
