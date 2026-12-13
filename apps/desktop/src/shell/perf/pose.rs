@@ -52,6 +52,8 @@ const ALL_REJECT_REASONS: [PoseRejectReason; PoseRejectReason::COUNT] = [
 
 /// Latest raw cumulative `PoseTelemetry` observed from the window's `PresentBridge`.
 #[cfg(not(target_arch = "wasm32"))]
+// Inline `PoseTelemetry` keeps `on_frame_drawn` per-frame sampling strictly zero-allocation.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum RawPose {
     #[default]
@@ -81,6 +83,8 @@ enum CapturePhase {
 
 /// Explicit per-window interval capture state for `diagnostics.poseScroll`.
 #[cfg(not(target_arch = "wasm32"))]
+// Inline `PoseTelemetry` keeps `on_frame_drawn` per-frame sampling strictly zero-allocation.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum CaptureState {
     /// Not capturing (closed or paused without a frozen snapshot): reports zero counters so
@@ -98,6 +102,8 @@ enum CaptureState {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+// Inline `PoseTelemetry` keeps `on_frame_drawn` per-frame sampling strictly zero-allocation.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PoseEvent {
     Frame { raw: RawPose, phase: CapturePhase },
@@ -105,6 +111,7 @@ enum PoseEvent {
     StopCapture,
     ResetLive,
     Freeze,
+    FreezeEmpty,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -300,13 +307,16 @@ fn step(state: &mut PoseMachine, event: PoseEvent) {
                 CaptureState::Idle => CaptureState::Frozen(PoseTelemetry::default()),
             };
         }
+        PoseEvent::FreezeEmpty => {
+            state.capture = CaptureState::Frozen(PoseTelemetry::default());
+        }
     }
 }
 
 /// Zero-sized placeholder on `wasm32`, where `on_frame_drawn` never samples pose telemetry.
 #[cfg(target_arch = "wasm32")]
 #[derive(Default)]
-pub(super) struct WindowPoseTelemetry;
+pub(super) struct WindowPoseTelemetry {}
 
 #[cfg(target_arch = "wasm32")]
 impl WindowPoseTelemetry {
@@ -321,6 +331,9 @@ impl WindowPoseTelemetry {
 
     #[inline]
     pub(super) fn freeze_if_unset(&mut self) {}
+
+    #[inline]
+    pub(super) fn freeze_empty(&mut self) {}
 
     #[inline]
     pub(super) fn has_frozen(&self) -> bool {
@@ -360,6 +373,11 @@ impl WindowPoseTelemetry {
     #[inline]
     pub(super) fn freeze_if_unset(&mut self) {
         step(self.state.get_mut(), PoseEvent::Freeze);
+    }
+
+    #[inline]
+    pub(super) fn freeze_empty(&mut self) {
+        step(self.state.get_mut(), PoseEvent::FreezeEmpty);
     }
 
     #[inline]
