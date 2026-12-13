@@ -43,9 +43,7 @@ fn web_url_key(raw: &str) -> Option<WebUrlKey> {
     if !matches!(parsed.scheme(), "http" | "https") {
         return None;
     }
-    let host = parsed
-        .host_str()
-        .map(|h| h.strip_suffix('.').unwrap_or(h).to_owned());
+    let host = parsed.host_str().map(str::to_owned);
     let hash_route = parsed
         .fragment()
         .filter(|f| f.starts_with('/'))

@@ -258,26 +258,30 @@ mcp.create = function (ctx, Browser, Layout) {
     handle("browser_open", async (args, sid) => {
         checkEngine();
         const normalized = normalizeUrl(typeof args.url === "string" ? args.url : "about:blank", sid);
-        const existing =
-            normalized !== "about:blank" && typeof Browser.FindReusableAgentTab === "function"
-                ? Browser.FindReusableAgentTab(normalized, sid)
-                : null;
-        if (existing != null) {
-            const before = existing.Url();
-            const beforeRejected = existing.Rejected();
-            if (existing.PreviewKind() != null || before !== normalized) {
-                existing.Navigate(normalized);
-            } else {
-                existing.Reload();
+        if (typeof Browser.OpenOrReuseAgentTabAsync === "function") {
+            const opened = await Browser.OpenOrReuseAgentTabAsync({ url: normalized, sessionId: sid, background: true });
+            if (opened == null) {
+                throw new Error(UNSUPPORTED);
             }
-            existing.Show({ sessionId: sid, background: true });
-            await task.wait(0.05);
-            await waitEngine(null);
-            await waitLoad(existing, before, beforeRejected, 12);
-            if (existing.Rejected() > beforeRejected) {
-                throw new Error(refusalMessage(existing.Refusal() || "browser.address.web"));
+            const { tab, reused, beforeUrl, beforeRejected } = opened;
+            if (reused) {
+                await waitEngine(null);
+                await waitLoad(tab, beforeUrl, beforeRejected, 12);
+                if (tab.Rejected() > beforeRejected) {
+                    throw new Error(refusalMessage(tab.Refusal() || "browser.address.web"));
+                }
+                return { tabID: id(tab), url: tab.Url() };
             }
-            return { tabID: id(existing), url: existing.Url() };
+            await waitEngine(tab);
+            if (normalized !== "about:blank") {
+                await waitLoad(tab, "", 0);
+            }
+            if (tab.Rejected() > 0) {
+                const refused = tab.Refusal() || "browser.address.web";
+                tab.Close();
+                throw new Error(refusalMessage(refused));
+            }
+            return { tabID: id(tab), url: tab.Url() };
         }
         const tab = await Browser.OpenAsync({ url: normalized, sessionId: sid, background: true });
         if (tab == null) {
