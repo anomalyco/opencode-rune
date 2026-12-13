@@ -179,11 +179,13 @@ impl Engine {
         }
     }
 
-    /// `<app>/<channel>/<version>/desktop`: the app, the channel this build was published on, its
-    /// version, and the desktop client tag (e.g. `opencode/dev/0.0.0-dev-171/desktop`) so
-    /// `opencode.ai/update`'s semver parser never misparses desktop User-Agents.
+    /// `<app>/<channel>/<version>/desktop`: the app, the wire channel (`latest` for stable on
+    /// `opencode.ai/update`, otherwise `self.facts.channel`), its version, and the desktop client
+    /// tag (e.g. `opencode/dev/0.0.0-dev-171/desktop` or `opencode/latest/1.2.3/desktop`) so
+    /// `opencode.ai/update`'s User-Agent lookup matches the requested channel and semver parser.
     fn user_agent(&self) -> String {
-        format!("{}/{}/{}/{}", protocol::APP_NAME, self.facts.channel, self.facts.version, protocol::UPDATE_NAME)
+        let channel = protocol::wire_channel(&self.facts.service, &self.facts.channel);
+        format!("{}/{}/{}/{}", protocol::APP_NAME, channel, self.facts.version, protocol::UPDATE_NAME)
     }
 
     /// The manifest's text: fresh, or the cached one when the service answers 304.

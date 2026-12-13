@@ -61,6 +61,15 @@ pub fn update_channel(channel: &str) -> &str {
     }
 }
 
+/// The channel segment sent on the wire for `service_base` (`"stable"` -> `"latest"` on
+/// `opencode.ai/update`; unchanged on legacy `anoma.ly/release`).
+pub fn wire_channel<'a>(service_base: &str, channel: &'a str) -> &'a str {
+    match feed_protocol(service_base) {
+        FeedProtocol::AnomalyRelease => channel,
+        FeedProtocol::OpenCodeUpdate => update_channel(channel),
+    }
+}
+
 /// Archive format of an update target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArchiveFormat {
@@ -182,9 +191,12 @@ pub fn resolve_target_url(manifest_url: &str, target_url: &str) -> Result<String
     if !super::feed::allowed_update_url(manifest_url) {
         return Err(fail(format_args!("refusing insecure manifest URL: {manifest_url}")));
     }
-    let target = target_url.trim();
-    if target.is_empty() || target.chars().any(char::is_control) {
+    if target_url.chars().any(char::is_control) {
         return Err(fail(format_args!("invalid target URL: {target_url}")));
+    }
+    let target = target_url.trim();
+    if target.is_empty() {
+        return Err("empty target URL".into());
     }
     let starts_network_path = target
         .as_bytes()
