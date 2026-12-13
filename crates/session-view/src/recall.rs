@@ -305,15 +305,20 @@ impl Recall {
         })
     }
 
-    /// Current vertical scroll offset of `session`'s timeline from quiet `drawn_rect_into` rects.
-    pub fn scroll_offset(&self, session: &str) -> Option<f32> {
-        let marks = self.marks.borrow().get(session)?.clone();
-        marks.scroll_offset()
+    /// Both ends of the drawn stack fit below the header, including bottom-aligned short pages.
+    pub fn fits_viewport(&self, session: &str) -> bool {
+        let Some(m) = self.get(session) else { return false };
+        let [_, y, _, h] = m.view.get();
+        let [_, top, _, height] = m.stack.get();
+        h > 0.0 && height > 0.0 && top >= y + m.header_h.get() - 0.5 && top + height <= y + h + 0.5
     }
 
-    pub fn forget(&self, session: &str) {
-        self.marks.borrow_mut().remove(session);
+    /// Current vertical scroll offset of `session`'s timeline from quiet `drawn_rect_into` rects.
+    pub fn scroll_offset(&self, session: &str) -> Option<f32> {
+        self.get(session)?.scroll_offset()
     }
+
+    pub fn forget(&self, session: &str) { self.marks.borrow_mut().remove(session); }
 
     /// The sessions with a drawn timeline.
     pub fn sessions(&self) -> Vec<String> {

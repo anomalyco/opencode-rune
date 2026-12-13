@@ -294,8 +294,7 @@ impl App {
         unpacked_any
     }
 
-    /// Unpacks one local cold chunk or reads the page before `id`'s oldest loaded message (Find
-    /// opened on a message not loaded yet).
+    /// Unpack one cold chunk first, then use the same older-page request for Find and scrolling.
     pub(crate) fn read_older(&mut self, id: &str, tx: &mut rune::Tx) -> bool {
         if self.unpack_one_cold(id, tx) {
             return true;
@@ -304,6 +303,18 @@ impl App {
             return false;
         }
         self.step_history(id, HistoryEvent::NearTop { now: Instant::now() }, tx)
+    }
+
+    /// At the pinned end, scrolling cannot trigger pagination if the entire hot tail fits.
+    /// Keep this separate from the reader's near-top state (spinner and context-window reads).
+    pub(super) fn needs_history_fill(&self, id: &str) -> bool {
+        let pages = Tracked::untracked(&self.pages);
+        let ends = Tracked::untracked(&self.timeline_fx.ends);
+        !ends.due(id)
+            && ends.at_end(id)
+            && ends.recall.fits_viewport(id)
+            && (Tracked::untracked(&self.transcripts).get(id).is_some_and(Transcript::has_cold)
+                || (pages.pool.is_some() && matches!(pages.histories.get(pages.server(), id), Some(History::Idle { .. }))))
     }
 
     /// Unpacks one local cold chunk FIRST before sending an older HTTP history request when the
@@ -333,17 +344,20 @@ impl App {
                     .get(id)
                     .is_some_and(|t| t.visible_len(Some(b)) == 0)
             });
-        if !is_near && !revert_blank {
-            return false;
+        // Only read one chunk/page per layout. The old rects are still on screen in
+        // the landing poll; recheck after the prepend, even if the offset stays zero.
+        let fill = !is_near && !revert_blank;
+        if fill {
+            if !self.needs_history_fill(id) { return false; }
+            if landed_this_poll {
+                tx.wake_after(Duration::ZERO);
+                return false;
+            }
         }
         let id = id.clone();
-        if self.unpack_one_cold(&id, tx) {
-            return true;
-        }
-        if self.pages.pool.is_none() {
-            return false;
-        }
-        self.step_history(&id, HistoryEvent::NearTop { now: Instant::now() }, tx)
+        let changed = self.read_older(&id, tx);
+        if fill && changed { tx.wake_after(Duration::ZERO); }
+        changed
     }
 
     /// Calm-tick incremental driver: packs **at most ONE** `~64 KiB` chunk of complete turns from

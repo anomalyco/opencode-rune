@@ -232,8 +232,10 @@ impl State {
         let flipped = self.near_top.borrow_mut().on_raw(id, raw_near, at_end_or_due);
         if flipped {
             rune::Tracked::touch(self.near_top_track.as_ref());
-            if let Some(wake) = self.wake.borrow().clone() { wake(); }
         }
+        // A short page can be at both ends on its first draw. Recheck after layout
+        // without activating the top-scroll spinner. This only runs on a crossing.
+        if (flipped || (raw_near && at_end_or_due)) && let Some(wake) = self.wake.borrow().clone() { wake(); }
         flipped && matches!(self.histories.get(self.server(), id), Some(History::Loading { slow: true, .. }))
     }
 

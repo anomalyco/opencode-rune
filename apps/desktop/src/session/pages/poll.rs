@@ -150,7 +150,7 @@ fn step_cold_pack_probe(state: &mut ColdPackProbe, event: ColdPackProbeEvent) {
 
 impl crate::App {
     /// True when `near_top` is `Far` and cannot transition on this frame (non-session route,
-    /// bottom-pinned / returning, or scrolled past `NEAR_TOP_PT`), skipping `borrow_mut()` and
+    /// scrollable and pinned, returning, or past `NEAR_TOP_PT`), skipping `borrow_mut()` and
     /// `load_older` on idle frames.
     #[inline]
     fn near_top_idle_far(&self) -> bool {
@@ -165,7 +165,7 @@ impl crate::App {
         };
         let ends = Tracked::untracked(&self.timeline_fx.ends);
         if ends.at_end(id) || ends.due(id) {
-            return true;
+            return !self.needs_history_fill(id);
         }
         !ends
             .recall
