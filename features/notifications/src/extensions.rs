@@ -94,6 +94,7 @@ pub fn post_extension(
     ext_id: &str,
     notif_id: &str,
 ) -> bool {
+    crate::ensure_sink(host);
     if !extension_notifications_allowed(host) {
         return false;
     }

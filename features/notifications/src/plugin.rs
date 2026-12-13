@@ -45,6 +45,10 @@ pub fn post_plugin_os(host: &mut dyn NotificationsHost, notice: &PluginNotice<'_
     if !allowed || host.is_window_focused() {
         return false;
     }
+    crate::ensure_sink(host);
+    if !host.notifier().shows() {
+        return false;
+    }
     let window = host.window_id().to_owned();
     let SinkState::Ready(sink) = &mut host.notifier_mut().state else {
         return false;
