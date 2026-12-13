@@ -152,8 +152,21 @@ fn to_end(s: &mut App, tx: &mut Tx) {
 
 /// Glides back to the middle of the last long prompt, where Show less holds over the composer.
 fn into_prompt(s: &mut App, tx: &mut Tx) {
-    if let Some(id) = last_long(s) {
-        tx.scroll_center_in(scroll_key(s), format!("u-{id}"));
+    let Some(id) = last_long(s) else { return };
+    let row = format!("u-{id}");
+    let session = sid(s);
+    let recall = &s.ends().recall;
+    let marks = recall.marks(&session);
+    // Rune's centre reveal aligns oversized rows to the top. Glide by the actual
+    // distance between the two midpoints instead, so the first line is offscreen.
+    if let Some((first, y)) = recall.place(&session)
+        && first == row
+        && let (Some(offset), Some(h), Some(vh)) = (marks.scroll_offset(), marks.height(&row), marks.viewport_height())
+        && h > vh
+    {
+        tx.scroll_to_with(scroll_key(s), 0.0, offset + y + (h - vh) * 0.5, Spring::new(1.0, 0.0));
+    } else {
+        tx.scroll_center_in(scroll_key(s), row);
     }
 }
 
@@ -180,7 +193,10 @@ fn last_long(s: &App) -> Option<String> {
 /// scrolled above the timeline.
 fn flip(s: &mut App, tx: &mut Tx) {
     if let Some(id) = last_long(s) {
-        let past = s.expanded().contains(&crate::fold::key(&id)) && crate::fold::is_past(&sid(s), &id);
+        // A trigger runs outside view construction. Recall still has the first visible
+        // row and its drawn offset from the viewport, including the mid-prompt glide.
+        let past = s.ends().recall.place(&sid(s))
+            .is_some_and(|(row, y)| row.strip_prefix("u-") == Some(id.as_str()) && y < -0.5);
         crate::fold::flip(s, &id, past, tx);
     }
 }
