@@ -474,12 +474,8 @@ pub(super) fn reconcile_sessions(app: &mut App, now: Instant) -> bool {
         && !pending_create(rk, id)
     {
         let key = (rk.clone(), id.clone());
-        let already_active = app.kernel.slots.untracked(&BROWSER_RPC).sessions.get(&key).is_some_and(|att| {
-            !matches!(att.attach.state, AttachState::Blocked { reason: BlockReason::Replaced })
-        });
-        defer_routed = crate::session::meta::open::is_side_effects_armed(app, rk, id)
-            && !already_active
-            && !comes_back::has_active_engine_browser_tab(app, id);
+        let st = app.kernel.slots.untracked(&BROWSER_RPC);
+        defer_routed = !st.sessions.contains_key(&key) && stamp::route_defer_eligible(app, st, rk, id);
         if !defer_routed {
             let dir = session_directory_for(app, rk, id, prev_dir(&key));
             if !dir.is_empty() {

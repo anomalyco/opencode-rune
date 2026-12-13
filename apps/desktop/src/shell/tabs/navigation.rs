@@ -78,9 +78,6 @@ impl App {
         } else {
             // Rune drains queued keys, then runs this poll before presenting the same frame.
             // No debounce timer: a fresh press still opens synchronously in its handler.
-            // `NAVIGATION` is invisible to `view()`, so mark `live_only()` to avoid mid-batch
-            // commits between coalesced repeat keys before the follow-up poll flushes the target.
-            tx.live_only();
             tx.request_poll();
         }
     }

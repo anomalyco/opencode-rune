@@ -111,10 +111,7 @@ impl RpcWake {
         match (self, want) {
             (Self::Idle, None) => true,
             (Self::Armed { requested_due, armed_at }, Some(at)) => {
-                armed_at > now
-                    && (armed_at <= at
-                        || requested_due <= at
-                        || armed_at <= now + RPC_WAKE_FLOOR)
+                armed_at > now && (armed_at <= at || requested_due <= at)
             }
             _ => false,
         }
@@ -135,7 +132,22 @@ impl RpcWake {
                 *self = Self::Idle;
                 None
             }
-            _ if self.covers(now, want) => None,
+            (Self::Armed { requested_due, armed_at }, Some(at)) if armed_at > now => {
+                if armed_at <= at || requested_due <= at {
+                    return None;
+                }
+                let delay = at.saturating_duration_since(now).max(RPC_WAKE_FLOOR);
+                let candidate_armed = now + delay;
+                if armed_at <= candidate_armed {
+                    // Existing physical wake fires no later than a new 10 ms floor wake: keep it
+                    // and tighten `requested_due` so `next_due()` reflects the earlier deadline.
+                    *self = Self::Armed { requested_due: requested_due.min(at), armed_at };
+                    None
+                } else {
+                    *self = Self::Armed { requested_due: at, armed_at: candidate_armed };
+                    Some(delay)
+                }
+            }
             (_, Some(at)) => {
                 let delay = at.saturating_duration_since(now).max(RPC_WAKE_FLOOR);
                 *self = Self::Armed { requested_due: at, armed_at: now + delay };

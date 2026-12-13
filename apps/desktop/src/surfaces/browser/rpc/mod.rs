@@ -635,12 +635,13 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
                 att.enqueue_state(&cid, inv, hash);
             }
         }
-        // Step attachment deadline / backoff timers.
+        // Step attachment deadline / backoff timers and arm any replacement deadline.
         if let Some(deadline) = att.attach.next_deadline() {
             if now >= deadline {
                 step4_mutated_state = true;
                 let effs = att.attach.step(AttachEvent::Tick, now);
                 if !effs.is_empty() { tick_effects.push((key.clone(), effs)); }
+                if let Some(next) = att.attach.next_deadline() { min_wake(&mut earliest_wake, next); }
             } else {
                 min_wake(&mut earliest_wake, deadline);
             }

@@ -294,15 +294,62 @@ fn clear_peeked_worker_msgs(cell_id: u64) {
     PEEKED_WORKER_MSGS.with(|buf| buf.borrow_mut().retain(|(id, _)| *id != cell_id));
 }
 
+/// Shared eligibility predicate for deferring browser-RPC route reconciliation while
+/// `PendingRouteSideEffects::{Armed, ArmedImmediate}` is armed. Rejects starting or running
+/// sessions, browser/preserved tabs, server-reported `BrowserGrant::Held` grants,
+/// `Idle` / `Blocked::{Replaced, RemoteUnproxied}` attachments, and pinned or wire-tab-owning
+/// attachments so held grants and `AttachEvent::Take` takeovers never defer.
+pub(in super::super) fn route_defer_eligible(
+    app: &App,
+    st: &BrowserRpcState,
+    rk: &opencode_kit::servers::ServerKey,
+    id: &str,
+) -> bool {
+    if Tracked::untracked(&app.queue.starts).has(id)
+        || !crate::session::meta::open::is_side_effects_armed(app, rk, id)
+        || super::super::comes_back::has_active_engine_browser_tab(app, id)
+        || session_running_on(app, rk, id)
+        || super::super::reconcile::session_browser_grant_on(app, rk, id)
+            == Some(BrowserGrant::Held)
+    {
+        return false;
+    }
+    let browser = Tracked::untracked(&app.workspace_panes.browser);
+    if browser.session_tabs.get(id).is_some_and(|ids| !ids.is_empty())
+        || st.preserved_wire_tabs.keys().any(|(srv, sid)| srv == rk && sid == id)
+    {
+        return false;
+    }
+    if let Some((_, att)) = st.sessions.iter().find(|((srv, sid), _)| srv == rk && sid == id) {
+        return !matches!(
+            att.attach.state,
+            AttachState::Idle
+                | AttachState::Blocked {
+                    reason: BlockReason::Replaced | BlockReason::RemoteUnproxied,
+                }
+        ) && att.host_to_wire.is_empty()
+            && !super::super::comes_back::has_attachment_pin(app, att);
+    }
+    true
+}
+
 impl ReconcileStamp {
-    /// True when only `route`, `pending_side_effects_ver`, and (across a cross-server checkout)
-    /// the swapped per-server checkout fields moved between `self` and `cur`.
+    /// True only when the active server genuinely swapped (excluding same-server `checkout`
+    /// snapshot bumps from `workspace/servers/snap.rs`).
+    #[inline]
+    fn server_swapped(&self, cur: &Self) -> bool {
+        self.active_server_hash != cur.active_server_hash && self.source.0 != cur.source.0
+    }
+
+    /// True when only `route`, `pending_side_effects_ver`, and (strictly on a verified active
+    /// server swap) the swapped per-server checkout fields moved between `self` and `cur`.
     #[inline]
     pub(in super::super) fn only_route_and_side_effects_changed(&self, cur: &Self) -> bool {
         let mut normalized = *self;
         normalized.route = cur.route;
         normalized.pending_side_effects_ver = cur.pending_side_effects_ver;
-        if self.checkout != cur.checkout {
+        if self.server_swapped(cur) {
+            normalized.active_server_hash = cur.active_server_hash;
             normalized.checkout = cur.checkout;
             normalized.source = cur.source;
             normalized.sessions = cur.sessions;
@@ -317,10 +364,10 @@ impl ReconcileStamp {
         normalized == *cur
     }
 
-    /// True while `PendingRouteSideEffects::{Armed, ArmedImmediate}` targets a text-only session
-    /// (unattached without a held grant, or an already-warm quiet text-only attachment), including
-    /// across cross-server checkouts, with no browser tabs, active calls/pins, held grant, or
-    /// `Blocked::Replaced` entry needing immediate `Take` / `Released` reconciliation.
+    /// True while `PendingRouteSideEffects::{Armed, ArmedImmediate}` targets an eligible text-only
+    /// session (including across a verified server swap when all servers are idle), preserving
+    /// immediate reconciliation for browser tabs, held grants, `Blocked::Replaced` takeovers, and
+    /// concurrent background activity.
     pub(in super::super) fn is_deferring_text_route_reconcile(
         &self,
         app: &App,
@@ -333,38 +380,24 @@ impl ReconcileStamp {
         let crate::Route::Session { server: rk, id } = Tracked::untracked(&app.route) else {
             return false;
         };
-        if Tracked::untracked(&app.queue.starts).has(id)
-            || !crate::session::meta::open::is_side_effects_armed(app, rk, id)
-            || super::super::comes_back::has_active_engine_browser_tab(app, id)
-            || session_running_on(app, rk, id)
+        if !route_defer_eligible(app, st, rk, id) {
+            return false;
+        }
+        if self.server_swapped(cur)
+            && (!Tracked::untracked(&app.running).is_empty()
+                || !Tracked::untracked(&app.pending).is_empty()
+                || !Tracked::untracked(&app.requests).is_empty()
+                || Tracked::untracked(&app.inboxes)
+                    .values()
+                    .any(super::super::comes_back::inbox_has_work)
+                || app.checkout.has_parked_active_work()
+                || st.sessions.values().any(|att| {
+                    matches!(att.attach.state, AttachState::Blocked { reason: BlockReason::Replaced })
+                }))
         {
             return false;
         }
-        let browser = Tracked::untracked(&app.workspace_panes.browser);
-        if browser.session_tabs.get(id.as_str()).is_some_and(|ids| !ids.is_empty())
-            || st.preserved_wire_tabs.keys().any(|(srv, sid)| srv == rk && sid == id)
-        {
-            return false;
-        }
-        if self.checkout != cur.checkout
-            && st
-                .sessions
-                .values()
-                .any(|att| matches!(att.attach.state, AttachState::Blocked { reason: BlockReason::Replaced }))
-        {
-            return false;
-        }
-        if let Some((_, att)) = st.sessions.iter().find(|((srv, sid), _)| srv == rk && sid == id) {
-            return !matches!(
-                att.attach.state,
-                AttachState::Idle
-                    | AttachState::Blocked {
-                        reason: BlockReason::Replaced | BlockReason::RemoteUnproxied,
-                    }
-            ) && att.host_to_wire.is_empty()
-                && !super::super::comes_back::has_attachment_pin(app, att);
-        }
-        super::super::reconcile::session_browser_grant_on(app, rk, id) != Some(BrowserGrant::Held)
+        true
     }
 }
 

@@ -474,7 +474,7 @@ impl App {
             if self.kernel.slots.untracked(&crate::panels::SIDE).focus.is_focused() { self.kernel.slots.get_mut(&crate::panels::SIDE).focus.blur(); }
             crate::plugin_host::blur_fields(self);
             if !rune::Tracked::untracked(&self.composer).focused { self.composer.focused = true; }
-            tx.focus("prompt", tx.focus_visible());
+            if tx.focused() != Some("prompt") { tx.focus("prompt", tx.focus_visible()); }
         }
         tx.settle();
     }
