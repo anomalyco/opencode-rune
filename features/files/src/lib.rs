@@ -577,6 +577,8 @@ pub struct FilesPane {
     pub(crate) fullscreen_video: Option<video::FullscreenVideo>,
     /// Last observed OS/browser full-screen state of the host window (`Cx::is_full_screen`).
     pub(crate) window_full_screen: std::cell::Cell<bool>,
+    /// True while an exit from temporary video-owned OS full screen is still animating out.
+    pub(crate) restoring_window_fs: std::cell::Cell<bool>,
 }
 
 pub(crate) fn shrink_if_empty<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
@@ -622,6 +624,7 @@ impl Default for FilesPane {
             stage_size: Default::default(),
             fullscreen_video: None,
             window_full_screen: std::cell::Cell::new(false),
+            restoring_window_fs: std::cell::Cell::new(false),
         }
     }
 }
