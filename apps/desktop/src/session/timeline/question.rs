@@ -119,6 +119,7 @@ mod story {
         ("question-custom-multiline", |s| {
             crate::open_scene(s);
             s.finish_stream();
+            s.settings.question_composer = Some(false);
             let q = s.fixture_run.fixture["question"].clone();
             s.apply_event("form.created", &q);
             s.question_type(MULTILINE_CUSTOM);

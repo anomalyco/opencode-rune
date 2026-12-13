@@ -435,8 +435,8 @@ fn typed_key<S: DockHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     let n = rows(&f.fields[tab]).len();
     if ev.key == Key::Up && !ev.mods.shift && !ev.mods.alt && n > 0 {
-        let at_top = s.dock().typed.get(&f.key(tab)).is_none_or(|t| !t.is_composing() && t.anchor == t.focus && t.text[..t.focus].rfind('\n').is_none());
-        if at_top {
+        let collapsed = s.dock().typed.get(&f.key(tab)).is_none_or(|t| !t.is_composing() && t.anchor == t.focus);
+        if collapsed && tx.input_at_visual_edge("q-input", true) == Some(true) {
             s.dock().note_interacted(&f.id);
             stop_typing(s, &f, tab);
             highlight_option(s, &f, tab, n - 1, false, tx);
