@@ -367,12 +367,13 @@ pub(super) fn reconcile_sessions(app: &mut App, now: Instant) -> bool {
             && st.preserved_captures.is_empty()
             && st.preserved_wire_tabs.is_empty()
     };
-    let no_busy_or_parked = zero_browser_state
-        && crate::servers::runtime::parked_count(app) == 0
+    let active_idle = zero_browser_state
         && Tracked::untracked(&app.running).is_empty()
         && Tracked::untracked(&app.inboxes).is_empty()
         && Tracked::untracked(&app.pending).is_empty()
         && Tracked::untracked(&app.requests).is_empty();
+    let no_parked = crate::servers::runtime::parked_count(app) == 0;
+    let no_busy_or_parked = active_idle && no_parked;
     // Dormant fast exit: skip multi-tab FxHashMap/BTreeMap and CONNECTED_BASES mutex work when
     // zero browser tabs, preserved captures, engine connections, attachments, or BrowserGrants exist.
     let dormant_unrouted = no_busy_or_parked && {
@@ -402,11 +403,18 @@ pub(super) fn reconcile_sessions(app: &mut App, now: Instant) -> bool {
         return changed;
     }
     let parked_unchanged = prev_stamp.is_some_and(|p| p.parked_unchanged(&cur_stamp));
-    let sparse_text_only = no_busy_or_parked && {
+    let parked_idle = no_parked || (parked_unchanged && !app.checkout.has_parked_active_work());
+    let sparse_text_only = active_idle && parked_idle && {
         let tabs = Tracked::untracked(&app.tabs);
-        app.kernel.slots.untracked(&BROWSER_RPC).sessions.keys().all(|k| {
-            tabs.iter().any(|t| !t.is_draft() && t.server == k.0 && t.id == k.1)
-        })
+        let st = app.kernel.slots.untracked(&BROWSER_RPC);
+        let has_tab = |k: &Key| tabs.iter().any(|t| !t.is_draft() && t.server == k.0 && t.id == k.1);
+        let route_has_tab = match Tracked::untracked(&app.route) {
+            Route::Session { server: rk, id } => {
+                tabs.iter().any(|t| !t.is_draft() && t.server == *rk && t.id == *id)
+            }
+            _ => true,
+        };
+        route_has_tab && st.sessions.keys().all(has_tab) && st.routed_sessions.iter().all(has_tab)
     };
     let mut scratch = std::mem::take(
         &mut *app.kernel.slots.untracked(&BROWSER_RPC).reconcile_scratch.borrow_mut(),
