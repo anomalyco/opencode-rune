@@ -172,13 +172,34 @@ pub fn manifest_url(service_base: &str, channel: &str) -> String {
     }
 }
 
-pub fn artifact_url(service_base: &str, channel: &str, target_slug: &str) -> String {
+/// Direct download URL for `target_slug` on `service_base` and `channel`.
+///
+/// For unified `opencode.ai/update` feeds, appends URL-encoded `?current=<version>` when
+/// `current_version` is provided so system browser downloads (which omit the updater's
+/// `User-Agent`) still preserve `minimum`-version stepping on the 302 redirect. Legacy
+/// `anoma.ly/release` links carry no query string.
+pub fn artifact_url(
+    service_base: &str,
+    channel: &str,
+    target_slug: &str,
+    current_version: Option<&str>,
+) -> String {
     match feed_protocol(service_base) {
         FeedProtocol::AnomalyRelease => {
             format!("{}/{APP_NAME}/{ARTIFACT_NAME}/{channel}/{target_slug}", service_base.trim_end_matches('/'))
         }
         FeedProtocol::OpenCodeUpdate => {
-            format!("{}/{target_slug}", opencode_update_endpoint(service_base, channel))
+            let endpoint = format!("{}/{target_slug}", opencode_update_endpoint(service_base, channel));
+            if let Some(version) = current_version
+                .filter(|v| !v.chars().any(char::is_control))
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                && let Ok(mut parsed) = url::Url::parse(&endpoint)
+            {
+                parsed.query_pairs_mut().append_pair("current", version);
+                return parsed.into();
+            }
+            endpoint
         }
     }
 }

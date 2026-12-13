@@ -426,8 +426,11 @@ impl Engine {
     }
 
     /// Direct download URL for `target_slug` on this engine's feed and channel.
+    ///
+    /// On unified `opencode.ai/update` feeds, includes `?current=<version>` so external browser
+    /// downloads (which do not send the updater's `User-Agent`) still honor `minimum` stepping.
     pub fn artifact_url(&self, target_slug: &str) -> String {
-        protocol::artifact_url(&self.facts.service, &self.facts.channel, target_slug)
+        protocol::artifact_url(&self.facts.service, &self.facts.channel, target_slug, Some(&self.facts.version))
     }
 
     /// Validates an external update URL and records it for the harness; `Ok(None)` if recorded.
