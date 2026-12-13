@@ -5,14 +5,14 @@ use super::{Inbox, next_inbox_revision};
 #[derive(Clone, Debug)]
 pub(super) enum PendingRead {
     Window { owner: u64, since: u64 },
-    Background(Weak<()>),
+    Background { read: Weak<()>, since: u64 },
 }
 
 impl PendingRead {
     fn live(&self) -> bool {
         match self {
             Self::Window { .. } => true,
-            Self::Background(read) => read.strong_count() != 0,
+            Self::Background { read, .. } => read.strong_count() != 0,
         }
     }
 
@@ -31,6 +31,16 @@ impl InboxRead {
 }
 
 impl Inbox {
+    pub(super) fn min_pending_since(&self) -> Option<u64> {
+        self.pending_reads.iter().filter(|r| r.live()).map(|r| match r {
+            PendingRead::Window { since, .. } | PendingRead::Background { since, .. } => *since,
+        }).min()
+    }
+
+    pub fn has_abandoned_reads(&self) -> bool {
+        self.pending_reads.iter().any(|read| !read.live())
+    }
+
     pub fn has_pending_list_read(&self) -> bool {
         self.pending_reads.iter().any(PendingRead::live)
     }
@@ -65,14 +75,18 @@ impl Inbox {
     pub fn begin_background_read(&mut self) -> InboxRead {
         self.trim_reads();
         let read = InboxRead(Arc::new(()));
-        self.pending_reads.push(PendingRead::Background(Arc::downgrade(&read.0)));
+        // Registration is a lower bound for every GET stamped by this job.
+        self.pending_reads.push(PendingRead::Background {
+            read: Arc::downgrade(&read.0),
+            since: self.list_since(),
+        });
         read
     }
 
     /// Reset or recreation invalidates even jobs that hadn't reached their GET yet.
     pub fn owns_background_read(&self, read: &InboxRead) -> bool {
         self.pending_reads.iter().any(|pending| {
-            matches!(pending, PendingRead::Background(weak) if weak.as_ptr() == Arc::as_ptr(&read.0))
+            matches!(pending, PendingRead::Background { read: weak, .. } if weak.as_ptr() == Arc::as_ptr(&read.0))
         })
     }
 
@@ -81,12 +95,13 @@ impl Inbox {
         self.trim_reads();
     }
 
-    fn trim_reads(&mut self) {
+    /// Reap abandoned jobs and release removals no live reader can still observe.
+    pub fn trim_reads(&mut self) {
         self.pending_reads.retain(PendingRead::live);
         if self.pending_reads.is_empty() {
             self.pending_reads = Vec::new();
-            self.trim_tombstones();
         }
+        self.trim_tombstones();
     }
 
     /// Releases all in-flight list reads owned by a window leaving its server peer.

@@ -359,12 +359,15 @@ impl Inbox {
     }
 
     fn trim_tombstones(&mut self) {
-        // Even a removal of an unseen id can be all that rejects a late listing.
-        if self.has_pending_list_read() { return; }
-        if self.tombstones.len() > MAX_TOMBSTONES {
-            self.tombstones.drain(..self.tombstones.len() - MAX_TOMBSTONES / 2);
+        // Appended in revision order. A late listing still needs every removal
+        // newer than its start, including removals of unseen ids.
+        let len = self.tombstones.len();
+        if len > MAX_TOMBSTONES {
+            let since = self.min_pending_since().unwrap_or(u64::MAX);
+            let safe = self.tombstones.partition_point(|(_, rev)| *rev <= since);
+            self.tombstones.drain(..safe.min(len - MAX_TOMBSTONES));
         }
-        if self.tombstones.capacity() > MAX_TOMBSTONES * 2 {
+        if self.tombstones.capacity() > self.tombstones.len().max(MAX_TOMBSTONES) * 2 {
             self.tombstones.shrink_to(MAX_TOMBSTONES);
         }
     }

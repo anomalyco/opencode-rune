@@ -732,6 +732,16 @@ pub fn admitted_send(host: &mut dyn SendFailedHost, id: &str) -> bool {
     changed
 }
 
+/// A server cancellation is final. Delete the journal row and local echo now,
+/// so even a pending Missing receipt has no send left to retry.
+pub(crate) fn drop_cancelled(host: &mut dyn SendFailedHost, session: &str, id: &str) -> bool {
+    if host.unsent().durable(id).is_none_or(|s| s.session != session) {
+        return false;
+    }
+    outbox::run_outbox_action(host, id, AfterCheck::Delete);
+    true
+}
+
 /// Marks prompt `id` as admitted by the server.
 pub fn accept_send(host: &mut dyn SendFailedHost, id: &str) -> bool {
     step_send(host, id, Event::Admitted)

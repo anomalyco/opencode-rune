@@ -87,12 +87,14 @@ pub(super) fn finish_inbox(host: &mut dyn QueueHost, sid: &str, change: InboxCha
     changed
 }
 
-/// After `apply_inbox`, in each window: its own sends the event admits or delivers.
+/// After `apply_inbox`, settle handoffs even if the row was already gone
+/// (packages/app/src/session/handoff.ts).
 pub fn inbox_landed(host: &mut dyn QueueHost, ty: &str, data: &serde_json::Value, sid: &str) -> bool {
     let id = data["inboxID"].as_str().unwrap_or("");
-    let admitted = match (ty, host.send_failed_mut()) {
+    let settled = match (ty, host.send_failed_mut()) {
         ("session.inbox.enqueued", Some(sf)) => send_failed::admitted_send(sf, id),
         ("session.inbox.delivered", Some(sf)) => send_failed::accept_send(sf, id),
+        ("session.inbox.cancelled", Some(sf)) => send_failed::drop_cancelled(sf, sid, id),
         _ => false,
     };
     let queued_now = !id.is_empty()
@@ -120,7 +122,7 @@ pub fn inbox_landed(host: &mut dyn QueueHost, ty: &str, data: &serde_json::Value
         }
     }
     sync_queue(host, sid, queued_now.then(|| id.to_owned()));
-    admitted || queued_now
+    settled || queued_now
 }
 
 /// Merges a server inbox snapshot whose read started at revision `since` into `sid`'s inbox,

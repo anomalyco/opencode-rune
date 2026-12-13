@@ -269,6 +269,13 @@ pub(super) fn prune_server_inboxes(
             map.shrink_to(map.len());
         }
     }
+    // A dropped job or reply never calls end_background_read. Reap it even
+    // when the inbox itself is kept open by this or another window.
+    if Tracked::untracked(&s.inboxes).values().any(|ib| ib.has_abandoned_reads()) {
+        for ib in s.inboxes.values_mut() {
+            ib.trim_reads();
+        }
+    }
     if other_unreported {
         return;
     }
