@@ -205,8 +205,9 @@ module.exports = plugin.defineWindow((ctx) => {
     const settingsEntries = [{ id: "settings-release-notes", title: I18n.T("releaseNotes.title") }];
     if (isDesktop) {
         settingsEntries.push({ id: "settings-auto-check", title: I18n.T("autoCheck.title") });
-    }
-    if (canInstallOnQuit(Updater.State())) {
+        // Host `contrib::settings_search` dynamically gates this entry on `supports_install_on_quit`,
+        // so writable Linux AppImages waking during `View::Starting` still become searchable once
+        // probing finishes, while unsupported installs hide it in both dormant and live search.
         settingsEntries.push({ id: "settings-install-on-quit", title: I18n.T("installOnQuit.title") });
     }
     settingsEntries.push({ id: "settings-check-updates", title: I18n.T("check.title") });

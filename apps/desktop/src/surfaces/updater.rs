@@ -8,11 +8,16 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub use opencode_feature_updater::{
     BuildInfo, Polled, StateView, Updater, UpdaterConfig, UpdaterHost, finish_quit, handoff_quit,
-    installs_on_quit, poll, poll_owed, shared_enabled,
+    installs_on_quit, poll, poll_owed, shared_enabled, supports_install_on_quit,
 };
 
 #[cfg(target_arch = "wasm32")]
 pub fn shared_enabled() -> bool {
+    false
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn supports_install_on_quit(_: &App) -> bool {
     false
 }
 
