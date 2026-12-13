@@ -1,6 +1,8 @@
 //! The "Removed from queue" toast's Undo: the prompt goes back into the queue where it was, as
 //! the server held it (its words, files, mentions and metadata), not into the composer.
 
+use std::sync::{Arc, OnceLock};
+
 use opencode_kit::client::rewrite::Progress;
 use opencode_kit::client::{Prompt, Server, message_id};
 use opencode_kit::model::{self, Attachment, Delivery, InboxItem, InboxRead};
@@ -10,6 +12,7 @@ use serde_json::Value;
 use super::QueueHost;
 use super::machine::Effect;
 use super::run::{Listing, QueueJob, QueueReply};
+use crate::send_failed::{self, SendFailedHost};
 
 /// A prompt taken out of the queue, kept for as long as its toast offers it back.
 #[derive(Clone, Debug)]
@@ -23,12 +26,50 @@ pub struct Removed {
     pub at: usize,
 }
 
+/// One entry per Undo in the shared outbox, including overlapping Undos in sibling windows.
+pub(crate) struct RestoreFence {
+    pub(crate) session: String,
+    finished: OnceLock<Vec<String>>,
+}
+
+impl RestoreFence {
+    pub(crate) fn ready(&self) -> bool { self.finished.get().is_some() }
+}
+
+/// Travels from the job to its UI reply. Even if either is discarded, the outbox
+/// gets every cancellation confirmed so far before it can retry this session.
+pub struct RestoreGuard {
+    fence: Arc<RestoreFence>,
+    hidden: Vec<String>,
+}
+
+impl Drop for RestoreGuard {
+    fn drop(&mut self) {
+        self.fence.finished.get_or_init(|| std::mem::take(&mut self.hidden));
+    }
+}
+
+pub(crate) fn retire_restores(host: &mut dyn SendFailedHost) -> bool {
+    let mut changed = false;
+    while let Some(index) = host.unsent_untracked().restores.iter().position(|r| r.ready()) {
+        let fence = Arc::clone(&host.unsent_untracked().restores[index]);
+        let Some(hidden) = fence.finished.get() else { break };
+        for id in hidden {
+            send_failed::drop_cancelled(host, &fence.session, id);
+        }
+        host.unsent_mut().restores.swap_remove(index);
+        changed = true;
+    }
+    changed
+}
+
 /// Off-thread re-admission of a [`Removed`] prompt, run with [`execute_restore`].
 pub struct RestoreTask {
     session: String,
     id: String,
     removed: Removed,
     read: InboxRead,
+    guard: RestoreGuard,
 }
 
 /// Undo on a removed prompt's toast.
@@ -49,17 +90,22 @@ pub fn unwithdraw(host: &mut dyn QueueHost, session: &str, removed: Removed) {
         return;
     }
     let read = host.inboxes_mut().entry(session.to_owned()).or_default().begin_background_read();
+    let fence = Arc::new(RestoreFence { session: session.to_owned(), finished: OnceLock::new() });
+    if let Some(sf) = host.send_failed_mut() {
+        sf.unsent_mut().restores.push(Arc::clone(&fence));
+    }
     host.spawn_queue_job(QueueJob::Restore(RestoreTask {
         session: session.to_owned(),
         id,
         removed,
         read,
+        guard: RestoreGuard { fence, hidden: Vec::new() },
     }));
 }
 
 /// Runs a [`RestoreTask`] against `srv` off the UI thread.
 pub fn execute_restore(srv: &Server, task: RestoreTask) -> QueueReply {
-    let RestoreTask { session, id, removed, read } = task;
+    let RestoreTask { session, id, removed, read, mut guard } = task;
     let body = match &removed.payload {
         Some(payload) => opencode_kit::client::rewrite::readmission(&session, payload, removed.delivery.as_str()),
         None => {
@@ -72,14 +118,13 @@ pub fn execute_restore(srv: &Server, task: RestoreTask) -> QueueReply {
             body
         }
     };
-    let mut hidden = Vec::new();
     let result = srv.restore_queued_with_progress(&session, &id, &body, removed.at, &mut |progress| {
         if let Progress::Hidden(id) = progress {
-            hidden.push(id);
+            guard.hidden.push(id);
         }
     });
     let listed = Listing::fetch(srv, &session, read);
-    QueueReply::Restored { session, id, result: result.map_err(Some), hidden, listed, removed }
+    QueueReply::Restored { session, id, result: result.map_err(Some), guard, listed, removed }
 }
 
 /// The restore's answer: the queue as the server lists it now, or, refused, the words back in

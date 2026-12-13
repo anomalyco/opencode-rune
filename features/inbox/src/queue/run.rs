@@ -141,7 +141,7 @@ pub enum QueueReply {
         session: String,
         id: String,
         result: Result<(), Option<WireError>>,
-        hidden: Vec<String>,
+        guard: super::restore::RestoreGuard,
         listed: Listing,
         removed: super::Removed,
     },
@@ -216,10 +216,16 @@ pub fn apply_reply(host: &mut dyn QueueHost, reply: QueueReply, tx: &mut Tx) {
             super::sync_queue(host, &session, None);
             super::transfer::reconcile(host, &session);
         }
-        QueueReply::Restored { session, id, result, hidden, listed, removed } => {
-            retire_cancelled(host, &session, &hidden);
+        QueueReply::Restored { session, id, result, guard, listed, removed } => {
+            drop(guard);
+            if let Some(sf) = host.send_failed_mut() {
+                super::restore::retire_restores(sf);
+            }
             listed.apply(host, &session);
             super::restore::apply_restored(host, &session, &id, result, removed);
+            if let Some(sf) = host.send_failed_mut() {
+                super::send_failed::pump_outbox(sf);
+            }
         }
     }
     super::transfer::flush(host, tx);

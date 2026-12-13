@@ -225,6 +225,7 @@ pub struct Log {
     pub(crate) retry: Retry,
     pub(crate) sent: Vec<Sent>,
     checks: HashMap<String, ReceiptCheck>,
+    pub(crate) restores: Vec<Arc<crate::queue::restore::RestoreFence>>,
     pub(crate) listened_token: std::cell::Cell<Option<u64>>,
 }
 
@@ -240,6 +241,7 @@ impl Log {
         let base = server_base.or_else(|| self.store.server());
         if base.is_some_and(store::has_mail_for)
             || self.store.has_ready_read()
+            || self.restores.iter().any(|r| r.ready())
             || self.checks.values().any(|c| c.ready.load(Ordering::Acquire))
         {
             return OutboxReadiness::ReadyNow;
@@ -614,7 +616,8 @@ fn start_checks(host: &mut dyn SendFailedHost, again: bool) {
 /// Drains storage mail and completed delivery receipt checks. A slow session's read never
 /// holds another session's receipts (or new prompts) behind it.
 pub fn poll_sends(host: &mut dyn SendFailedHost) -> bool {
-    let mut changed = outbox::take_mail(host);
+    let mut changed = crate::queue::restore::retire_restores(host);
+    changed |= outbox::take_mail(host);
     if host.unsent_untracked().checks.is_empty() {
         return changed;
     }
