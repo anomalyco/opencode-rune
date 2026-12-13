@@ -40,15 +40,13 @@ pub fn unanswered(messages: &[Message]) -> Option<(&str, std::borrow::Cow<'_, st
 
 // Close the edit race in packages/app/src/session/revert.ts:takeBack. A parked
 // composer or an in-progress IME/shell edit no longer belongs to this Stop.
-fn clear_revision(host: &dyn RewindHost, session: &str) -> Option<[u64; 3]> {
-    let revision = host.draft_revision(session)?;
+fn clear_revision(host: &dyn RewindHost, session: &str) -> Option<u64> {
     if host.rewind().busy(session)
         || host.inbox(session).is_some_and(|i| !i.items.is_empty() || i.compaction.is_some() || i.waiting_notices().next().is_some())
     {
         return None;
     }
-    let draft = host.capture_draft(session);
-    (draft.is_empty() && draft.entry.text.is_empty() && draft.entry.pills.is_empty()).then_some(revision)
+    host.clear_draft_revision(session)
 }
 
 pub fn stopped(host: &mut dyn RewindHost, session: &str, attempt: Attempt) {

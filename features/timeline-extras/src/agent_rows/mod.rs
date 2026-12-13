@@ -193,8 +193,8 @@ impl Live {
             steps.map(|l| (l.list.len(), l.dropped, l.dropped_at, l.list.back().map(|(at, s)| (*at, s.as_str())))),
             began.copied(),
             run.map(|r| match r {
-                LiveRun::Running { started_at } => (1u8, *started_at, false, None),
-                LiveRun::Ended { ended_at, outcome } => (2u8, *ended_at, outcome.is_failed(), outcome.error()),
+                LiveRun::Running { started_at } => (*started_at, None, None),
+                LiveRun::Ended { ended_at, outcome } => (*ended_at, Some(std::mem::discriminant(outcome)), outcome.error()),
             }),
             ends.map(|e| (e.len(), e.back().copied())),
         )

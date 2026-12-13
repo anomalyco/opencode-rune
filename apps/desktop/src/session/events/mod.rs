@@ -282,7 +282,7 @@ impl App {
             done.inbox_notice = done.inbox && (had_waiting || in_inbox(&self.inboxes, waiting));
             self.prune_empty_inbox(sid);
             if done.steer_delivery || done.queued_delivery || compaction_delivery {
-                done.status |= self.resume_delivery(sid, data["inboxID"].as_str());
+                done.status |= self.resume_delivery(sid, data["inboxID"].as_str(), now);
             }
         }
         if ty.starts_with("session.revert.") && !sid.is_empty() { (done.revert, done.reread_inbox) = self.apply_revert(ty, data, sid); }
@@ -319,7 +319,7 @@ impl App {
             && (done.transcript || !rune::Tracked::untracked(&self.transcripts).contains_key(sid))
             && matches!(ty, "session.user.message" | "session.prompted" | "session.compaction.started" | "session.shell.started")
         {
-            done.status |= self.resume_delivery(sid, data["messageID"].as_str());
+            done.status |= self.resume_delivery(sid, data["messageID"].as_str(), now);
         }
         if ty == "session.renamed" && let Some(title) = data["title"].as_str() && let Some(idx) = self.session_index(sid)
             && rune::Tracked::untracked(&self.sessions)[idx].title.as_ref() != title
@@ -359,32 +359,66 @@ impl App {
         done
     }
 
-    // A successor's start may already have arrived while the old run was latched.
-    fn resume_delivery(&mut self, sid: &str, message: Option<&str>) -> bool {
-        if !self.stops.has(sid) || !self.stops.resumed(sid, message) { return false; }
+    fn resume_delivery(&mut self, sid: &str, message: Option<&str>, now: i64) -> bool {
+        if !self.stops.has(sid) { return false; }
+        let Some(started) = self.stops.resumed(sid, message, now) else { return false };
+        self.start_execution(sid, started)
+    }
+
+    // Both event orders (start then delivery, or delivery then start) must
+    // project the same run, including its Working age and terminal markers.
+    fn start_execution(&mut self, sid: &str, started: i64) -> bool {
+        self.stops.active_sync.note_execution(sid, true);
         crate::rewind::take_back::forget(self, sid);
-        self.running.insert(sid.to_owned());
-        true
+        let mut changed = false;
+        if let Some(idx) = self.session_index(sid) {
+            let busy = opencode_kit::model::OptTimestamp::some(started);
+            let info = &rune::Tracked::untracked(&self.sessions)[idx];
+            if info.busy != busy || info.idle.is_some() || info.outcome_str().is_some() {
+                self.write_session_meta_at(idx, |s| {
+                    s.busy = busy;
+                    s.idle = opencode_kit::model::OptTimestamp::NONE;
+                    s.set_outcome(None);
+                });
+                changed = true;
+            }
+        }
+        if !rune::Tracked::untracked(&self.running).contains(sid) {
+            self.running.insert(sid.to_owned());
+            changed = true;
+        }
+        changed
     }
 
     /// Running sessions, read state and pending requests, in the server's copy.
     fn apply_status(&mut self, ty: &str, data: &Value, sid: &str) -> bool {
         match ty {
             "session.execution.started" => {
-                self.stops.active_sync.note_execution(sid, true);
                 if let Some(missing) = self.missing_ancestor(sid) { self.fetch_info(&missing); }
-                // packages/core/src/session/execution.ts publishes only sessionID.
-                // A bare start cannot prove a new generation. Wait for its prompt or delivery.
-                if self.stops.has(sid) { return false; }
-                crate::rewind::take_back::forget(self, sid);
-                // The run's start, as the server stamps `time.busy`: the inbox's Working age.
-                if let Some(idx) = self.session_index(sid) {
-                    let busy = opencode_kit::model::OptTimestamp::some(event_ms(data, *self.now_ms));
-                    if rune::Tracked::untracked(&self.sessions)[idx].busy != busy { self.write_session_meta_at(idx, |s| s.busy = busy); }
+                let started = event_ms(data, *self.now_ms);
+                // A bare start can still belong to the execution being stopped.
+                // After its terminal event even a promptless watch wake is new.
+                if self.stops.pending(sid) {
+                    self.stops.active_sync.note_execution(sid, true);
+                    self.stops.defer_start(sid, started);
+                    return false;
                 }
-                !rune::Tracked::untracked(&self.running).contains(sid) && self.running.insert(sid.to_owned())
+                if self.stops.confirmed(sid) { self.stops.forget(sid); }
+                self.start_execution(sid, started)
             }
-            t if is_execution_ended(t) => {
+            // Background results can wake a session without a user prompt or inbox row
+            // (packages/client/src/solid/data.ts). Some synthetic messages have no visible notice.
+            "session.synthetic" if !sid.is_empty() => {
+                if self.stops.has(sid) { return self.resume_delivery(sid, None, event_ms(data, *self.now_ms)); }
+                crate::rewind::take_back::forget(self, sid);
+                false
+            }
+            "session.step.started" if !sid.is_empty() && !self.stops.pending(sid)
+                && !rune::Tracked::untracked(&self.running).contains(sid) => {
+                if self.stops.confirmed(sid) { self.stops.forget(sid); }
+                self.start_execution(sid, event_ms(data, *self.now_ms))
+            }
+            t if is_execution_ended(t) || t == "session.idle" => {
                 self.stops.active_sync.note_execution(sid, false);
                 let was = rune::Tracked::untracked(&self.running).contains(sid) && self.running.remove(sid);
                 crate::stop::confirmed(self, sid);
@@ -392,7 +426,11 @@ impl App {
                 if is_shutdown_interrupt(ty, data) { return was; }
                 if let Some(idx) = self.session_index(sid) {
                     let idle = opencode_kit::model::OptTimestamp::some(event_ms(data, *self.now_ms));
-                    if rune::Tracked::untracked(&self.sessions)[idx].idle != idle { self.write_session_meta_at(idx, |s| s.idle = idle); }
+                    let outcome = ty.strip_prefix("session.execution.").or_else(|| data["outcome"].as_str());
+                    self.write_session_meta_at(idx, |s| {
+                        s.idle = idle;
+                        if outcome.is_some() { s.set_outcome(outcome); }
+                    });
                 }
                 // The server's own idle mark, like Desktop's re-read after a run ends.
                 if let Source::Live { requests: Some(r), .. } = &*self.source { r.send(Request::Info(sid.to_owned())).ok(); }

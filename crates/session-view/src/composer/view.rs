@@ -103,12 +103,12 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
                 if stop {
                     stop_from_click(s, surface, tx);
                 } else {
-                    record_send_click(s, surface, tx);
                     if s.composer_shift_held() {
                         s.composer_send_in_place(tx);
                     } else {
                         s.composer_send(tx);
                     }
+                    record_send_click(s, surface, tx);
                 }
             })
         } else {

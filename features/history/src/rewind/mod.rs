@@ -112,7 +112,8 @@ pub trait RewindHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     fn inbox(&self, session: &str) -> Option<&Inbox>;
     fn inbox_mut(&mut self, session: &str) -> Option<&mut Inbox>;
     fn rewind_server(&self) -> &str;
-    fn draft_revision(&self, session: &str) -> Option<[u64; 3]>;
+    /// Content fingerprint of an empty, restorable composer, including transient payloads.
+    fn clear_draft_revision(&self, session: &str) -> Option<u64>;
     fn remember_prompt(&mut self, session: &str, draft: SavedDraft);
     fn capture_draft(&self, session: &str) -> SavedDraft;
     fn apply_draft(&mut self, session: &str, draft: SavedDraft);

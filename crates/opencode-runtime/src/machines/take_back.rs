@@ -9,7 +9,7 @@ pub struct Owner {
     pub message: String,
     /// Expected tail after session.revert.committed removes the prompt.
     pub previous: Option<String>,
-    pub revision: [u64; 3],
+    pub revision: u64,
     pub attempt: Attempt,
 }
 

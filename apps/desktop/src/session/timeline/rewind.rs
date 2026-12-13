@@ -54,7 +54,8 @@ impl RewindHost for App {
         crate::servers::runtime::active(self).as_str()
     }
 
-    fn draft_revision(&self, session: &str) -> Option<[u64; 3]> {
+    fn clear_draft_revision(&self, session: &str) -> Option<u64> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
         if !matches!(&*self.route, crate::Route::Session { id, server } if id == session && server.as_str() == self.rewind_server())
             || !self.composer_holds(session)
             || self.active_queue_edit_stash(session).is_some()
@@ -64,11 +65,33 @@ impl RewindHost for App {
         {
             return None;
         }
-        Some([
-            rune::Tracked::version(&self.composer),
-            rune::Tracked::version(self.composer_ext.attach.queue_tracked()),
-            self.kernel.slots.version(&crate::quote::QUOTE),
-        ])
+        // The editor, attach queue and quote slot also hold focus, sent echoes
+        // and hover state. Only the payload belongs to this Stop.
+        let draft = self.capture_draft(session);
+        let mut h = DefaultHasher::new();
+        (rune::Tracked::id(&self.composer), &draft.entry.text, &draft.entry.pills, &draft.context).hash(&mut h);
+        for file in &draft.files {
+            (&file.name, &file.mime, &file.media, &file.bytes).hash(&mut h);
+        }
+        for (slot, file) in &draft.dehydrated {
+            (slot, &file.blob_id, &file.name, &file.mime, file.size).hash(&mut h);
+        }
+        for path in &draft.paths {
+            path.json().hash(&mut h);
+        }
+        for quote in &draft.quotes {
+            quote.json().hash(&mut h);
+        }
+        let uploads = &self.composer_ext.attach.uploads;
+        for upload in uploads.list() {
+            (&upload.id, upload.attempt.0, &upload.name, &upload.mime, upload.size).hash(&mut h);
+        }
+        let secrets = crate::session::composer::secrets::hash_payload(self, &mut h);
+        // Reject occupied drafts outright, independently of hash equality.
+        if !uploads.is_empty() || secrets || !draft.is_empty() || !draft.entry.text.is_empty() || !draft.entry.pills.is_empty() {
+            return None;
+        }
+        Some(h.finish())
     }
 
     fn remember_prompt(&mut self, session: &str, draft: SavedDraft) {

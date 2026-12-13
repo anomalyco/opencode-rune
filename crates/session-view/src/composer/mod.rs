@@ -335,17 +335,25 @@ thread_local! {
     static SUBMIT_STOP_GUARD: std::cell::Cell<StopGuard> = const { std::cell::Cell::new(StopGuard::Ready) };
 }
 
-/// The same key can be mounted in different windows, servers, or nested editors.
+/// Capture the mounted button, then resolve its session at press time. Send
+/// synchronously promotes a draft into the session the second click will see.
 pub fn submit_id<S: ComposerHost>(s: &S, scope: &str) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut hash = DefaultHasher::new();
-    (std::ptr::from_ref(s.composer_edit()), s.transcript_source_id(), s.active_session_id(), scope).hash(&mut hash);
+    (std::ptr::from_ref(s.composer_edit()), s.transcript_source_id(), scope).hash(&mut hash);
+    hash.finish()
+}
+
+fn submit_target<S: ComposerHost>(s: &S, surface: u64) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    (surface, s.active_session_id()).hash(&mut hash);
     hash.finish()
 }
 
 pub fn record_send_click<S: ComposerHost>(s: &S, surface: u64, tx: &Tx) {
     SUBMIT_STOP_GUARD.set(match tx.press_point() {
-        Some(point) => StopGuard::Sent { surface, at: s.clock(), point },
+        Some(point) => StopGuard::Sent { surface: submit_target(s, surface), at: s.clock(), point },
         None => StopGuard::Ready,
     });
 }
@@ -354,7 +362,7 @@ pub fn stop_from_click<S: ComposerHost>(s: &mut S, surface: u64, tx: &mut Tx) {
     // Consume once. Rune pairs clicks within four window points. Keyboard and
     // accessibility activation have no press point and always reach Stop.
     if let StopGuard::Sent { surface: sent, at, point } = SUBMIT_STOP_GUARD.take()
-        && sent == surface && (0.0..STOP_AFTER_SEND_SECS).contains(&(s.clock() - at))
+        && sent == submit_target(s, surface) && (0.0..STOP_AFTER_SEND_SECS).contains(&(s.clock() - at))
         && let Some(p) = tx.press_point()
         && p.pointer_kind() == point.pointer_kind() && p.pointer_id() == point.pointer_id()
         && (p.window_x - point.window_x).hypot(p.window_y - point.window_y) <= 4.0

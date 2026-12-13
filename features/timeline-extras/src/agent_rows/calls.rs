@@ -60,17 +60,18 @@ pub fn agent_run(host: &dyn AgentRowsHost, parent: &str, call: &str, child: Opti
     let info = child.and_then(|c| host.session_info(c));
     // A recorded end belongs to this call unless a newer call woke the same child.
     // Raw Running is only a claim on the foreground step, not a second owner.
-    let ended = child.and_then(|c| host.agent_rows().ended_run(c))
-        .filter(|(at, _)| from.is_none_or(|start| *at >= start));
+    let ended = child.and_then(|c| host.agent_rows().ended_run(c));
+    let waking = ended.is_some_and(|(at, _)| from.is_some_and(|start| at < start));
+    let ended = ended.filter(|_| !waking);
     let last_idle = info.and_then(|i| i.idle.get()).filter(|at| {
         from.is_some_and(|start| *at >= start) && info.and_then(|i| i.busy.get()).is_none_or(|busy| busy <= *at)
     });
     let foreground = *status == ToolStatus::Running && host.running_sessions().contains(parent)
         && host.transcript(parent).is_some_and(|t| session_view::tools::owns_call(t, call));
-    let job = child.is_some_and(|c| host.child_job_running(c));
-    let detached = job || (*status == ToolStatus::Completed && child.is_some_and(|c| super::subtree_running(host, c)));
-    let terminal = ended.is_some() || (last_idle.is_some() && !job) || *status == ToolStatus::Error;
-    let activity = session_view::tools::CallActivity::resolve(foreground, detached, terminal);
+    // A live child outranks the launching call's end, even if its parent was interrupted.
+    let detached = child.is_some_and(|c| host.child_job_running(c) || super::subtree_running(host, c));
+    let terminal = ended.is_some() || last_idle.is_some() || *status == ToolStatus::Error;
+    let activity = session_view::tools::CallActivity::resolve(foreground || waking, detached, !detached && terminal);
     let running = activity.live();
     let outcome = ended.map(|(_, o)| o);
     let state = if running {

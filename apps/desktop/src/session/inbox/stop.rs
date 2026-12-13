@@ -28,7 +28,7 @@ const ON_THE_WAY_SECS: f64 = 0.3;
 /// pressed holds in all of them.
 #[derive(Default)]
 pub struct Stops {
-    /// Sessions stopped, until the server confirms and their last step closes.
+    /// Sessions stopped, through the frame in which the server confirms.
     by: HashMap<String, Stop>,
     seq: Seq,
     /// `/api/session/active` sync & retry state shared across the server's windows
@@ -41,8 +41,8 @@ pub struct Stops {
 enum Stop {
     /// Asked at `at` (wall milliseconds, `App::now_ms`, the same in every window), until the
     /// server confirms within `CONFIRM_SECS`; `attempt` is its interrupt's.
-    Asked { at: i64, attempt: Attempt, prompt: Option<String> },
-    /// The server confirmed; it holds while the run's last step is still open.
+    Asked { at: i64, attempt: Attempt, prompt: Option<String>, started: Option<i64> },
+    /// Retire on the next poll, even if no final step event ever arrives.
     Confirmed { prompt: Option<String> },
 }
 
@@ -56,12 +56,13 @@ enum Event {
     Failed { attempt: Attempt },
     /// `now` is past its confirmation window.
     Due { now: i64 },
-    /// Explicit successor, never a bare execution.started (which carries only sessionID).
+    /// A start raced the interrupt; keep its timestamp until a delivery proves ownership.
+    Started(i64),
+    /// A successor was identified.
     Resumed,
     /// A prompt went to the session, or a send failed before asking.
     Forgotten,
-    /// Its last step closed after the confirmation, with no steer or
-    /// compaction waiting to deliver.
+    /// The frame that confirmed the stop has finished.
     Closed,
 }
 
@@ -81,10 +82,14 @@ fn is_due(at: i64, now: i64) -> bool {
 /// One session's stop machine: `None` is not stopping.
 fn step(stop: &mut Option<Stop>, seq: &mut Seq, event: Event) -> Effects<Effect> {
     match (stop.take(), event) {
-        (None, Event::Pressed { now, prompt }) => {
+        (None | Some(Stop::Confirmed { .. }), Event::Pressed { now, prompt }) => {
             let attempt = seq.next();
-            *stop = Some(Stop::Asked { at: now, attempt, prompt });
+            *stop = Some(Stop::Asked { at: now, attempt, prompt, started: None });
             Effects::one(Effect::Interrupt(attempt))
+        }
+        (Some(Stop::Asked { at, attempt, prompt, .. }), Event::Started(started)) => {
+            *stop = Some(Stop::Asked { at, attempt, prompt, started: Some(started) });
+            Effects::none()
         }
         (Some(Stop::Asked { prompt, .. }), Event::Confirmed) => {
             *stop = Some(Stop::Confirmed { prompt });
@@ -118,8 +123,7 @@ impl Stops {
         matches!(self.by.get(sid), Some(Stop::Asked { .. }))
     }
 
-    /// Stopped and confirmed by the server: holds while the run's last step is open or resumed
-    /// inbox work still waits to deliver.
+    /// Confirmed this frame; a new execution may start immediately.
     pub fn confirmed(&self, sid: &str) -> bool {
         matches!(self.by.get(sid), Some(Stop::Confirmed { .. }))
     }
@@ -131,16 +135,22 @@ impl Stops {
         effects
     }
 
-    /// Local submission already calls forget. Remote delivery can precede the
-    /// prompt echo; neither the original echo nor its delivery is a successor.
-    pub fn resumed(&mut self, sid: &str, message: Option<&str>) -> bool {
-        let Some(stop) = self.by.get(sid) else { return false };
-        let (Stop::Asked { prompt, .. } | Stop::Confirmed { prompt }) = stop;
+    pub fn defer_start(&mut self, sid: &str, at: i64) {
+        self.step(sid, Event::Started(at));
+    }
+
+    /// Neither the original echo nor its delivery proves a successor. If the
+    /// start preceded delivery, use the server's start time for Working's age.
+    pub fn resumed(&mut self, sid: &str, message: Option<&str>, now: i64) -> Option<i64> {
+        let (prompt, started) = match self.by.get(sid)? {
+            Stop::Asked { prompt, started, .. } => (prompt, *started),
+            Stop::Confirmed { prompt } => (prompt, None),
+        };
         if message.is_some() && message == prompt.as_deref() {
-            return false;
+            return None;
         }
         self.step(sid, Event::Resumed);
-        true
+        Some(started.unwrap_or(now))
     }
 
     fn close(&mut self, sid: &str) -> bool {
@@ -154,22 +164,14 @@ impl Stops {
         self.step(sid, Event::Forgotten);
     }
 
-    /// Non-mutating O(1) tri-state readiness probe for parked servers matching `stop::poll`
-    /// (including `inbox_for`'s exact non-empty/waiting-notice filter and `Stop::Asked` deadlines).
-    pub(crate) fn parked_readiness(
-        &self,
-        now_ms: i64,
-        now_inst: rune::time::Instant,
-        _running: &std::collections::HashSet<String>,
-        inboxes: &HashMap<String, opencode_kit::model::Inbox>,
-        transcripts: &HashMap<String, opencode_kit::model::Transcript>,
-    ) -> crate::tick::ParkedReadiness {
+    /// Parked servers retire confirmations and honor the same deadlines as poll.
+    pub(crate) fn parked_readiness(&self, now_ms: i64, now_inst: rune::time::Instant) -> crate::tick::ParkedReadiness {
         use crate::tick::ParkedReadiness;
         if self.by.is_empty() {
             return ParkedReadiness::Idle;
         }
         let mut out = ParkedReadiness::Idle;
-        for (sid, stop) in &self.by {
+        for stop in self.by.values() {
             let r = match *stop {
                 Stop::Asked { at, .. } => {
                     if is_due(at, now_ms) {
@@ -178,17 +180,7 @@ impl Stops {
                     let left = ((at - now_ms) as f64 / 1000.0 + CONFIRM_SECS).max(0.0);
                     ParkedReadiness::DueAt(now_inst + std::time::Duration::from_secs_f64(left))
                 }
-                Stop::Confirmed { .. } => {
-                    // Exact same predicate as `App::inbox_for(sid).is_some_and(resuming)`.
-                    let waiting = inboxes
-                        .get(sid)
-                        .filter(|i| !i.items.is_empty() || i.waiting_notices().next().is_some())
-                        .is_some_and(resuming);
-                    if !waiting && !transcripts.get(sid).is_some_and(opencode_kit::model::Transcript::busy) {
-                        return ParkedReadiness::ReadyNow;
-                    }
-                    ParkedReadiness::Idle
-                }
+                Stop::Confirmed { .. } => return ParkedReadiness::ReadyNow,
             };
             out = out.merge(r);
         }
@@ -365,7 +357,8 @@ pub fn failed(s: &mut App, sid: &str, attempt: u32, e: &opencode_kit::wire_error
 }
 
 /// Each frame: a stop the server hasn't confirmed in time shows the run again and re-reads
-/// what's running. A confirmed stop closes after its last step, unless delivery is pending.
+/// what's running. A terminal event is definitive: an interrupted execution can
+/// leave a user prompt or an unfinished assistant at the tail indefinitely.
 pub fn poll(s: &mut App, _clock: f64, tx: &mut rune::Tx) -> bool {
     let stops = rune::Tracked::untracked(&s.stops);
     if stops.by.is_empty() {
@@ -377,15 +370,7 @@ pub fn poll(s: &mut App, _clock: f64, tx: &mut rune::Tx) -> bool {
     for (sid, stop) in &stops.by {
         match *stop {
             Stop::Asked { at, .. } if is_due(at, now) => due.push(sid.clone()),
-            Stop::Confirmed { .. } => {
-                // The interrupt resumes with steer or compaction work already waiting: until that
-                // work delivers or opens its turn, the stopped turn stays interrupted rather than
-                // reading as busy again.
-                let waiting = s.inbox_for(sid).is_some_and(resuming);
-                if !waiting && !s.transcripts.get(sid).is_some_and(|t| t.busy()) {
-                    closing.push(sid.clone());
-                }
-            }
+            Stop::Confirmed { .. } => closing.push(sid.clone()),
             Stop::Asked { .. } => {}
         }
     }

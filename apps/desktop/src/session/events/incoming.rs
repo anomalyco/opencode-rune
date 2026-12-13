@@ -303,6 +303,15 @@ pub(crate) fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             let sid = info.id.clone();
             let promoted = Tracked::untracked(&s.queue.starts).has(&sid) && s.promote_start(&sid, Some(info.clone()), tx);
             if !promoted && info.busy.is_some() && Tracked::untracked(&s.queue.starts).has_promoted_rollback(&sid) { s.confirm_start_turn(&sid); }
+            // The interrupted run's Info read may land after its successor starts.
+            if Tracked::untracked(&s.running).contains(sid.as_str())
+                && let Some(old) = s.session_untracked(&sid)
+                && old.busy.is_some() && old.busy >= info.busy && old.busy >= info.idle
+            {
+                info.busy = old.busy;
+                info.idle = old.idle;
+                info.set_outcome(old.outcome_str());
+            }
             if rune::Tracked::untracked(&s.recent_page).would_record_info(&info) {
                 s.recent_page.record_info(&info);
             }
@@ -614,7 +623,7 @@ pub(crate) fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             s.stops.reconcile(&reconciled);
             reconnect::active(s, &reconciled);
             // A stop the server hasn't confirmed yet stays stopped, whichever window pressed it.
-            let next: std::collections::HashSet<String> = merged.into_iter().filter(|id| !s.stops.has(id)).collect();
+            let next: std::collections::HashSet<String> = merged.into_iter().filter(|id| !s.stops.pending(id)).collect();
             if *Tracked::untracked(&s.running) != next {
                 let old = std::mem::replace(&mut *s.running, next);
                 if !old.is_empty() { opencode_ui::drop_off_ui(old); }

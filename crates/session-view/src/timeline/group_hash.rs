@@ -716,7 +716,7 @@ pub(super) fn events_tile_stamp<S: TimelineHost>(
                 && e.verb == crate::activity::events::Verb::Started
             {
                 if let Some(id) = e.shell.as_deref() {
-                    (if e.running { s.shell_job_running(id) } else { s.shell_running(id) }).hash(&mut h);
+                    (s.shell_running(id), s.shell_job_running(id)).hash(&mut h);
                 }
             }
         }
