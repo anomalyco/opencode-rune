@@ -19,6 +19,7 @@ import hashlib
 import itertools
 import math
 import os
+import re
 import struct
 import sys
 import tempfile
@@ -43,6 +44,12 @@ MONTHS = (
     "Nov",
     "Dec",
 )
+MTIME_RE = re.compile(
+    r"^(Mon|Tue|Wed|Thu|Fri|Sat|Sun), (\d{2}) "
+    r"(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) "
+    r"(\d{4}) (\d{2}):(\d{2}):(\d{2}) \+0000$"
+)
+SHA1_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
 def _md4_compress(
@@ -180,9 +187,11 @@ def decide_zsync_params(
     rsum_len = math.ceil((log2_len + log2_blk - 8.6) / seq_matches / 8.0)
     rsum_len = max(2, min(4, rsum_len))
 
+    # Match zsync 0.6.2 make.c:733-736: second lower bound uses C integer truncation
+    # with the 7.9 adjustment so power-of-two sizes (e.g. 8 MiB) do not round up early.
     log2_blocks = math.log2(1 + length // blocksize)
     checksum_len = math.ceil((20.0 + log2_len + log2_blocks) / seq_matches / 8.0)
-    min_checksum_len = math.ceil((20.0 + log2_blocks) / 8.0)
+    min_checksum_len = int((7.9 + (20.0 + log2_blocks)) / 8.0)
     if checksum_len < min_checksum_len:
         checksum_len = min_checksum_len
     checksum_len = max(3, min(16, checksum_len))
@@ -196,6 +205,25 @@ def format_rfc2822_utc(epoch: int) -> str:
         f"{DAYS[dt.weekday()]}, {dt.day:02d} {MONTHS[dt.month]} {dt.year:04d} "
         f"{dt.hour:02d}:{dt.minute:02d}:{dt.second:02d} +0000"
     )
+
+
+def validate_rfc2822_utc(value: str) -> None:
+    """Validate a C-locale RFC 2822 UTC `MTime` header string."""
+    match = MTIME_RE.match(value)
+    if not match:
+        raise ValueError(f"invalid MTime format: {value!r}")
+    weekday, day_s, month_s, year_s, hour_s, minute_s, second_s = match.groups()
+    dt = datetime(
+        int(year_s),
+        MONTHS.index(month_s),
+        int(day_s),
+        int(hour_s),
+        int(minute_s),
+        int(second_s),
+        tzinfo=timezone.utc,
+    )
+    if DAYS[dt.weekday()] != weekday:
+        raise ValueError(f"MTime weekday mismatch: {value!r}")
 
 
 def find_elf_section(data: bytes, target_name: str) -> tuple[int, int, int]:
@@ -413,9 +441,30 @@ def verify_zsync(input_path: str, zsync_path: str) -> None:
         key, value = line.split(": ", 1)
         headers[key] = value
 
-    for req in ("zsync", "Filename", "Blocksize", "Length", "Hash-Lengths", "URL", "SHA-1"):
+    for req in (
+        "zsync",
+        "Filename",
+        "MTime",
+        "Blocksize",
+        "Length",
+        "Hash-Lengths",
+        "URL",
+        "SHA-1",
+    ):
         if req not in headers or not headers[req]:
             raise ValueError(f"{zsync_path}: missing required header {req!r}")
+
+    if headers["zsync"] != "0.6.2":
+        raise ValueError(
+            f"{zsync_path}: unsupported zsync version {headers['zsync']!r} (expected '0.6.2')"
+        )
+    try:
+        validate_rfc2822_utc(headers["MTime"])
+    except ValueError as exc:
+        raise ValueError(f"{zsync_path}: {exc}") from exc
+
+    if not SHA1_RE.match(headers["SHA-1"]):
+        raise ValueError(f"{zsync_path}: invalid SHA-1 header {headers['SHA-1']!r}")
 
     expected_name = os.path.basename(input_path)
     if headers["Filename"] != expected_name:
@@ -449,36 +498,82 @@ def verify_zsync(input_path: str, zsync_path: str) -> None:
             f"{zsync_path}: checksum payload is {len(payload)} bytes, expected {expected_payload_len}"
         )
 
+    pad_tail = b"\x80" + (b"\x00" * 55) + struct.pack("<Q", blocksize * 8)
+    chunks_per_task = max(1, (4 * 1024 * 1024) // blocksize)
+    chunk_bytes = chunks_per_task * blocksize
+    workers = min(os.cpu_count() or 1, 8)
+    use_pool = workers > 1 and length >= chunk_bytes
+    payload_view = memoryview(payload)
+
+    def check_chunk_result(block_base: int, expected_chunk: bytes) -> None:
+        start = block_base * stride
+        end = start + len(expected_chunk)
+        if payload_view[start:end] != expected_chunk:
+            blocks_in_chunk = len(expected_chunk) // stride
+            for rel in range(blocks_in_chunk):
+                e_off = rel * stride
+                actual_entry = bytes(payload_view[start + e_off : start + e_off + stride])
+                expected_entry = expected_chunk[e_off : e_off + stride]
+                if actual_entry != expected_entry:
+                    raise ValueError(
+                        f"{zsync_path}: block {block_base + rel} hash mismatch "
+                        f"({actual_entry.hex()} != {expected_entry.hex()})"
+                    )
+
     sha1 = hashlib.sha1()
-    with open(input_path, "rb") as fh:
+
+    def iter_aligned_chunks(fh):
+        block_base = 0
         while True:
-            buf = fh.read(1024 * 1024)
+            buf = fh.read(chunk_bytes)
             if not buf:
                 break
             sha1.update(buf)
-        if sha1.hexdigest() != headers["SHA-1"].lower():
-            raise ValueError(
-                f"{zsync_path}: SHA-1 {headers['SHA-1']} != actual {sha1.hexdigest()}"
-            )
+            rem = len(buf) % blocksize
+            if rem:
+                buf += b"\x00" * (blocksize - rem)
+            yield block_base, buf
+            block_base += len(buf) // blocksize
 
-        if num_blocks <= 16:
-            sample_indices = list(range(num_blocks))
+    with open(input_path, "rb") as fh:
+        if use_pool:
+            try:
+                with ProcessPoolExecutor(max_workers=workers) as pool:
+                    pending = []
+                    for block_base, chunk in iter_aligned_chunks(fh):
+                        pending.append(
+                            (
+                                block_base,
+                                pool.submit(
+                                    _hash_chunk_worker,
+                                    (chunk, blocksize, rsum_len, checksum_len, pad_tail, False),
+                                ),
+                            )
+                        )
+                        if len(pending) >= workers * 2:
+                            base, fut = pending.pop(0)
+                            check_chunk_result(base, fut.result())
+                    for base, fut in pending:
+                        check_chunk_result(base, fut.result())
+            except (OSError, PermissionError):
+                sha1 = hashlib.sha1()
+                fh.seek(0)
+                for block_base, chunk in iter_aligned_chunks(fh):
+                    expected_chunk = _hash_chunk_worker(
+                        (chunk, blocksize, rsum_len, checksum_len, pad_tail, False)
+                    )
+                    check_chunk_result(block_base, expected_chunk)
         else:
-            sample_indices = sorted({0, 1, num_blocks // 2, num_blocks - 2, num_blocks - 1})
-
-        pad_tail = b"\x80" + (b"\x00" * 55) + struct.pack("<Q", blocksize * 8)
-        for idx in sample_indices:
-            fh.seek(idx * blocksize)
-            blk = fh.read(blocksize)
-            if len(blk) < blocksize:
-                blk += b"\x00" * (blocksize - len(blk))
-            expected_entry = pack_block_hashes(blk, rsum_len, checksum_len, pad_tail, False)
-            actual_entry = payload[idx * stride : (idx + 1) * stride]
-            if actual_entry != expected_entry:
-                raise ValueError(
-                    f"{zsync_path}: block {idx} hash mismatch "
-                    f"({actual_entry.hex()} != {expected_entry.hex()})"
+            for block_base, chunk in iter_aligned_chunks(fh):
+                expected_chunk = _hash_chunk_worker(
+                    (chunk, blocksize, rsum_len, checksum_len, pad_tail, False)
                 )
+                check_chunk_result(block_base, expected_chunk)
+
+    if sha1.hexdigest() != headers["SHA-1"]:
+        raise ValueError(
+            f"{zsync_path}: SHA-1 {headers['SHA-1']} != actual {sha1.hexdigest()}"
+        )
 
 
 def _build_synthetic_elf64(upd_info_size: int) -> bytes:
@@ -542,9 +637,10 @@ def self_test() -> None:
         expected_a, expected_b = rsum_block(stream[step + 1 : step + 1 + bsize])
         assert (a, b) == (expected_a, expected_b), f"rolling rsum mismatch at step {step}"
 
-    # 3. Verify zsync 0.6.2 parameter sizing for a ~198 MB AppImage (4096-byte blocks, 2,2,5)
+    # 3. Verify zsync 0.6.2 parameter sizing (including 8 MiB power-of-two boundary = 2,2,4)
     assert decide_zsync_params(197_800_000) == (4096, 2, 2, 5)
     assert decide_zsync_params(50_000_000) == (2048, 2, 2, 5)
+    assert decide_zsync_params(8 * 1024 * 1024) == (2048, 2, 2, 4)
     assert decide_zsync_params(100) == (2048, 1, 2, 4)
 
     # 4. Verify ELF64 .upd_info embedding, zero-padding, and bounds checking
@@ -572,7 +668,7 @@ def self_test() -> None:
             ("empty.AppImage", b""),
             ("small.AppImage", b"hello zsync" * 13),
             ("exact.AppImage", bytes(range(256)) * 8),
-            ("multi.AppImage", bytes((i * 37) & 0xFF for i in range(2048 * 3 + 777))),
+            ("multi.AppImage", bytes((i * 37) & 0xFF for i in range(2048 * 20 + 777))),
         ):
             in_path = os.path.join(tmp, label)
             out_path = in_path + ".zsync"
@@ -580,6 +676,32 @@ def self_test() -> None:
                 f.write(payload)
             generate_zsync(in_path, out_path, url=label)
             verify_zsync(in_path, out_path)
+
+        # 6. Verify strict rejection of bad zsync version, bad MTime, and interior block corruption
+        multi_in = os.path.join(tmp, "multi.AppImage")
+        multi_zs = multi_in + ".zsync"
+        good_raw = open(multi_zs, "rb").read()
+        sep = good_raw.index(b"\n\n")
+
+        for desc, mutated in (
+            ("wrong zsync version", good_raw.replace(b"zsync: 0.6.2\n", b"zsync: 0.6.1\n", 1)),
+            ("malformed MTime", re.sub(rb"MTime: [^\n]+\n", b"MTime: 2026-12-13\n", good_raw, count=1)),
+            ("wrong MTime weekday", re.sub(rb"MTime: [^\n]+\n", b"MTime: Mon, 13 Dec 2026 00:00:00 +0000\n", good_raw, count=1)),
+            (
+                "interior block 7 corruption",
+                good_raw[: sep + 2 + 7 * 6]
+                + bytes([good_raw[sep + 2 + 7 * 6] ^ 0xFF])
+                + good_raw[sep + 2 + 7 * 6 + 1 :],
+            ),
+        ):
+            bad_zs = os.path.join(tmp, "bad.zsync")
+            with open(bad_zs, "wb") as f:
+                f.write(mutated)
+            try:
+                verify_zsync(multi_in, bad_zs)
+                raise AssertionError(f"Expected verify_zsync to reject {desc}")
+            except ValueError:
+                pass
 
     print("make-zsync self-test: ok (RFC 1320 MD4, rsum rolling, ELF .upd_info, zsync round-trip)")
 
