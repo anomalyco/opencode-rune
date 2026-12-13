@@ -272,8 +272,18 @@ fn laid_out_lines(text: &str, width: f32, icon: bool) -> usize {
 /// `user-message-quote-reference` for a file: its icon, then its name and lines (`:118-124`,
 /// `:42`, nothing for a whole file), left to right.
 fn file(p: &Pal, f: &FileComment) -> El {
-    let label = format!("{}{}", crate::user_parts::filename_truncated(&f.path, 40), f.lines_label());
-    let full = format!("{}{}", f.path, f.lines_label());
+    let lines = f.lines_label();
+    let shown = format!("{}{}", crate::user_parts::filename_truncated(&f.path, 40), lines);
+    let full = format!("{}{}", f.path, lines);
+    let pre_shortened = shown != full;
+    let label = text(shown)
+        .font(BUBBLE)
+        .color(p.muted)
+        .dir(rune::Direction::Ltr)
+        .truncate()
+        .shrink()
+        .min_w(0.0);
+    let label = if pre_shortened { label.help(full) } else { label.help_when_truncated(full) }.help_above();
     row()
         .key("reference")
         .gap(6.0)
@@ -281,17 +291,7 @@ fn file(p: &Pal, f: &FileComment) -> El {
         .min_w(0.0)
         .shrink()
         .child(icon(rune_theme_opencode::file_icons::file(&f.path), 14.0))
-        .child(
-            text(label)
-                .font(BUBBLE)
-                .color(p.muted)
-                .dir(rune::Direction::Ltr)
-                .truncate()
-                .help_when_truncated(full)
-                .help_above()
-                .shrink()
-                .min_w(0.0),
-        )
+        .child(label)
 }
 
 /// `user-message-quote-reference` for a note (`user-message-quotes.tsx:96-101`, `opencode#67505`):
