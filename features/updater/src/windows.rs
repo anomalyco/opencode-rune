@@ -50,7 +50,8 @@ use super::feed;
 use super::platform::{Platform, Report, StagePhase};
 use super::protocol::Target;
 
-pub const EXE: &str = "opencode-desktop.exe";
+pub const EXE: &str = win_install::EXE;
+pub const DLL: &str = win_install::DLL;
 
 /// Who signs every program and library of a release: the signing certificate's subject name as
 /// `CertGetNameStringW` reads it (`CERT_NAME_SIMPLE_DISPLAY_TYPE`: the CN), the identity Azure
@@ -389,7 +390,7 @@ impl Windows {
                         stdout.read_to_string(&mut raw).ok();
                     }
                     let reported = raw.trim();
-                    let expected = format!("opencode-rune {expected_version} ({})", self.engine.facts.channel);
+                    let expected = format!("opencode-rune {expected_version} ({})", crate::build_channel());
                     let matches = match self.trust {
                         Trust::Publisher => reported == expected,
                         Trust::Anything => reported == expected || reported.starts_with(&format!("opencode-rune {expected_version} (")),
@@ -465,7 +466,9 @@ impl Windows {
         // 23,962 us against 81,811 us). The swap renames folders, which a file running through
         // another link doesn't hold (the transacted and the plain renames both). A copy when
         // the updates folder is on another volume, where a link can't be made.
-        std::fs::remove_file(&helper).ok();
+        let helper_dll = helper.with_extension("dll");
+        bundle::remove_file_safe(&helper).map_err(|e| format!("could not prepare the update: {e}"))?;
+        bundle::remove_file_safe(&helper_dll).map_err(|e| format!("could not prepare the update: {e}"))?;
         std::fs::hard_link(dir.join(EXE), &helper)
             .or_else(|_| std::fs::copy(dir.join(EXE), &helper).map(drop))
             .map_err(|e| format!("could not prepare the update: {e}"))?;

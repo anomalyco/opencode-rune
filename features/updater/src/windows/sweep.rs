@@ -2,6 +2,7 @@
 //! bundles, dead `.staging-*` / `.old-*` folders, legacy `.staged`, and exited helper/download
 //! leftovers beside the install root using `win_install`'s conservative retention rules.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use win_install::{
@@ -10,6 +11,14 @@ use win_install::{
 };
 
 use super::{EXE, bundle, dir_name, log, parse_pid_prefix, receipt};
+
+/// ASCII case-insensitive `strip_suffix` safe on arbitrary UTF-8 names.
+fn strip_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    let start = s.len().checked_sub(suffix.len())?;
+    s.is_char_boundary(start)
+        .then(|| s[start..].eq_ignore_ascii_case(suffix).then_some(&s[..start]))
+        .flatten()
+}
 
 /// Resolves the active receipt-protected `(dir_name, version)` to preserve during a sweep,
 /// checking the SQLite stage receipt first and falling back to the shared on-disk stage receipt.
@@ -40,17 +49,39 @@ pub(super) fn sweep(root: &Path, updates: &Path, running_version: &str, active_s
     }
     let self_pid = std::process::id();
     let mut helper_running = false;
+    let mut helpers: BTreeMap<u32, (Option<PathBuf>, Option<PathBuf>)> = BTreeMap::new();
     if let Ok(entries) = std::fs::read_dir(updates) {
         for e in entries.flatten() {
             let n = e.file_name().to_string_lossy().into_owned();
             if n.strip_prefix("download-").and_then(parse_pid_prefix).is_some_and(|pid| pid != self_pid && bundle::process_gone(pid)) {
                 net_trust::sidecar::remove_dir_tree(&e.path());
-            } else if let Some(rest) = n.strip_prefix("opencode-update-helper-") {
-                let waiting = rest.strip_suffix(".exe").and_then(|pid| pid.parse::<u32>().ok()).is_some_and(|pid| pid != self_pid && !bundle::process_gone(pid));
-                if waiting || std::fs::remove_file(e.path()).is_err() {
-                    helper_running = true;
+            } else if let Some(rest) = strip_prefix_ci(&n, "opencode-update-helper-") {
+                if let Some(pid) = strip_suffix_ci(rest, ".exe").and_then(|s| s.parse::<u32>().ok()).filter(|&p| p != 0) {
+                    helpers.entry(pid).or_default().0 = Some(e.path());
+                } else if let Some(pid) = strip_suffix_ci(rest, ".dll").and_then(|s| s.parse::<u32>().ok()).filter(|&p| p != 0) {
+                    helpers.entry(pid).or_default().1 = Some(e.path());
                 }
             }
+        }
+    }
+    for (pid, (exe, dll)) in helpers {
+        if pid != self_pid && !bundle::process_gone(pid) {
+            helper_running = true;
+            continue;
+        }
+        // Remove the helper `.exe` before its companion `.dll` so a newly launched helper (whose
+        // `.exe` is already mapped before `LoadLibraryW` maps the `.dll`) fails the `.exe` unlink
+        // first and never loses its `.dll` mid-startup.
+        if let Some(exe) = exe
+            && bundle::remove_file_safe(&exe).is_err()
+        {
+            helper_running = true;
+            continue;
+        }
+        if let Some(dll) = dll
+            && bundle::remove_file_safe(&dll).is_err()
+        {
+            helper_running = true;
         }
     }
     let name = dir_name(root);
@@ -76,23 +107,14 @@ pub(super) fn sweep(root: &Path, updates: &Path, running_version: &str, active_s
             .iter()
             .any(|(n, _)| strip_prefix_ci(n, &old_prefix).and_then(|pid| pid.parse::<u32>().ok()).is_some_and(|pid| !bundle::process_gone(pid)));
         for (n, path) in &entries {
-            if root_intact && strip_prefix_ci(n, &old_prefix).and_then(|p| p.parse::<u32>().ok()).is_some_and(bundle::process_gone)
+            let retire = (root_intact && strip_prefix_ci(n, &old_prefix).and_then(|p| p.parse::<u32>().ok()).is_some_and(bundle::process_gone))
                 || strip_prefix_ci(n, &staging_prefix).and_then(parse_pid_prefix).is_some_and(|pid| pid != self_pid && bundle::process_gone(pid))
-            {
-                bundle::retire_retrying(path).ok();
-            } else if root_intact
-                && !swap_in_progress
-                && !helper_running
-                && n.eq_ignore_ascii_case(&legacy_staged)
-                && should_retire_legacy_staged(n, path, &ctx)
-            {
-                bundle::retire_retrying(path).ok();
-            } else if root_intact
-                && !swap_in_progress
-                && !helper_running
-                && let Some(rest) = strip_prefix_ci(n, &ready_prefix)
-                && should_retire_ready(n, path, rest, &ctx)
-            {
+                || (root_intact
+                    && !swap_in_progress
+                    && !helper_running
+                    && ((n.eq_ignore_ascii_case(&legacy_staged) && should_retire_legacy_staged(n, path, &ctx))
+                        || strip_prefix_ci(n, &ready_prefix).is_some_and(|rest| should_retire_ready(n, path, rest, &ctx))));
+            if retire {
                 bundle::retire_retrying(path).ok();
             }
         }
