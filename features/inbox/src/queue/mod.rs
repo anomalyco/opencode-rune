@@ -440,6 +440,10 @@ pub fn queue_settled(host: &mut dyn QueueHost, session: &str, attempt: u32, resu
         }
         if let Some(removed) = removed_for_undo { host.offer_undo_removed(session, removed); }
         if let Operation::Remove { id } | Operation::Undo { id, .. } | Operation::Delete { id } = &active {
+            // The HTTP reply is final even without an SSE echo. Succeeded can pump the outbox.
+            if let Some(sf) = host.send_failed_mut() {
+                send_failed::drop_cancelled(sf, session, id);
+            }
             model::set_user_files(id, Vec::new());
         }
         if host.is_fixture() && let Operation::Steer { id } = &active { host.on_steered(session, id); }

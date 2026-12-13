@@ -8,12 +8,18 @@ use super::{QueueHost, send_failed, step_queue, transfer};
 /// `session.inbox.*` in the server's copy (`App::apply_shared`): a delivered prompt joins
 /// the end of the transcript, where the server puts it.
 pub fn apply_inbox(host: &mut dyn QueueHost, ty: &str, data: &serde_json::Value, sid: &str) -> bool {
-    let accepted = if ty == "session.inbox.enqueued"
+    let settled = if ty == "session.inbox.enqueued"
         && data["item"]["type"] == "user"
         && let Some(id) = data["inboxID"].as_str()
         && (host.send_failed().is_some_and(|sf| sf.unsent().state(id).is_some()) || host.is_fixture())
     {
         host.on_prompt_accepted(sid, id)
+    } else if ty == "session.inbox.cancelled"
+        && let Some(id) = data["inboxID"].as_str()
+        && let Some(sf) = host.send_failed_mut()
+    {
+        // Receipt polling can run before any window reacts, even for an unseen inbox row.
+        send_failed::drop_cancelled(sf, sid, id)
     } else {
         false
     };
@@ -30,11 +36,11 @@ pub fn apply_inbox(host: &mut dyn QueueHost, ty: &str, data: &serde_json::Value,
                     && matches!(ty, "session.inbox.cancelled" | "session.inbox.delivered"))
         });
         if !relevant {
-            return accepted;
+            return settled;
         }
     }
     let change = host.inboxes_mut().entry(sid.to_owned()).or_default().apply(ty, data);
-    finish_inbox(host, sid, change) || accepted
+    finish_inbox(host, sid, change) || settled
 }
 
 pub(super) fn finish_inbox(host: &mut dyn QueueHost, sid: &str, change: InboxChange) -> bool {
@@ -94,7 +100,6 @@ pub fn inbox_landed(host: &mut dyn QueueHost, ty: &str, data: &serde_json::Value
     let settled = match (ty, host.send_failed_mut()) {
         ("session.inbox.enqueued", Some(sf)) => send_failed::admitted_send(sf, id),
         ("session.inbox.delivered", Some(sf)) => send_failed::accept_send(sf, id),
-        ("session.inbox.cancelled", Some(sf)) => send_failed::drop_cancelled(sf, sid, id),
         _ => false,
     };
     let queued_now = !id.is_empty()
