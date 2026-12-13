@@ -263,6 +263,7 @@ impl App {
 
     /// Back to Home, dropping a session that was still opening.
     pub(crate) fn go_home(&mut self, tx: &mut Tx) {
+        self.clear_header_launch();
         let arrived = self.route != Route::Home;
         if arrived {
             *self.gestures.home_return_tab = self.current_tab();

@@ -193,12 +193,13 @@ pub(super) fn header_with_context(
     // reuse on composer keystrokes). Hoisted out of `timeline-fade` into `session-header-overlay`
     // so active-family `session.usage.updated` ticks rebuild only this header's `session-header-context`.
     let ctx_snap = precomputed_ctx.or_else(|| info.map(|i| plugins::context_snapshot(s, &i.id, t)));
+    let launch = info.is_some_and(|i| launching(s, i));
     let inputs = (
         (p.theme, p.generation, p.dark),
         opencode_i18n::locale().id(),
         rune::text::font_epoch(),
         (c.sidebar_header(), c.lights_end.to_bits(), s.narrow()),
-        session_view::style::touch_controls(),
+        (session_view::style::touch_controls(), session_view::style::settled_software(), launch),
         opencode_kit::model::project_sandboxes_version(),
         s.kernel.slots.version(&crate::new_worktree::NEW_WORKTREE),
         crate::servers::version(),
@@ -215,7 +216,8 @@ pub(super) fn header_with_context(
     let (mut key_buf, mut key_owned) = ([0u8; 160], String::new());
     let region_key = super::session::stack_region_key(&mut key_buf, &mut key_owned, "session-header-", target);
     rune::region_with(region_key, inputs, || {
-        col().w_full().child(header_in_with_toggle(s, p, info, t, "", toggle_in_strip, ctx_snap))
+        let context = HeaderContext { toggle_in_strip, launch, plugins: ctx_snap };
+        col().w_full().child(header_in_with_toggle(s, p, info, t, "", context))
     })
 }
 
@@ -227,7 +229,14 @@ pub(super) fn header_with_context(
 /// the title truncate.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn header_in(s: &App, p: &Pal, info: Option<&SessionInfo>, t: Option<&Transcript>, scope: &str) -> El {
-    header_in_with_toggle(s, p, info, t, scope, crate::panels::view::toggle_in_strip(s), None)
+    let context = HeaderContext { toggle_in_strip: crate::panels::view::toggle_in_strip(s), launch: false, plugins: None };
+    header_in_with_toggle(s, p, info, t, scope, context)
+}
+
+struct HeaderContext {
+    toggle_in_strip: bool,
+    launch: bool,
+    plugins: Option<plugins::ContextSnapshot>,
 }
 
 fn header_in_with_toggle(
@@ -236,9 +245,9 @@ fn header_in_with_toggle(
     info: Option<&SessionInfo>,
     t: Option<&Transcript>,
     scope: &str,
-    toggle_in_strip: bool,
-    precomputed_ctx: Option<plugins::ContextSnapshot>,
+    context: HeaderContext,
 ) -> El {
+    let HeaderContext { toggle_in_strip, launch, plugins: precomputed_ctx } = context;
     let reserve_side = !toggle_in_strip && s.fixture_run.stage.is_none();
     let inset_end = if s.tab_layout().has_sidebar() { 10.0 } else { 12.0 };
     let status_el = crate::session_state::status(s, p);
@@ -255,7 +264,6 @@ fn header_in_with_toggle(
     let mut location = row().key(session_scoped(scope, info, "header-location")).gap(0.0).center_y();
     let mut title_box = row().key(session_scoped(scope, info, "header-title")).gap(TITLE_GAP).center_y().grow(1.0).min_w(0.0);
     if let Some(info) = info {
-        let launch = scope.is_empty() && launching(s, info);
         let slash_beat = 2 + usize::from(worktree.is_some());
         let trigger = super::location::trigger(s, p, project, &proj, worktree.as_deref(), fit.collapse(), launch);
         location = location.child(trigger);
@@ -346,14 +354,9 @@ fn header_in_with_toggle(
     bar
 }
 
-/// The token survives server acks. Only animate when the draft was on screen
-/// just before this commit, even if header fitting takes several layout passes.
+/// Every fit pass reads the same launch phase, even after the draft has left the layout.
 fn launching(s: &App, info: &SessionInfo) -> bool {
-    if *s.appearance_state.reduced_motion || s.queue.starts.launch_token(&info.id).is_none() {
-        return false;
-    }
-    let from_draft = rune::memo::layout_with("draft", |_| ()).is_some();
-    *rune::memo::snapshot("header-from-draft", &from_draft)
+    s.queue.starts.header_launching(&info.id) && session_view::TimelineHost::smooth_timeline(s)
 }
 
 /// Move only the ink. Rune reserves the final width at mount and owns the entire
@@ -363,7 +366,8 @@ pub(super) fn crumb(ink: El, launch: bool, beat: usize) -> El {
     if !launch {
         return ink.transition(Transition::none());
     }
-    ink.transition(Transition::offset(-6.0, 0.0).combined(Transition::opacity()))
+    let dx = if super::ui_direction() == rune::Direction::Rtl { 6.0 } else { -6.0 };
+    ink.transition(Transition::offset(dx, 0.0).combined(Transition::opacity()))
         .transition_motion(Curve::tween(0.160, Easing::ENTER), Anim::INSTANT)
         .enter_delay(beat as f32 * 0.025)
 }
@@ -564,6 +568,8 @@ fn header_title(s: &App, p: &Pal, info: &SessionInfo, launch: bool, beat: usize)
             } else {
                 crate::title_change::title(&s.diag.knobs, &format!("title-{}", info.id), title_of(info), CRUMB, p.text)
             };
+            // Only later renames get the blur crossfade. The initial title enters with its layer.
+            let words = if launch { words.transition(rune::Transition::none()) } else { words };
             let b = b.child(crumb(row().key("title-ink").min_w(0.0).shrink().child(words), launch, beat));
             let t = row().key("title").dir(rune::Direction::Auto).role("heading").level(1).label(title_of(info)).min_w(0.0).shrink().child(b);
             crate::session_menu::on(t, target)
