@@ -13,6 +13,7 @@ use rune::Tracked;
 use rune::time::Instant;
 use rustc_hash::FxHashSet;
 
+use super::effects::{PollGuardEffect, PollGuardEvent, step_poll_guard_cell};
 use super::reconcile::{session_browser_grant_on, session_root_on, session_running_on};
 use super::session::SessionAttachment;
 use super::{BROWSER_RPC, BrowserRpcState, apply_batch_effects};
@@ -426,7 +427,7 @@ pub(super) fn deactivate_if_active(app: &mut App) -> bool {
         st.worker_tx = worker_tx;
         st.worker_rx = worker_rx;
         st.held_worker_msg = None;
-        let _ = super::step_poll_guard_cell(&st.poll_guard, super::PollGuardEvent::ClearDeferred);
+        let _ = step_poll_guard_cell(&st.poll_guard, PollGuardEvent::ClearDeferred);
         st.routed_sessions.clear();
         st.preserved_wire_tabs.clear();
         super::session::offload_all_preserved(std::mem::take(&mut st.preserved_captures));
@@ -472,8 +473,8 @@ pub fn on_browser_plugin_changed(app: &mut App) {
         return;
     };
     if matches!(
-        super::step_poll_guard_cell(&st.poll_guard, super::PollGuardEvent::DeferReconcile),
-        super::PollGuardEffect::Deferred
+        step_poll_guard_cell(&st.poll_guard, PollGuardEvent::DeferReconcile),
+        PollGuardEffect::Deferred
     ) {
         return;
     }

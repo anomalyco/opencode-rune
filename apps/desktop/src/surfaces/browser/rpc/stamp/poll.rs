@@ -6,11 +6,12 @@ use rune::time::Instant;
 use opencode_kit::browser_rpc::{AttachState, BlockReason};
 use opencode_kit::model::BrowserGrant;
 
+use super::super::effects::PollGuard;
 use super::super::hold::RpcWake;
 use super::super::idle_prune::IdleSweepState;
 use super::super::reconcile::session_running_on;
 use super::super::session::is_idle_evictable;
-use super::super::{BROWSER_RPC, BrowserRpcState, PollGuard, WorkerMsg};
+use super::super::{BROWSER_RPC, BrowserRpcState, WorkerMsg};
 use super::{
     HoldsBusyCache, HoldsBusyKey, HoldsQuietStamp, ReconcileStamp, Step4Pre, TabsSyncStamp, cell,
     hash_str, reconcile_stamp, session_summary,

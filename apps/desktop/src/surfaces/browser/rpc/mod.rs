@@ -39,8 +39,7 @@ use serde_json::Value;
 
 pub use self::agent_tabs::{find_reusable_agent_tab, note_agent_nav, note_agent_opened_tab, on_descendant_removed, on_execution_ended, on_execution_started, on_user_selected_tab, tab_user_takeovers};
 pub use self::comes_back::{on_browser_plugin_changed, on_location_shutdown, person_came};
-pub(super) use self::effects::{PollGuard, PollGuardEffect, PollGuardEvent, step_poll_guard_cell};
-use self::effects::{PollScope, apply_batch_effects};
+use self::effects::{PollGuard, PollGuardEffect, PollScope, apply_batch_effects};
 /// True when `browser.poll` ingested CDP events, dropped events, or advanced the renderer epoch
 /// earlier in this same tick (even if `browser.poll` returned `changed == false`), preventing
 /// `SKIP_BROWSER_RPC_QUIET` from deferring same-tick CDP delivery.
@@ -177,7 +176,7 @@ pub struct BrowserRpcState {
     holds_quiet_cache: std::cell::Cell<Option<(stamp::HoldsQuietStamp, Option<Instant>)>>,
     holds_busy_cache: std::cell::Cell<Option<stamp::HoldsBusyCache>>,
     /// Untracked re-entrancy guard while `sessions` is moved out (`poll` / `apply_batch_effects`).
-    pub(super) poll_guard: std::cell::Cell<PollGuard>,
+    poll_guard: std::cell::Cell<PollGuard>,
     /// Narrow `Tracked` cell bumped only when UI-visible RPC ownership or suppression changes,
     /// isolating UI readers from internal poll/command/CDP/timer ticks on `BROWSER_RPC`.
     ui_tracked: rune::Tracked<()>,
