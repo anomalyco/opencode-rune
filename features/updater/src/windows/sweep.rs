@@ -25,7 +25,7 @@ fn strip_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
 fn active_receipt_keep(root: &Path, reference_version: &str, prune_superseded: bool) -> Option<(String, String)> {
     if let Some(st) = receipt::staged() {
         let path = st.staged_path(root);
-        let matches = bundle::matches_id(&path, &st.bundle);
+        let matches = bundle::matches_id_for_version(&path, &st.bundle, &st.version);
         if !matches || (prune_superseded && is_superseded_version(&st.version, reference_version)) {
             receipt::clear_stage(root);
         } else if let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) {
@@ -196,7 +196,7 @@ pub(super) fn repair_interrupted(root: &Path) -> bool {
     let Some(old) = dead_old else { return false };
     if let Some(st) = receipt::staged() {
         let staged_dir = st.staged_path(root);
-        if bundle::matches_id(&staged_dir, &st.bundle) && std::fs::rename(&staged_dir, root).is_ok() {
+        if bundle::matches_id_for_version(&staged_dir, &st.bundle, &st.version) && std::fs::rename(&staged_dir, root).is_ok() {
             log(&format!("updater: completed interrupted swap of {} into {}", st.version, root.display()));
             return true;
         }

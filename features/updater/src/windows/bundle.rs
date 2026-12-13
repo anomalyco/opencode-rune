@@ -614,6 +614,22 @@ pub(crate) fn identify(dir: &Path) -> io::Result<BundleId> {
 }
 
 pub(crate) fn matches_id(dir: &Path, expected: &BundleId) -> bool {
+    matches_id_inner(dir, expected, None)
+}
+
+/// Like [`matches_id`], but allows a legacy pre-DLL receipt (`dll_len == None && dll_sha256 == None`)
+/// to match a thin-launcher directory only when `opencode-desktop.dll`'s PE version positively
+/// equals `expected_version`.
+pub(crate) fn matches_id_for_version(dir: &Path, expected: &BundleId, expected_version: &str) -> bool {
+    matches_id_inner(dir, expected, Some(expected_version))
+}
+
+fn normalize_version(v: &str) -> &str {
+    let trimmed = v.trim();
+    trimmed.strip_prefix('v').unwrap_or(trimmed)
+}
+
+fn matches_id_inner(dir: &Path, expected: &BundleId, expected_version: Option<&str>) -> bool {
     let exe = dir.join(super::EXE);
     let Ok(dir_meta) = fs::symlink_metadata(dir) else { return false };
     let Ok(exe_meta) = fs::symlink_metadata(&exe) else { return false };
@@ -646,15 +662,26 @@ pub(crate) fn matches_id(dir: &Path, expected: &BundleId) -> bool {
             return false;
         }
     }
+    // A legacy pre-DLL receipt cannot match a thin-launcher directory on `exe_sha256` or `dir/exe`
+    // alone because `/Brepro` thin launchers are byte-identical across releases: require the
+    // companion DLL's PE version to positively match `expected_version`.
+    let legacy_thin = !expects_dll && dll_meta.is_some();
+    let legacy_version_ok = || {
+        let Some(want_ver) = expected_version.map(normalize_version).filter(|v| !v.is_empty()) else {
+            return false;
+        };
+        win_install::bundle_version(dir).as_deref().map(normalize_version) == Some(want_ver)
+    };
     if let Some(want) = &expected.file_id {
-        if bundle_file_id(dir, &exe, dll_meta.is_some().then_some(dll.as_path())).as_ref() == Some(want) {
+        if !legacy_thin
+            && bundle_file_id(dir, &exe, dll_meta.is_some().then_some(dll.as_path())).as_ref() == Some(want)
+        {
             return true;
         }
-        // Preserve compatibility with receipts written before `dll_len`/`dll_sha256` existed,
-        // which recorded a two-segment `dir/exe` file ID.
-        if !expects_dll
-            && dll_meta.is_some()
-            && bundle_file_id(dir, &exe, None).as_ref() == Some(want)
+        if legacy_thin
+            && (bundle_file_id(dir, &exe, Some(dll.as_path())).as_ref() == Some(want)
+                || bundle_file_id(dir, &exe, None).as_ref() == Some(want))
+            && legacy_version_ok()
         {
             return true;
         }
@@ -663,6 +690,9 @@ pub(crate) fn matches_id(dir: &Path, expected: &BundleId) -> bool {
         || !hash_file(&exe).is_ok_and(|(len, sha)| len == expected.exe_len && sha == expected.exe_sha256)
     {
         return false;
+    }
+    if legacy_thin {
+        return legacy_version_ok();
     }
     if !expects_dll {
         return true;

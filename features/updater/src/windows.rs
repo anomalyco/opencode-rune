@@ -237,7 +237,7 @@ impl Platform for Windows {
         }
         let persisted_base = receipt::staged().and_then(|r| {
             let path = r.staged_path(&self.root);
-            (bundle::matches_id(&path, &r.bundle) && self.verify_quick(&path).is_ok())
+            (bundle::matches_id_for_version(&path, &r.bundle, &r.version) && self.verify_quick(&path).is_ok())
                 .then_some((r.sha256, r.version, path))
         });
         let preferred_base = in_mem
@@ -442,7 +442,7 @@ impl Windows {
         rune::marks::mark("update.handoff.start");
         let staged = self.staged.lock().ok().and_then(|s| s.as_ref().map(|s| (s.version.clone(), s.sha256.clone(), s.dir.clone()))).ok_or_else(|| "No staged update ready to install.".to_owned())?;
         let (version, sha256, dir) = staged;
-        if receipt::at(&self.root).is_some_and(|r| r.version == version && r.sha256 == sha256) {
+        if receipt::at(&self.root).is_some_and(|r| r.version == version && r.sha256 == sha256 && bundle::matches_id(&self.root, &r.bundle)) {
             return Ok(());
         }
         self.verify_quick(&dir)?;
