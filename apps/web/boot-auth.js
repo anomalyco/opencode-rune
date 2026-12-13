@@ -1,0 +1,549 @@
+// Explicit token storage (`sessionStorage` + opt-in `localStorage`, zero cookies), Tier-0
+// prefetches (`credentials: 'omit'`), `/api/info` probing, `#connect` form controller,
+// pairing effect runner, runtime 401 cleanup, and sign-out hook.
+
+import {
+  authOf,
+  authOriginKey,
+  hostOf,
+  isBlockedHttp,
+  isSameOrigin,
+  normalizeBase,
+  parsePairingInput,
+  parseUrl,
+  readBoundedBody,
+  redeemPairingLink,
+  stepPairing,
+  tidy,
+} from './boot-pairing.js';
+
+export const SERVER_KEY = 'opencode-rune.server';
+export const NOTICE_KEY = 'opencode-rune.notice-seen';
+export const SIGNIN_KEY = 'opencode-rune.signin';
+export const SESSION_TOKEN_KEY = 'opencode-rune.session-token';
+export const DECLINED_KEY = 'opencode-rune.signin-declined';
+const AUTH_HINT_KEY = 'opencode-rune.auth-origins';
+const MAX_AUTH_HINTS = 32;
+const KNOCK_TIMEOUT_MS = 4000;
+const folder = typeof location !== 'undefined' ? location.pathname.replace(/[^/]*$/, '') : '/';
+const credentials = typeof window !== 'undefined' && 'PasswordCredential' in window && !!navigator.credentials;
+
+export const readJson = (key, fallback) => { try { return JSON.parse(localStorage.getItem(key) ?? 'null') ?? fallback; } catch { return fallback; } };
+export const writeJson = (key, value) => { try { localStorage.setItem(key, JSON.stringify(value)); } catch {} };
+
+export function readSessionTokens() {
+  try {
+    const parsed = JSON.parse(sessionStorage.getItem(SESSION_TOKEN_KEY) ?? 'null');
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch { return {}; }
+}
+export function writeSessionTokens(map) {
+  try {
+    if (Object.keys(map).length) sessionStorage.setItem(SESSION_TOKEN_KEY, JSON.stringify(map));
+    else sessionStorage.removeItem(SESSION_TOKEN_KEY);
+  } catch {}
+}
+export function readSessionToken(at) {
+  const key = authOriginKey(at);
+  if (!key) return null;
+  const tok = readSessionTokens()[key];
+  return typeof tok === 'string' && tok.trim() ? tok.trim() : null;
+}
+export function storeSessionToken(at, tok) {
+  const key = authOriginKey(at);
+  if (!key) return;
+  const value = tok?.trim() || '';
+  const map = readSessionTokens();
+  if (value) map[key] = value;
+  else delete map[key];
+  writeSessionTokens(map);
+}
+export function clearSessionToken(at) { storeSessionToken(at, null); }
+
+export function clearLegacyCookies() {
+  const secure = location.protocol === 'https:' ? '; Secure' : '';
+  const paths = new Set([folder, '/']);
+  for (const name of ['opencode-rune-signin', 'opencode-rune-server']) {
+    for (const path of paths) {
+      document.cookie = `${name}=; Path=${path}; Max-Age=0; SameSite=Strict${secure}`;
+    }
+  }
+}
+
+function readHintList(getStore) {
+  try {
+    const list = JSON.parse(getStore().getItem(AUTH_HINT_KEY) ?? 'null');
+    return Array.isArray(list) ? list.filter(v => typeof v === 'string' && v.length > 0) : [];
+  } catch { return []; }
+}
+function writeHintList(getStore, list) {
+  try {
+    const store = getStore();
+    if (list.length) store.setItem(AUTH_HINT_KEY, JSON.stringify(list.slice(-MAX_AUTH_HINTS)));
+    else store.removeItem(AUTH_HINT_KEY);
+  } catch {}
+}
+export function authHinted(at) {
+  const key = authOriginKey(at);
+  if (!key) return false;
+  return readHintList(() => sessionStorage).includes(key) || readHintList(() => localStorage).includes(key);
+}
+export function setAuthHint(at, required) {
+  const key = authOriginKey(at);
+  if (!key) return;
+  for (const getStore of [() => sessionStorage, () => localStorage]) {
+    const list = readHintList(getStore).filter(v => v !== key);
+    if (required) list.push(key);
+    writeHintList(getStore, list);
+  }
+}
+
+export function readLocalKept(at) {
+  const page = readJson(SIGNIN_KEY, {});
+  const trimmed = normalizeBase(at);
+  const origin = authOriginKey(at);
+  return (page[at] ?? (trimmed ? page[trimmed] : null) ?? (origin ? page[origin] : null) ?? null)?.trim() || null;
+}
+export function removeLocalKept(at) {
+  const page = readJson(SIGNIN_KEY, {});
+  const trimmed = normalizeBase(at);
+  const origin = authOriginKey(at);
+  delete page[at];
+  if (trimmed) delete page[trimmed];
+  if (origin) delete page[origin];
+  writeJson(SIGNIN_KEY, page);
+}
+export function readKeptSync(at) { return readSessionToken(at) ?? readLocalKept(at); }
+export const signInKind = (at, tok, { fromSilent = false } = {}) => (!tok ? 'none' : (fromSilent || readLocalKept(at) === tok) ? 'kept' : 'offer');
+
+export async function keptPassword(at, { allowSilent = false } = {}) {
+  const kept = readKeptSync(at);
+  if (kept) return { pw: kept, fromSilent: false };
+  if (!credentials || (!allowSilent && !authHinted(at))) return { pw: null, fromSilent: false };
+  const found = await navigator.credentials.get({ password: true, mediation: 'silent' }).catch(() => null);
+  const pw = found?.id === 'opencode' && found.name === at ? (found.password?.trim() || null) : null;
+  return { pw, fromSilent: !!pw };
+}
+export async function keep(at, pw) {
+  writeJson(SIGNIN_KEY, { ...readJson(SIGNIN_KEY, {}), [at]: pw });
+  storeSessionToken(at, pw);
+  setAuthHint(at, true);
+  if (credentials) await navigator.credentials.store(new PasswordCredential({ id: 'opencode', password: pw, name: at })).catch(() => {});
+}
+export async function forget(at) {
+  removeLocalKept(at);
+  clearSessionToken(at);
+  clearLegacyCookies();
+  setAuthHint(at, false);
+  if (credentials) await navigator.credentials.preventSilentAccess().catch(() => {});
+}
+export const remembered = () => { try { return localStorage.getItem(SERVER_KEY); } catch { return null; } };
+export function forgetRememberedServer(at) {
+  try { if (localStorage.getItem(SERVER_KEY) === at) localStorage.removeItem(SERVER_KEY); } catch {}
+  clearLegacyCookies();
+}
+
+export function createAuthRuntime({ params, say, messagesReady, setStatus, stage, postDiag, getServer, getPassword, setHostedByServer, isHostedByServer, onConnect }) {
+  let firstReads = { kind: 'idle' };
+  let lastKnockInfo = null;
+  let lastKnock = null;
+  let activeSession = null;
+  let pairingState = { kind: 'idle' };
+  let pairingSeq = 0;
+  let activeForm = null;
+
+  function stashKnockInfo(map, base, auth) {
+    if (!lastKnockInfo || lastKnockInfo.base !== base || lastKnockInfo.auth !== auth) return;
+    const done = lastKnockInfo.done;
+    map.set(`${base}/api/info`, { auth, controller: new AbortController(), promise: Promise.resolve(done), done });
+  }
+  function clearFirstReads() {
+    if (firstReads.kind === 'active') {
+      for (const controller of firstReads.controllers) controller.abort();
+      firstReads = { kind: 'idle' };
+    }
+    delete window.opencodeStarted;
+  }
+  function releaseFirstReads() {
+    firstReads = { kind: 'idle' };
+    lastKnockInfo = null;
+  }
+  function startFirstReads(targetServer = getServer() ?? params.get('server'), targetPassword = getPassword()) {
+    const base = normalizeBase(targetServer);
+    if (!base || isBlockedHttp(base)) return;
+    const auth = authOf(targetPassword);
+    if (firstReads.kind === 'active' && firstReads.base === base && firstReads.auth === auth && window.opencodeStarted === firstReads.map) {
+      stashKnockInfo(firstReads.map, base, auth);
+      return;
+    }
+    clearFirstReads();
+    const paths = ['/api/project', '/api/session?parentID=null&archived=false&order=desc&limit=500', '/api/session/active'];
+    const rawSid = (params.get('session')?.trim() ?? '').replace(/^@session:/, '');
+    const sessionPath = /^ses_[A-Za-z0-9_-]+$/.test(rawSid) ? `/api/session/${encodeURIComponent(rawSid)}/message?limit=12&order=desc` : null;
+    if (sessionPath) paths.push(sessionPath);
+    const controllers = [];
+    const map = new Map();
+    stashKnockInfo(map, base, auth);
+    for (const path of paths) {
+      const url = base + path;
+      const headers = auth ? { Authorization: auth } : {};
+      if (path === sessionPath) headers['X-OpenCode-Capabilities'] = 'experimental-media-uri';
+      const controller = new AbortController();
+      controllers.push(controller);
+      const entry = { auth, controller, promise: null, done: undefined };
+      entry.promise = fetch(url, { headers, credentials: 'omit', cache: 'no-store', redirect: 'manual', signal: controller.signal }).then(async (r) => {
+        const isRedirect = r.type === 'opaqueredirect' || (r.status >= 300 && r.status < 400);
+        if ((isRedirect || r.status === 401 || r.status === 403) && window.opencodeStarted === map) {
+          map.delete(url);
+          throw new Error(isRedirect ? `redirected: ${r.status || 302}` : `http status: ${r.status}`);
+        }
+        entry.done = await readBoundedBody(r, url);
+        return entry.done;
+      });
+      entry.promise.catch(() => { if (window.opencodeStarted === map) map.delete(url); });
+      map.set(url, entry);
+    }
+    firstReads = { kind: 'active', base, auth, controllers, map };
+    window.opencodeStarted = map;
+  }
+
+  const problem = answer => say({ unreachable: 'rune.web.connect.unreachable', notServer: 'rune.web.connect.notServer', insecure: 'rune.web.connect.insecure' }[answer]);
+  const refused = (srv, pw) => say('rune.web.connect.refused', { host: hostOf(srv), count: String([...pw.trim()].length) });
+  function pairExpiredMessage() {
+    const msg = say('server.connect.link.expired');
+    return msg === 'server.connect.link.expired' ? 'This pairing link expired or was already used. Run opencode pair to get a new one.' : msg;
+  }
+
+  async function knock(srv, pw) {
+    const base = normalizeBase(srv);
+    lastKnock = { status: 0, challenge: false, bodyTag: '' };
+    lastKnockInfo = null;
+    if (isBlockedHttp(base)) return 'insecure';
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), KNOCK_TIMEOUT_MS);
+    try {
+      const infoUrl = `${base}/api/info`;
+      const auth = authOf(pw);
+      const response = await fetch(infoUrl, {
+        headers: auth ? { Authorization: auth } : {},
+        credentials: 'omit',
+        cache: 'no-store',
+        redirect: 'manual',
+        signal: controller.signal,
+      });
+      if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+        lastKnock = { status: response.status || 302, challenge: false, bodyTag: 'redirect' };
+        clearFirstReads();
+        return 'notServer';
+      }
+      lastKnock = { status: response.status, challenge: response.headers.has('www-authenticate'), bodyTag: '' };
+      if (response.status === 401 || response.status === 403) {
+        try { const body = await response.json(); lastKnock.bodyTag = String(body?._tag ?? ''); }
+        catch (err) { if (controller.signal.aborted || err?.name === 'AbortError') throw err; lastKnock.bodyTag = 'not-json'; }
+        return 'password';
+      }
+      if (response.status === 502 || response.status === 503 || response.status === 504) { clearFirstReads(); return 'unreachable'; }
+      if (!response.ok) return 'notServer';
+      const contentType = response.headers.get('content-type') ?? '';
+      if (contentType && !/\bjson\b/i.test(contentType)) return 'notServer';
+      const done = await readBoundedBody(response, infoUrl);
+      if (done.exceeded) return 'notServer';
+      let info = null;
+      try { info = JSON.parse(new TextDecoder().decode(done.body)); } catch {}
+      if (!(info && typeof info === 'object' && !Array.isArray(info) && typeof info.version === 'string' && info.version.length > 0)) {
+        return 'notServer';
+      }
+      lastKnockInfo = { base, auth, done };
+      if (firstReads.kind === 'active' && firstReads.base === base && firstReads.auth === auth && window.opencodeStarted === firstReads.map) {
+        stashKnockInfo(firstReads.map, base, auth);
+      }
+      return 'ok';
+    } catch {
+      clearFirstReads();
+      return 'unreachable';
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // Never fall back to an unauthenticated probe when an explicit credential was rejected with 401/403.
+  async function knockAny(srv, pw) {
+    const first = await knock(srv, pw);
+    if (first !== 'password' || !pw) return { answer: first, pw };
+    const cleaned = tidy(pw);
+    if (cleaned && cleaned !== pw.trim()) {
+      const seen = lastKnock;
+      if (await knock(srv, cleaned) === 'ok') return { answer: 'ok', pw: cleaned };
+      lastKnock = seen;
+    }
+    return { answer: first, pw };
+  }
+
+  async function knockWithStoredAuth(at, { recoverOnUnreachable = false } = {}) {
+    const fromUrl = getPassword()?.trim() || null;
+    const triedSilent = !fromUrl && credentials && authHinted(at);
+    const stored = fromUrl ? { pw: null, fromSilent: false } : await keptPassword(at);
+    let kept = stored.pw;
+    let fromSilent = stored.fromSilent;
+    let given = fromUrl ?? kept;
+    const knockPromise = knockAny(at, given);
+    try { startFirstReads(at, given); } catch {}
+    let result = await knockPromise;
+    if (result.answer === 'password' && !given) {
+      setAuthHint(at, true);
+      if (credentials && !triedSilent) {
+        clearFirstReads();
+        const silent = await keptPassword(at, { allowSilent: true });
+        if (silent.pw) {
+          kept = silent.pw;
+          fromSilent = silent.fromSilent;
+          given = silent.pw;
+          const retryKnock = knockAny(at, given);
+          try { startFirstReads(at, given); } catch {}
+          result = await retryKnock;
+        }
+      }
+    } else if (result.answer === 'password') {
+      setAuthHint(at, true);
+    } else if (result.answer === 'ok' && !result.pw?.trim()) {
+      setAuthHint(at, false);
+    } else if (recoverOnUnreachable && result.answer === 'unreachable' && !given && credentials && !triedSilent) {
+      const silent = await keptPassword(at, { allowSilent: true });
+      if (silent.pw) { kept = silent.pw; fromSilent = silent.fromSilent; result = { answer: result.answer, pw: silent.pw }; }
+    }
+    const nextPassword = result.pw?.trim() || null;
+    if (result.answer !== 'ok' || authOf(nextPassword) !== authOf(given)) clearFirstReads();
+    return { result, given, kept, fromSilent, nextPassword };
+  }
+
+  async function report(stageName, srv, pw, source) {
+    if (isHostedByServer()) return;
+    const seen = lastKnock ?? {};
+    postDiag({ stage: stageName, source, host: hostOf(srv), status: seen.status ?? 0, bodyTag: seen.bodyTag ?? '', challenge: !!seen.challenge, length: [...(pw ?? '').trim()].length, tidied: !!pw && tidy(pw) !== pw.trim(), bare: '', ua: navigator.userAgent, standalone: matchMedia('(display-mode: standalone)').matches || navigator.standalone === true });
+  }
+
+  function syncFormBusy() {
+    if (!activeForm?.submitBtn) return;
+    activeForm.submitBtn.disabled = pairingState.kind === 'redeeming' || pairingState.kind === 'verifying';
+  }
+
+  function showPairingError(effect) {
+    const errorFn = effect.reason === 'expired'
+      ? () => pairExpiredMessage()
+      : effect.reason === 'password' && effect.token
+        ? () => refused(effect.server, effect.token)
+        : () => problem(effect.reason);
+    const why = effect.reason === 'expired' ? 'pairing link expired' : `pairing ${effect.reason}`;
+    if (activeForm) {
+      if (effect.keepToken && effect.server) {
+        activeForm.url.value = effect.server;
+        activeForm.field.value = '';
+      }
+      stage('form', `pairing refused: ${effect.reason}`);
+      activeForm.message.textContent = errorFn();
+      activeForm.message.style.display = 'block';
+      activeForm.offerOrigin(effect.server);
+      (effect.reason === 'password' ? activeForm.field : activeForm.url).focus();
+    } else {
+      ask(effect.server || null, errorFn, why);
+    }
+  }
+
+  function dispatchPairing(event) {
+    const { state, effects } = stepPairing(pairingState, event);
+    pairingState = state;
+    syncFormBusy();
+    for (const effect of effects) {
+      if (effect.type === 'storeToken') {
+        storeSessionToken(effect.server, effect.token);
+        setAuthHint(effect.server, true);
+      } else if (effect.type === 'clearFirstReads') {
+        clearFirstReads();
+      } else if (effect.type === 'clearTokens') {
+        if (effect.server) clearSessionToken(effect.server);
+        clearLegacyCookies();
+      } else if (effect.type === 'forgetToken') {
+        forget(effect.server);
+      } else if (effect.type === 'showError') {
+        if (isSameOrigin(effect.server) && (effect.reason === 'expired' || effect.reason === 'password')) setHostedByServer(true);
+        showPairingError(effect);
+      } else if (effect.type === 'redeem') {
+        redeemPairingLink(effect.link).then(res => {
+          if (res.kind === 'ok') {
+            dispatchPairing({ type: 'redeemSucceeded', reqId: effect.reqId, server: res.server, token: res.token });
+          } else {
+            dispatchPairing({ type: 'redeemFailed', reqId: effect.reqId, reason: res.kind, targetBase: effect.link.urls[0] ?? '' });
+          }
+        });
+      } else if (effect.type === 'verify') {
+        const knockPromise = knock(effect.server, effect.token);
+        try { startFirstReads(effect.server, effect.token); } catch {}
+        knockPromise.then(answer => {
+          if (isSameOrigin(effect.server) && (answer === 'ok' || answer === 'password')) setHostedByServer(true);
+          if (answer === 'ok') dispatchPairing({ type: 'verifySucceeded', reqId: effect.reqId });
+          else dispatchPairing({ type: 'verifyFailed', reqId: effect.reqId, reason: answer });
+        });
+      } else if (effect.type === 'connect') {
+        if (activeForm) {
+          activeForm.form.remove();
+          activeForm = null;
+          delete document.documentElement.dataset.connect;
+          window.scrollTo(0, 0);
+        }
+        onConnect(effect.server, effect.token, signInKind(effect.server, effect.token), true);
+      }
+    }
+  }
+
+  function redeemHashPair(targetBase, code) {
+    if (!targetBase) {
+      ask(null, params.get('server') ? () => problem('notServer') : null, 'pairing link missing server');
+      return;
+    }
+    dispatchPairing({ type: 'submitLink', source: 'hash', link: { urls: [targetBase], code }, reqId: ++pairingSeq });
+  }
+
+  async function ask(at, error, why) {
+    await messagesReady;
+    setStatus({ kind: 'idle' });
+    document.documentElement.dataset.connect = '1';
+    const form = document.querySelector('#connect');
+    const url = document.querySelector('#server');
+    const field = document.querySelector('#password');
+    const message = document.querySelector('#connect-error');
+    const submitBtn = form.querySelector('button[type="submit"]');
+    const local = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+    url.value = at ?? (local ? '' : location.origin);
+    const useOrigin = document.querySelector('#use-origin');
+    useOrigin.onclick = () => {
+      url.value = location.origin;
+      useOrigin.hidden = true;
+      form.requestSubmit();
+    };
+    const offerOrigin = address => {
+      const same = location.protocol === 'https:' && /^http:\/\//i.test(address ?? '') && parseUrl(address)?.hostname === location.hostname;
+      useOrigin.hidden = !same;
+      if (same) useOrigin.textContent = say('rune.web.connect.useOrigin', { origin: location.origin });
+    };
+    offerOrigin(at);
+    message.textContent = error ? error() : '';
+    message.style.display = error ? 'block' : 'none';
+    form.style.display = 'block';
+    activeForm = { form, url, field, message, submitBtn, offerOrigin };
+    syncFormBusy();
+    stage('form', why);
+    (url.value ? field : url).focus();
+    let submitSeq = 0;
+    let connected = false;
+    form.onsubmit = async event => {
+      event.preventDefault();
+      if (connected || pairingState.kind === 'redeeming' || pairingState.kind === 'verifying' || pairingState.kind === 'connected') return;
+      const rawUrl = url.value.trim();
+      const rawField = field.value.trim();
+      const pairLink = parsePairingInput(rawUrl) ?? parsePairingInput(rawField);
+      if (pairLink) {
+        dispatchPairing({ type: 'submitLink', source: 'form', link: pairLink, reqId: ++pairingSeq });
+        return;
+      }
+      if (pairingState.kind === 'retryable' && normalizeBase(rawUrl) === pairingState.server && !rawField) {
+        dispatchPairing({ type: 'retryVerify', source: 'form', reqId: ++pairingSeq });
+        return;
+      }
+      dispatchPairing({ type: 'reset' });
+      const seq = ++submitSeq;
+      const next = normalizeBase(rawUrl);
+      const parsedNext = parseUrl(next);
+      if (!next || !parsedNext || (parsedNext.protocol !== 'http:' && parsedNext.protocol !== 'https:') || parsedNext.username || parsedNext.password) {
+        message.textContent = problem('notServer');
+        message.style.display = 'block';
+        url.focus();
+        return;
+      }
+      const typed = rawField || null;
+      const knockPromise = knockAny(next, typed);
+      try { startFirstReads(next, typed); } catch {}
+      const result = await knockPromise;
+      if (connected || seq !== submitSeq) return;
+      const nextPassword = result.pw?.trim() || null;
+      if (result.answer !== 'ok' || authOf(nextPassword) !== authOf(typed)) clearFirstReads();
+      if (isSameOrigin(next) && (result.answer === 'ok' || result.answer === 'password')) setHostedByServer(true);
+      if (result.answer !== 'ok') {
+        if (result.answer === 'password') {
+          setAuthHint(next, true);
+          clearSessionToken(next);
+          clearLegacyCookies();
+        }
+        if (result.answer === 'password' && typed) report('form', next, typed, 'form');
+        stage('form', `refused: ${result.answer}${typed ? `, ${typed.length} characters` : ''}`);
+        message.textContent = result.answer !== 'password' ? problem(result.answer) : typed ? refused(next, typed) : say('rune.web.connect.needsPassword');
+        message.style.display = 'block';
+        offerOrigin(next);
+        (result.answer === 'password' ? field : url).focus();
+        return;
+      }
+      if (nextPassword) storeSessionToken(next, nextPassword);
+      setAuthHint(next, !!nextPassword);
+      connected = true;
+      activeForm = null;
+      form.remove();
+      delete document.documentElement.dataset.connect;
+      window.scrollTo(0, 0);
+      onConnect(next, nextPassword, signInKind(next, nextPassword), true);
+    };
+  }
+
+  function setActiveSession(srv, tok) {
+    activeSession = srv ? { server: normalizeBase(srv), authHeader: authOf(tok) } : null;
+  }
+
+  // Runtime 401/403 hook invoked by `opencode-kit` on confirmed auth refusals after `app.start()`.
+  // Clears only the matching rejected credential for the active page server and expires legacy
+  // cookies without waiting for manual sign-out, ignoring stale responses from other tokens.
+  window.opencodeAuthRejected = (rejectedBase, rejectedAuth) => {
+    if (!activeSession) return;
+    const target = normalizeBase(rejectedBase);
+    if (!target || target !== activeSession.server) return;
+    const expectedAuth = typeof rejectedAuth === 'string' ? rejectedAuth : '';
+    if (expectedAuth !== activeSession.authHeader) return;
+    const sessTok = readSessionToken(target);
+    if (sessTok && authOf(sessTok) === expectedAuth) clearSessionToken(target);
+    const localTok = readLocalKept(target);
+    if (localTok && authOf(localTok) === expectedAuth) removeLocalKept(target);
+    clearLegacyCookies();
+    setAuthHint(target, true);
+    document.querySelector('#stay')?.remove();
+    activeSession = null;
+    if (credentials) navigator.credentials.preventSilentAccess().catch(() => {});
+  };
+
+  window.opencodeSignOut = async () => {
+    const srv = getServer();
+    activeSession = null;
+    if (srv) await forget(srv);
+    else { writeSessionTokens({}); clearLegacyCookies(); }
+    const target = new URL(folder, window.location.origin);
+    const next = new URLSearchParams(window.location.search);
+    next.delete('password');
+    next.delete('auth_token');
+    next.delete('settings');
+    if (srv) next.set('server', srv);
+    else next.delete('server');
+    target.search = next.toString();
+    window.location.replace(target.href);
+  };
+
+  return {
+    startFirstReads,
+    clearFirstReads,
+    releaseFirstReads,
+    knock,
+    knockAny,
+    knockWithStoredAuth,
+    report,
+    problem,
+    refused,
+    ask,
+    redeemHashPair,
+    setActiveSession,
+  };
+}

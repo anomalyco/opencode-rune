@@ -27,8 +27,8 @@ zstd = { version = "0.13", default-features = false }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
 
-# In a browser the connection is the page's own: XMLHttpRequest for requests (ureq-web), a
-# streamed fetch for the event stream.
+# In a browser the connection is the page's own: credentials-omitted fetch for requests
+# (ureq-web) and a streamed fetch for the event stream.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 getrandom = { version = "0.3", features = ["wasm_js"] }

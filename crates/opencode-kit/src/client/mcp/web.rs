@@ -738,6 +738,9 @@ async fn fetch_ticket(server: &Server, options: &ClientMcpOptions, control: &Rc<
         return Err(Ticket::Unsupported);
     }
     if !response.ok() {
+        if matches!(status, 401 | 403) {
+            crate::client::web::notify_page_auth_rejected(&server.base, server.auth.as_deref());
+        }
         // Leave `guard.finished = false` so `Drop` aborts the unread error body immediately.
         return Err(Ticket::Failed);
     }
