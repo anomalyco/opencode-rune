@@ -21,7 +21,7 @@ pub mod plugin;
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex, Once, Weak};
 
 use opencode_kit::servers::ServerKey;
 use rune::{Tx, Waker};
@@ -96,6 +96,7 @@ enum SinkEvent {
 enum SinkEffect {
     None,
     ConnectSystem,
+    LostSystem,
 }
 
 fn step_sink(state: &mut SinkState, event: SinkEvent) -> SinkEffect {
@@ -109,33 +110,60 @@ fn step_sink(state: &mut SinkState, event: SinkEvent) -> SinkEffect {
             }
         }
         SinkEvent::Probe { available: false } => {
+            let lost = matches!(state, SinkState::Ready(_));
             if !matches!(state, SinkState::Unavailable) {
                 *state = SinkState::Unavailable;
             }
-            SinkEffect::None
+            if lost { SinkEffect::LostSystem } else { SinkEffect::None }
         }
     }
 }
+
+type WeakWaker = Weak<dyn Fn() + Send + Sync>;
 
 #[derive(Default)]
 pub struct Notifier {
     state: SinkState,
     /// Last [`STATUS_EPOCH`] observed when syncing `state` with `rune_notify::available()`.
     observed_epoch: u64,
-    /// Whether this window's waker has been registered for clicks and backend-readiness wakeups.
-    waker_registered: bool,
+    /// Registered `(id, waker)` keeping this window's weak entry in [`WAKERS`] alive for the
+    /// lifetime of the window and unregistered on [`Drop`].
+    waker: Option<(u64, Waker)>,
+}
+
+impl Drop for Notifier {
+    fn drop(&mut self) {
+        if let Some((id, _)) = self.waker.take() {
+            let mut all = WAKERS.lock().unwrap_or_else(|e| e.into_inner());
+            all.retain(|(entry_id, weak)| *entry_id != id && weak.strong_count() > 0);
+        }
+    }
 }
 
 /// Clicks from any thread, for whichever window they're for ([`actions::take`]).
 pub(crate) static CLICKS: Mutex<Vec<rune_notify::Click>> = Mutex::new(Vec::new());
-/// Every window's waker, so a click or backend-readiness change wakes the window it's for.
-static WAKERS: Mutex<Vec<Waker>> = Mutex::new(Vec::new());
+/// Live window wakers as weak references, pruned on [`Notifier::drop`] and during wakeups so
+/// closed windows never retain strong wakers or accumulate entries.
+static WAKERS: Mutex<Vec<(u64, WeakWaker)>> = Mutex::new(Vec::new());
+static NEXT_WAKER_ID: AtomicU64 = AtomicU64::new(1);
 /// Monotonic counter bumped whenever the platform notification backend's readiness may have
 /// changed (Linux `rune_notify::on_permission_change` transitions or Windows identity adoption).
 static STATUS_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 fn wake_all() {
-    for wake in WAKERS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+    let live: Vec<Waker> = {
+        let mut all = WAKERS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut live = Vec::with_capacity(all.len());
+        all.retain(|(_, weak)| match weak.upgrade() {
+            Some(w) => {
+                live.push(w);
+                true
+            }
+            None => false,
+        });
+        live
+    };
+    for wake in live {
         wake();
     }
 }
@@ -272,8 +300,9 @@ impl Notifier {
 
     /// Takes notification `id` out of the system's list, if this run posted it.
     fn take_out(&mut self, id: &str) {
-        let SinkState::Ready(sink) = &mut self.state else {
-            return;
+        let mut sink = match &mut self.state {
+            SinkState::Ready(sink) => Some(sink.as_mut()),
+            _ => None,
         };
         COORDINATOR.with_borrow_mut(|c| {
             let shown_before = c.shown.len();
@@ -284,7 +313,9 @@ impl Notifier {
             let removed_shown = c.shown.len() != shown_before;
             let removed_other = c.ext_shown.len() + c.plugin_shown.len() != other_before;
             if removed_shown || removed_other {
-                sink.remove(id);
+                if let Some(sink) = sink.as_mut() {
+                    sink.remove(id);
+                }
                 if removed_shown {
                     c.cleared_os.mark_cleared(id);
                 }
@@ -337,11 +368,17 @@ fn sync_sink(host: &mut dyn NotificationsHost, recheck_unavailable: bool) {
         return;
     }
     ensure_observer();
-    if !host.notifier().waker_registered
+    if host.notifier().waker.is_none()
         && let Some(waker) = host.waker()
     {
-        WAKERS.lock().unwrap_or_else(|e| e.into_inner()).push(waker);
-        host.notifier_mut().waker_registered = true;
+        let id = NEXT_WAKER_ID.fetch_add(1, Ordering::Relaxed);
+        let weak = Arc::downgrade(&waker);
+        {
+            let mut all = WAKERS.lock().unwrap_or_else(|e| e.into_inner());
+            all.retain(|(_, existing)| existing.strong_count() > 0);
+            all.push((id, weak));
+        }
+        host.notifier_mut().waker = Some((id, waker));
     }
     // Load STATUS_EPOCH before probing available() so a readiness transition that finishes right
     // after our probe still leaves STATUS_EPOCH != observed_epoch for the next wakeup.
@@ -374,8 +411,10 @@ fn sync_sink(host: &mut dyn NotificationsHost, recheck_unavailable: bool) {
         n.observed_epoch = epoch;
         step_sink(&mut n.state, SinkEvent::Probe { available })
     };
-    if matches!(effect, SinkEffect::ConnectSystem) {
-        connect_system();
+    match effect {
+        SinkEffect::None => {}
+        SinkEffect::ConnectSystem => connect_system(),
+        SinkEffect::LostSystem => extensions::on_sink_lost(host),
     }
 }
 
