@@ -184,13 +184,19 @@ fn draw_group<S: TimelineHost>(
         // found again from the transcript by its place (`Loc`), never the whole turn's fold.
         let fold = crate::disclosure::fold(s.knobs());
         let edge = rune::StreamEdge { word_fade: 0.0, ..rune::edge::FEATHER };
-        let tail_skip = s.expanded().opening_tail_skip(key);
-        let skip = tail_skip.map_or(0, |n| n.min(plan.runs.len().saturating_sub(1)));
+        let len = plan.keys.len();
+        let tail_range = s.expanded().opening_tail_range(key);
+        let skip = tail_range.map_or(0, |(n, _)| n.min(len.saturating_sub(1)));
         let rising_tail = skip > 0;
-        let keys = &plan.keys[skip..];
+        let end = if rising_tail {
+            tail_range.map_or(len, |(_, e)| e.min(len)).max(skip)
+        } else {
+            len
+        };
+        let keys = &plan.keys[skip..end];
         let script_diffs = s.full_codemode(session);
         let flat = script_diffs && !s.flatten_code_mode();
-        let edges = &plan.edges[skip..];
+        let edges = &plan.edges[skip..end];
         let first_head = edges.first().map_or(TRIGGER_INSET, |&(h, _)| h);
         let last_foot = edges.last().map_or(TRIGGER_INSET, |&(_, f)| f);
         let top_gap = (GROUP_GAP - TRIGGER_INSET - first_head).max(0.0);
@@ -255,7 +261,7 @@ fn draw_group<S: TimelineHost>(
             .virtual_overscan(0.5, 0.25);
         let list = if let Some((sight_session, sight_group, sight_keys)) = sight {
             list.on_visible_rows_detail(move |s: &mut S, visible: rune::VisibleRows| {
-                s.ends().recall.marks(&sight_session).set_tail_visible(&sight_session, &sight_group, &sight_keys.keys[skip..], &visible);
+                s.ends().recall.marks(&sight_session).set_tail_visible(&sight_session, &sight_group, &sight_keys.keys[skip..end], &visible);
                 false
             })
         } else {
