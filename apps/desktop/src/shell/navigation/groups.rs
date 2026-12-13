@@ -305,7 +305,9 @@ enum RenamePoll {
 
 fn surface_active(s: &App) -> bool {
     use crate::tabs::actions::NavSurface;
-    s.shows_sidebar() && matches!(s.nav_surface(), NavSurface::NewNavSessions | NavSurface::NewNavTabs)
+    s.shows_sidebar()
+        && (*s.sidebar_open || s.peek_state().open())
+        && matches!(s.nav_surface(), NavSurface::NewNavSessions | NavSurface::NewNavTabs)
 }
 
 pub(crate) fn poll_rename(s: &mut App, tx: &mut Tx) -> bool {
