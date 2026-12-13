@@ -234,7 +234,7 @@ impl RestoreHost for App {
         fn leave_queue_edits(&mut self);
         fn active_queue_edit_stash(&self, session: &str) -> Option<(opencode_runtime::SavedDraft, Vec<ContextFile>, Mode)>;
         fn suggest_drop(&mut self);
-        fn read_toward_place(&mut self, id: &str, tx: &mut Tx);
+        fn read_toward_place(&mut self, id: &str, tx: &mut Tx) -> bool;
         fn load_persisted_terminals(&mut self, server: &str);
     }
     crate::kernel::forward_stateless_to!(crate::storage =>
@@ -587,7 +587,7 @@ impl App {
     ) -> Vec<&'a str> {
         let max = persist::SIDE_REST_MAX_SESSIONS;
         if side.count_where(is_rest) <= max {
-            return side.select_keys_where(is_rest, max, |_, _| ());
+            return side.select_keys_where(is_rest, max, |_, _| 0u8);
         }
         let closed = rune::Tracked::untracked(&self.gestures.closed);
         let closed_sessions: Vec<&str> = closed

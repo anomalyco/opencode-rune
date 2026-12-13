@@ -558,9 +558,11 @@ impl SettingsHost for App {
     }
 
     fn before_settings_open(&mut self) {
+        self.clear_header_launch();
         self.close_picker(false);
         self.close_switcher(false);
         self.composer.focused = false;
+        crate::shell::navigation::groups::commit_rename(self);
     }
 
     fn try_navigate_back_from_settings(&mut self, tx: &mut Tx) -> bool {
