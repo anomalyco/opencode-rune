@@ -17,7 +17,7 @@ use std::time::Duration;
 use rune::time::Instant;
 
 use super::{
-    Link, MuxKey, SharedCpuSlots, SidecarId, Surfaces, apply_lost_effect, connect_gate,
+    Link, MuxKey, SharedCpuSlots, SidecarId, Surfaces, UnixStream, apply_lost_effect, connect_gate,
     kill_sidecar, proc, shutdown_raw_tx, signal_tx_done, wait_exit_or_kill,
 };
 use crate::engine_log;
@@ -27,8 +27,8 @@ use crate::machine::{ConnectOrigin, EarlyOpensMap, EngineEffect, EngineEvent, Tx
 use crate::protocol::{EngineMsg, HostMsg};
 
 use state::{
-    ClientEntry, DetachedClientCleanup, KillSidecarEffect, LostClient, MuxEffects, MuxEvent,
-    MuxPhase, MuxState, ShutdownLastEffect, step,
+    ClientEntry, DetachMode, DetachedClientCleanup, KillSidecarEffect, LastClientTeardown,
+    LostClient, MuxEffects, MuxEvent, MuxPhase, MuxState, step,
 };
 pub(super) use state::AttachOutcome;
 
@@ -106,11 +106,15 @@ pub(crate) struct MuxBinding {
 
 impl MuxBinding {
     pub(crate) fn detach_shutdown(self) {
-        self.session.detach_client(self.client_id, true);
+        self.session.detach_client(self.client_id, DetachMode::Shutdown);
     }
 
     pub(crate) fn detach_unprepare(self) {
-        self.session.detach_client(self.client_id, false);
+        self.session.detach_client(self.client_id, DetachMode::Unprepare);
+    }
+
+    pub(crate) fn detach_preserve(self) {
+        self.session.detach_client(self.client_id, DetachMode::PreserveForRelaunch);
     }
 
     pub(crate) fn end_hung(self) {
@@ -118,13 +122,15 @@ impl MuxBinding {
     }
 }
 
-/// Explicit slot state stored on `BrowserHost::mux_binding` so `Drop` atomically closes the slot
-/// and rejects any concurrent connect worker attempting to publish an orphan attachment.
+/// Explicit slot state stored on `BrowserHost::mux_binding` so `Drop` / relaunch preservation
+/// atomically seals the slot and rejects any concurrent connect worker attempting to publish an
+/// orphan attachment.
 #[derive(Default)]
 pub(crate) enum MuxBindingSlot {
     #[default]
     Empty,
     Bound(MuxBinding),
+    Preserved,
     Closed,
 }
 
@@ -132,28 +138,43 @@ impl MuxBindingSlot {
     pub(crate) fn take_bound(&mut self) -> Option<MuxBinding> {
         match std::mem::replace(self, Self::Empty) {
             Self::Bound(b) => Some(b),
-            Self::Closed => {
-                *self = Self::Closed;
+            state @ (Self::Preserved | Self::Closed) => {
+                *self = state;
                 None
             }
             Self::Empty => None,
         }
     }
 
+    pub(crate) fn preserve_and_take(&mut self) -> Option<MuxBinding> {
+        match std::mem::replace(self, Self::Preserved) {
+            Self::Bound(b) => Some(b),
+            Self::Closed => {
+                *self = Self::Closed;
+                None
+            }
+            Self::Empty | Self::Preserved => None,
+        }
+    }
+
     pub(crate) fn close_and_take(&mut self) -> Option<MuxBinding> {
         match std::mem::replace(self, Self::Closed) {
             Self::Bound(b) => Some(b),
-            Self::Empty | Self::Closed => None,
+            Self::Empty | Self::Preserved | Self::Closed => None,
         }
     }
 
     fn is_closed(&self) -> bool {
-        matches!(self, Self::Closed)
+        matches!(self, Self::Closed | Self::Preserved)
+    }
+
+    fn is_preserved(&self) -> bool {
+        matches!(self, Self::Preserved)
     }
 
     fn install_if_open(&mut self, binding: MuxBinding) -> Result<Option<MuxBinding>, MuxBinding> {
         match self {
-            Self::Closed => Err(binding),
+            Self::Closed | Self::Preserved => Err(binding),
             Self::Empty => {
                 *self = Self::Bound(binding);
                 Ok(None)
@@ -179,6 +200,7 @@ pub(crate) struct MuxSession {
     #[cfg(target_os = "linux")]
     dmabuf_pools: Arc<Mutex<Option<Arc<crate::dmabuf::SharedPools>>>>,
     cpu_slots: Arc<Mutex<Option<Arc<SharedCpuSlots>>>>,
+    shutdown_stream: Mutex<Option<UnixStream>>,
     state: Mutex<MuxState>,
 }
 
@@ -193,6 +215,7 @@ impl MuxSession {
         shared_surfaces: Surfaces,
         cpu_slots: Arc<SharedCpuSlots>,
         #[cfg(target_os = "linux")] dmabuf_pools: Arc<crate::dmabuf::SharedPools>,
+        shutdown_stream: Option<UnixStream>,
     ) -> Arc<Self> {
         Arc::new(Self {
             key: link.mux_key.clone(),
@@ -206,8 +229,19 @@ impl MuxSession {
             #[cfg(target_os = "linux")]
             dmabuf_pools: Arc::new(Mutex::new(Some(dmabuf_pools))),
             cpu_slots: Arc::new(Mutex::new(Some(cpu_slots))),
+            shutdown_stream: Mutex::new(shutdown_stream),
             state: Mutex::new(MuxState::new(raw_tx, sidecar)),
         })
+    }
+
+    fn close_stream(&self, shutdown: bool) {
+        let stream = self.shutdown_stream.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(stream) = stream {
+            if shutdown {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+            drop(stream);
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, MuxState> {
@@ -328,19 +362,33 @@ impl MuxSession {
                 evict_and_unlink(self, unlink);
             }
         }
-        if let Some(ShutdownLastEffect { raw_tx, sidecar, wait_shutdown, tx_done }) = fx.shutdown_last {
-            if wait_shutdown {
-                shutdown_raw_tx(Some(raw_tx), Some(self.real_tx_done.clone()), sidecar);
-            } else {
-                raw_tx.send(HostMsg::Shutdown).ok();
-                drop(raw_tx);
-                if let Some(sidecar) = sidecar {
-                    wait_exit_or_kill(sidecar, Duration::from_millis(200));
+        if let Some(teardown) = fx.teardown_last {
+            match teardown {
+                LastClientTeardown::Shutdown { raw_tx, sidecar, wait_shutdown, tx_done } => {
+                    self.close_stream(false);
+                    if wait_shutdown {
+                        shutdown_raw_tx(Some(raw_tx), Some(self.real_tx_done.clone()), sidecar);
+                    } else {
+                        raw_tx.send(HostMsg::Shutdown).ok();
+                        drop(raw_tx);
+                        if let Some(sidecar) = sidecar {
+                            wait_exit_or_kill(sidecar, Duration::from_millis(200));
+                        }
+                    }
+                    signal_tx_done(&tx_done, TxState::ShutdownSent);
+                }
+                LastClientTeardown::Preserve { raw_tx, tx_done } => {
+                    #[cfg(target_os = "linux")]
+                    replace_slot(&self.dmabuf_pools, None);
+                    replace_slot(&self.cpu_slots, None);
+                    drop(raw_tx);
+                    self.close_stream(true);
+                    signal_tx_done(&tx_done, TxState::Ended);
                 }
             }
-            signal_tx_done(&tx_done, TxState::ShutdownSent);
         }
         if let Some(KillSidecarEffect { raw_tx, sidecar, graceful }) = fx.kill_sidecar {
+            self.close_stream(false);
             if graceful {
                 shutdown_raw_tx(Some(raw_tx), Some(self.real_tx_done.clone()), sidecar);
             } else if let Some(sidecar) = sidecar {
@@ -419,22 +467,27 @@ impl MuxSession {
             replace_slot(&link.cpu_slots, Some(slots));
         }
 
-        // Publish binding atomically against `BrowserHost::drop` / `shutdown_sidecar`.
-        let publish = {
+        // Publish binding atomically against `BrowserHost::drop` / `shutdown_sidecar` / relaunch preserve.
+        let (publish, preserved) = {
             let mut slot = link.mux_binding.lock().unwrap_or_else(PoisonError::into_inner);
-            if !link.current() {
+            let preserved = slot.is_preserved();
+            let res = if !link.current() {
                 Err(MuxBinding { session: self.clone(), client_id })
             } else {
                 slot.install_if_open(MuxBinding { session: self.clone(), client_id })
-            }
+            };
+            (res, preserved)
         };
         match publish {
             Ok(Some(old)) if !Arc::ptr_eq(&old.session, self) || old.client_id != client_id => {
-                old.session.detach_client(old.client_id, false);
+                old.session.detach_client(old.client_id, DetachMode::Unprepare);
             }
             Ok(_) => {}
             Err(_) => {
-                self.detach_client(client_id, false);
+                self.detach_client(
+                    client_id,
+                    if preserved { DetachMode::PreserveForRelaunch } else { DetachMode::Unprepare },
+                );
                 return AttachOutcome::Stale;
             }
         }
@@ -446,7 +499,7 @@ impl MuxSession {
             .spawn(move || session.run_client_forwarder(client_id, client_rx))
             .is_err()
         {
-            self.detach_client(client_id, false);
+            self.detach_client(client_id, DetachMode::Unprepare);
             return AttachOutcome::Closed;
         }
         AttachOutcome::Attached
@@ -455,17 +508,17 @@ impl MuxSession {
     fn run_client_forwarder(self: Arc<Self>, client_id: u64, client_rx: Receiver<HostMsg>) {
         while let Ok(msg) = client_rx.recv() {
             if matches!(msg, HostMsg::Shutdown) {
-                self.detach_client(client_id, true);
+                self.detach_client(client_id, DetachMode::Shutdown);
                 return;
             }
             let fx = self.transition(MuxEvent::ClientMsg { client_id, msg: Box::new(msg), now: Instant::now() });
             self.apply_effects(fx, None);
         }
-        self.detach_client(client_id, false);
+        self.detach_client(client_id, DetachMode::Unprepare);
     }
 
-    pub(super) fn detach_client(self: &Arc<Self>, client_id: u64, wait_shutdown: bool) {
-        let fx = self.transition(MuxEvent::DetachClient { client_id, wait_shutdown });
+    pub(super) fn detach_client(self: &Arc<Self>, client_id: u64, mode: DetachMode) {
+        let fx = self.transition(MuxEvent::DetachClient { client_id, mode });
         self.apply_effects(fx, None);
     }
 
@@ -536,6 +589,7 @@ impl MuxSession {
     pub(super) fn on_rx_exit(self: &Arc<Self>) {
         let fx = self.transition(MuxEvent::RxExit);
         self.apply_effects(fx, None);
+        self.close_stream(false);
         #[cfg(target_os = "linux")]
         replace_slot(&self.dmabuf_pools, None);
         replace_slot(&self.cpu_slots, None);

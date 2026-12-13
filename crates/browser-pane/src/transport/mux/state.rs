@@ -131,11 +131,12 @@ impl DetachedClientCleanup {
     }
 }
 
-pub(super) struct ShutdownLastEffect {
-    pub(super) raw_tx: Sender<HostMsg>,
-    pub(super) sidecar: Option<SidecarId>,
-    pub(super) wait_shutdown: bool,
-    pub(super) tx_done: TxDone,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DetachMode { Shutdown, Unprepare, PreserveForRelaunch }
+
+pub(super) enum LastClientTeardown {
+    Shutdown { raw_tx: Sender<HostMsg>, sidecar: Option<SidecarId>, wait_shutdown: bool, tx_done: TxDone },
+    Preserve { raw_tx: Sender<HostMsg>, tx_done: TxDone },
 }
 
 pub(super) struct KillSidecarEffect {
@@ -295,7 +296,7 @@ impl MuxState {
 pub(super) enum MuxEvent {
     AttachClient { entry: Box<ClientEntry>, origin: ConnectOrigin, opens: Vec<(u64, HostMsg)> },
     ClientMsg { client_id: u64, msg: Box<HostMsg>, now: Instant },
-    DetachClient { client_id: u64, wait_shutdown: bool },
+    DetachClient { client_id: u64, mode: DetachMode },
     EngineMsg { msg: Box<EngineMsg>, now: Instant },
     PreviewCredit { req_id: u64, bytes: usize, cancel: bool },
     RxExit,
@@ -323,7 +324,7 @@ pub(super) struct MuxEffects {
     pub(super) ensure_tab_list_surfaces: Vec<(Surfaces, Arc<AtomicBool>, Vec<u64>)>,
     pub(super) release_tabs: Vec<u64>,
     pub(super) detached_clients: Vec<DetachedClientCleanup>,
-    pub(super) shutdown_last: Option<ShutdownLastEffect>,
+    pub(super) teardown_last: Option<LastClientTeardown>,
     pub(super) kill_sidecar: Option<KillSidecarEffect>,
     pub(super) fanout_lost: Option<(Vec<LostClient>, Option<Ended>)>,
     pub(super) evict_and_unlink: Option<bool>,
@@ -337,7 +338,7 @@ pub(super) fn step(st: &mut MuxState, event: MuxEvent) -> MuxEffects {
     match event {
         MuxEvent::AttachClient { entry, origin, opens } => step_attach(st, *entry, origin, opens, &mut fx),
         MuxEvent::ClientMsg { client_id, msg, now } => step_client_msg(st, client_id, *msg, now, &mut fx),
-        MuxEvent::DetachClient { client_id, wait_shutdown } => step_detach(st, client_id, wait_shutdown, &mut fx),
+        MuxEvent::DetachClient { client_id, mode } => step_detach(st, client_id, mode, &mut fx),
         MuxEvent::EngineMsg { msg, now } => step_engine_msg(st, *msg, now, &mut fx),
         MuxEvent::PreviewCredit { req_id, bytes, cancel } => {
             let owner = if cancel {
@@ -447,14 +448,15 @@ fn step_client_msg(st: &mut MuxState, client_id: u64, msg: HostMsg, now: Instant
     fx.wire_out.push(forwarded);
 }
 
-fn step_detach(st: &mut MuxState, client_id: u64, wait_shutdown: bool, fx: &mut MuxEffects) {
+fn step_detach(st: &mut MuxState, client_id: u64, mode: DetachMode, fx: &mut MuxEffects) {
     let Some(pos) = st.clients.iter().position(|c| c.id == client_id) else {
         return;
     };
     let removed = st.clients.swap_remove(pos);
     let owned_tabs: Vec<u64> = removed.owned_tabs.iter().copied().collect();
     let siblings_remain = !st.clients.is_empty();
-    st.routes.remove_client(client_id, &owned_tabs, siblings_remain);
+    let preserve = mode == DetachMode::PreserveForRelaunch;
+    st.routes.remove_client(client_id, &owned_tabs, siblings_remain && !preserve);
     if st.active_client == Some(client_id) {
         st.active_client = st.clients.last().map(|c| c.id);
     }
@@ -466,8 +468,13 @@ fn step_detach(st: &mut MuxState, client_id: u64, wait_shutdown: bool, fx: &mut 
         let tx_done = removed.tx_done.clone();
         if let MuxPhase::Live { raw_tx, sidecar, .. } = std::mem::replace(&mut st.phase, MuxPhase::Closed) {
             fx.detached_clients.push(DetachedClientCleanup::from_entry(removed, None));
-            fx.evict_and_unlink = Some(true);
-            fx.shutdown_last = Some(ShutdownLastEffect { raw_tx, sidecar, wait_shutdown, tx_done });
+            fx.evict_and_unlink = Some(!preserve);
+            fx.clear_all_shared_surfaces = true;
+            fx.teardown_last = Some(if preserve {
+                LastClientTeardown::Preserve { raw_tx, tx_done }
+            } else {
+                LastClientTeardown::Shutdown { raw_tx, sidecar, wait_shutdown: mode == DetachMode::Shutdown, tx_done }
+            });
         } else {
             fx.detached_clients.push(DetachedClientCleanup::from_entry(removed, Some(false)));
         }
@@ -480,8 +487,11 @@ fn step_detach(st: &mut MuxState, client_id: u64, wait_shutdown: bool, fx: &mut 
             return;
         }
     };
-    fx.detached_clients.push(DetachedClientCleanup::from_entry(removed, Some(true)));
+    fx.detached_clients.push(DetachedClientCleanup::from_entry(removed, Some(!preserve)));
     fx.remove_shared_surfaces.extend(&owned_tabs);
+    if preserve {
+        return;
+    }
     fx.release_tabs.extend(&owned_tabs);
     for tab_id in owned_tabs {
         fx.wire_out.push(HostMsg::CloseTab { tab_id });

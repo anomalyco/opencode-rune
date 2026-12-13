@@ -120,6 +120,18 @@ pub(crate) fn shutdown_host(
     shutdown_raw_tx(outbox, tx_done, sidecar);
 }
 
+/// Completes `BrowserHost::preserve_sidecar_for_relaunch`, detaching cleanly without sending
+/// `HostMsg::Shutdown` or `CloseTab`, without unlinking the socket, and without signaling the
+/// sidecar so it enters `RECONNECT_GRACE` for the replacement process.
+pub(crate) fn preserve_host_for_relaunch(binding: Option<MuxBinding>, effect: EngineEffect) {
+    if let Some(binding) = binding {
+        binding.detach_preserve();
+    }
+    if let EngineEffect::PreserveForRelaunch { outbox: Some(tx) } = effect {
+        drop(tx);
+    }
+}
+
 pub(crate) fn has_live_session_for_sock(sock: &Path, profile: Option<&Path>) -> bool {
     mux::has_live_session(&MuxKey::new(sock, profile))
 }
@@ -400,6 +412,7 @@ pub(crate) fn wire_stream(
         drop(stream);
         return WireResult::Stale;
     }
+    let shutdown_stream = stream.try_clone().ok();
 
     let (raw_tx, raw_rx) = mpsc::channel::<HostMsg>();
     let tx_done: TxDone = Arc::new((Mutex::new(TxState::Running), Condvar::new()));
@@ -470,6 +483,7 @@ pub(crate) fn wire_stream(
         link, origin, raw_tx, tx_done.clone(), sidecar, shared_surfaces, cpu_slots.clone(),
         #[cfg(target_os = "linux")]
         pools.clone(),
+        shutdown_stream,
     );
     if !matches!(session.attach_client(link, origin), mux::AttachOutcome::Attached) {
         #[cfg(target_os = "macos")]
