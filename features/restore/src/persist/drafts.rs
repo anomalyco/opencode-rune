@@ -6,7 +6,7 @@ use opencode_kit::servers::TabKey;
 use opencode_runtime::composer_mode::Mode;
 
 use crate::draft_stamp::drafts_stamp;
-use crate::state::{ActiveDraftKey, digest_str};
+use crate::state::{ActiveDraftKey, DraftPersistDebounce, digest_str};
 use crate::{RestoreHost, RestoreRoute, doc, draft_doc, parked, undo};
 
 fn encode_shown_draft(host: &dyn RestoreHost, k: &str) -> Option<String> {
@@ -148,6 +148,57 @@ pub(super) fn sync_active_draft(host: &mut dyn RestoreHost, key_ver: (u64, u64, 
         }
         None => {}
     }
+}
+
+/// Immediately flushes any pending debounced active-composer draft before a route switch
+/// (`show_draft` / `park_shown_draft`) swaps the composer out, guaranteeing 0 ms draft loss.
+pub fn flush_pending_active_draft(host: &mut dyn RestoreHost) {
+    if !host.restore().draft_debounce.get().is_pending() {
+        return;
+    }
+    DraftPersistDebounce::reset(&host.restore().draft_debounce);
+    if !host.persists() {
+        return;
+    }
+    let Some(v) = host.restore_versions() else { return };
+    sync_active_draft(host, (v.tabs, v.route, v.checkout));
+    let after = host.restore_versions().unwrap_or(v);
+    let r = host.restore();
+    if let Some(mut prev) = r.versions.get() {
+        (prev.composer, prev.attach, prev.quote, prev.add_menu) =
+            (after.composer, after.attach, after.quote, after.add_menu);
+        r.versions.set(Some(prev));
+    }
+}
+
+/// Encodes and records a pending debounced shown draft right before submit hand-off
+/// (`hand_off_doc`), returning `Some((doc_key, draft_json))` when storage must journal it first.
+pub fn take_pending_shown_draft_for_handoff(host: &dyn RestoreHost) -> Option<(String, String)> {
+    let r = host.restore();
+    if !r.draft_debounce.get().is_pending() {
+        return None;
+    }
+    DraftPersistDebounce::reset(&r.draft_debounce);
+    let window_id = host.window_id();
+    if window_id.is_empty() {
+        return None;
+    }
+    let k = r.shown.as_deref()?;
+    let draft = encode_shown_draft(host, k)?;
+    let tab = draft_tab_key(host, k);
+    let encoded = tab.encode();
+    let digest = digest_str(&draft);
+    if r.written.borrow().drafts.get(&encoded) == Some(&digest) {
+        return None;
+    }
+    r.written.borrow_mut().drafts.insert(encoded.clone(), digest);
+    r.drafts_stamp.set(None);
+    if let (Some(mut prev), Some(cur)) = (r.versions.get(), host.restore_versions()) {
+        (prev.composer, prev.attach, prev.quote, prev.add_menu) =
+            (cur.composer, cur.attach, cur.quote, cur.add_menu);
+        r.versions.set(Some(prev));
+    }
+    Some((opencode_storage::draft_document(window_id, &encoded), draft))
 }
 
 pub(super) fn sync_all_drafts_stamped(host: &mut dyn RestoreHost, force: bool) {
