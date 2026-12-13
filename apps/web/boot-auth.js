@@ -105,12 +105,13 @@ export function readPendingCandidate(at) {
 }
 export function readActivePendingCandidate(preferredServer = null) {
   const store = readPendingStore();
-  if (!store.active) return null;
   const preferred = typeof preferredServer === 'string' ? preferredServer.trim() : '';
   if (preferred) {
     const key = serverKey(preferred);
-    if (!key || store.active !== key) return null;
+    if (!key) return null;
+    return normalizeCandidateEntry(key, store.byServer[key]);
   }
+  if (!store.active) return null;
   return normalizeCandidateEntry(store.active, store.byServer[store.active]);
 }
 export function findPendingCandidateByCode(urls, code) {
@@ -151,7 +152,14 @@ export function clearPendingCandidate(at, expectedAuth = null) {
   if (!key) return false;
   const store = readPendingStore();
   const entry = normalizeCandidateEntry(key, store.byServer[key]);
-  if (!entry) return false;
+  if (!entry) {
+    if (expectedAuth === null && (key in store.byServer || store.active === key)) {
+      delete store.byServer[key];
+      if (store.active === key) store.active = null;
+      writePendingStore(store);
+    }
+    return false;
+  }
   if (expectedAuth !== null && authOf(entry.token) !== expectedAuth) return false;
   delete store.byServer[key];
   if (store.active === key) store.active = null;
@@ -643,7 +651,6 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
         promoteVerifiedToken(effect.server, effect.token);
       } else if (effect.type === 'retireCandidate') {
         clearPendingCandidate(effect.server);
-        clearActivePendingTarget();
       } else if (effect.type === 'setAuthHint') {
         setAuthHint(effect.server, effect.required);
       } else if (effect.type === 'clearFirstReads') {

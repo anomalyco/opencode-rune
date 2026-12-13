@@ -21,7 +21,6 @@ import {
   NOTICE_KEY,
   SERVER_KEY,
   authHinted,
-  clearActivePendingTarget,
   clearPendingCandidate,
   createAuthRuntime,
   forgetRememberedServer,
@@ -173,13 +172,14 @@ function clearOfflineReloadGuard() {
 }
 
 // Explicit Wasm load & offline recovery state machine:
-// `idle | loading | ready | failed(cause: 'offlinePoisoned' | 'offline' | 'wasmMismatch' | 'fatal') | reloading`.
+// `idle | retryingOffline | loading | loadingRetry | ready | failed(cause: 'offlinePoisoned' | 'offline' | 'wasmMismatch' | 'fatal') | reloading`.
 let wasmLoadSeq = 0;
-let wasmState = { kind: 'idle', appModule: null, retriedOffline: false };
+let wasmState = { kind: 'idle', appModule: null };
+const isLoadingWasm = state => state.kind === 'loading' || state.kind === 'loadingRetry';
 function stepWasmLoad(state, event) {
   switch (event.type) {
     case 'ensureLoad': {
-      if (state.kind === 'loading' || state.kind === 'ready' || state.kind === 'reloading') {
+      if (isLoadingWasm(state) || state.kind === 'ready' || state.kind === 'reloading') {
         return { state, effects: [] };
       }
       if (state.kind === 'failed') {
@@ -191,21 +191,20 @@ function stepWasmLoad(state, event) {
         }
       }
       const next = {
-        kind: 'loading',
+        kind: state.kind === 'retryingOffline' ? 'loadingRetry' : 'loading',
         attemptId: event.attemptId,
         appModule: state.appModule ?? null,
         compiled: null,
         ready: null,
-        retriedOffline: !!state.retriedOffline,
       };
       return { state: next, effects: [{ type: 'startLoad', attemptId: event.attemptId, appModule: next.appModule }] };
     }
     case 'attachPromises': {
-      if (state.kind !== 'loading' || state.attemptId !== event.attemptId) return { state, effects: [] };
+      if (!isLoadingWasm(state) || state.attemptId !== event.attemptId) return { state, effects: [] };
       return { state: { ...state, compiled: event.compiled, ready: event.ready }, effects: [] };
     }
     case 'loadSucceeded': {
-      if (state.kind !== 'loading' || state.attemptId !== event.attemptId) return { state, effects: [] };
+      if (!isLoadingWasm(state) || state.attemptId !== event.attemptId) return { state, effects: [] };
       return {
         state: { kind: 'ready', appModule: event.appModule, compiled: state.compiled, ready: state.ready },
         effects: [{ type: 'clearOfflineReloadGuard' }],
@@ -213,7 +212,7 @@ function stepWasmLoad(state, event) {
     }
     case 'loadFailed': {
       if (state.kind === 'reloading') return { state, effects: [] };
-      if (state.kind === 'loading' && state.attemptId !== event.attemptId) return { state, effects: [] };
+      if (isLoadingWasm(state) && state.attemptId !== event.attemptId) return { state, effects: [] };
       const offline = !event.online || event.offlineFailure;
       const cause = event.moduleFailed && offline
         ? 'offlinePoisoned'
@@ -227,27 +226,27 @@ function stepWasmLoad(state, event) {
         if (cause === 'offlinePoisoned' && event.canReloadPoisoned) {
           return { state: { kind: 'reloading' }, effects: [{ type: 'reloadForPoisonedModule' }] };
         }
-        if (!state.retriedOffline) {
+        if (state.kind !== 'loadingRetry' && state.kind !== 'retryingOffline') {
           return {
-            state: { kind: 'idle', appModule, retriedOffline: true },
+            state: { kind: 'retryingOffline', appModule },
             effects: [{ type: 'retryOfflineBoot' }],
           };
         }
       }
       if (cause === 'offline' || cause === 'offlinePoisoned') {
         return {
-          state: { kind: 'failed', appModule, error: event.error, cause, ready: null, retriedOffline: false },
+          state: { kind: 'failed', appModule, error: event.error, cause, ready: null },
           effects: [{ type: 'showOffline', error: event.error }],
         };
       }
       if (cause === 'wasmMismatch' && event.online && !event.isPlayground) {
         return {
-          state: { kind: 'failed', appModule, error: event.error, cause, ready: null, retriedOffline: !!state.retriedOffline },
+          state: { kind: 'failed', appModule, error: event.error, cause, ready: null },
           effects: [{ type: 'recoverWasmMismatch', error: event.error }],
         };
       }
       return {
-        state: { kind: 'failed', appModule, error: event.error, cause, ready: null, retriedOffline: !!state.retriedOffline },
+        state: { kind: 'failed', appModule, error: event.error, cause, ready: null },
         effects: [{ type: 'showFatalError', error: event.error }],
       };
     }
@@ -256,7 +255,7 @@ function stepWasmLoad(state, event) {
         return { state: { kind: 'reloading' }, effects: [{ type: 'reloadForPoisonedModule' }] };
       }
       return {
-        state: { kind: 'idle', appModule: state.appModule ?? null, retriedOffline: false },
+        state: { kind: 'idle', appModule: state.appModule ?? null },
         effects: [{ type: 'retryBoot' }],
       };
     }
@@ -332,7 +331,7 @@ function stopWarming() {
   for (const worker of workers) { worker.onmessage = null; worker.onerror = null; worker.terminate(); }
   workers.clear();
 }
-if (warmState.kind === 'active' && wasmState.kind === 'loading' && wasmState.compiled) {
+if (warmState.kind === 'active' && isLoadingWasm(wasmState) && wasmState.compiled) {
   const laneCount = initialLanes.length;
   wasmState.compiled.then((compiled) => {
     if (warmState.kind !== 'active') return;
@@ -643,7 +642,7 @@ async function boot() {
     });
     if (loadEffects.some(e => e.type === 'reloadForPoisonedModule')) { abortPendingBoot(); return; }
     if (loadEffects.some(e => e.type === 'reuseFailed')) throw wasmState.error;
-    if (wasmState.kind === 'loading') loadAttemptId = wasmState.attemptId;
+    if (isLoadingWasm(wasmState)) loadAttemptId = wasmState.attemptId;
     const readyPromise = wasmState.ready;
     const { app } = await readyPromise;
     if (seq !== bootSeq || bootPhase.kind === 'rejected' || bootPhase.kind === 'signedOut') { abortPendingBoot(); return; }
@@ -765,7 +764,6 @@ function connect(next, answered) {
   history.replaceState(null, '', `${location.pathname}?${params}${location.hash}`);
   if (answered) {
     clearPendingCandidate(canonical);
-    clearActivePendingTarget();
     try { localStorage.setItem(SERVER_KEY, canonical); } catch {}
   } else {
     auth.clearFirstReads();
@@ -904,7 +902,6 @@ async function open(at, { fromRemembered = false } = {}) {
     signIn = verified ? signInKind(canonical, password, { fromSilent }) : 'none';
     if (verified) {
       clearPendingCandidate(canonical);
-      clearActivePendingTarget();
       try { localStorage.setItem(SERVER_KEY, canonical); } catch {}
       if (authChanged) { try { auth.startFirstReads(canonical, nextPassword); } catch {} }
     }

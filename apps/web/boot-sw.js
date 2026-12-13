@@ -66,6 +66,62 @@ export function stepSwUpdate(state, event) {
   }
 }
 
+// Explicit service-worker update wait state:
+// `{ kind: 'checkingUpdate' } | { kind: 'awaitingInstall' } | { kind: 'settled', result }`.
+export function stepWaitingWorker(state, event) {
+  if (state.kind === 'settled') return { state, effects: [] };
+  const settle = (result) => ({
+    state: { kind: 'settled', result },
+    effects: [{ type: 'resolve', result }],
+  });
+  switch (event.type) {
+    case 'updateFound':
+      return event.worker ? { state, effects: [{ type: 'watchWorker', worker: event.worker }] } : { state, effects: [] };
+    case 'workerState':
+      if (event.state === 'installed') return settle({ kind: 'waiting', worker: event.worker });
+      if (event.state === 'activated' && event.isController) return settle({ kind: 'controllerchange' });
+      if (event.state === 'redundant' && state.kind === 'awaitingInstall' && !event.installing) {
+        return settle(event.waiting ? { kind: 'waiting', worker: event.waiting } : { kind: 'none' });
+      }
+      return { state, effects: [] };
+    case 'controllerChange':
+      return event.accepted ? settle({ kind: 'controllerchange' }) : { state, effects: [] };
+    case 'updateFinished':
+      if (state.kind !== 'checkingUpdate') return { state, effects: [] };
+      if (event.installing) {
+        return { state: { kind: 'awaitingInstall' }, effects: [{ type: 'watchWorker', worker: event.installing }] };
+      }
+      return settle(event.waiting ? { kind: 'waiting', worker: event.waiting } : { kind: 'none' });
+    case 'timeout':
+      return settle(event.waiting ? { kind: 'waiting', worker: event.waiting } : { kind: 'timeout', worker: null });
+    default:
+      return { state, effects: [] };
+  }
+}
+
+// Explicit service-worker activation wait state:
+// `{ kind: 'waiting' } | { kind: 'settled', activated: boolean }`.
+export function stepActivateWorker(state, event) {
+  if (state.kind === 'settled') return { state, effects: [] };
+  const settle = (activated) => ({
+    state: { kind: 'settled', activated },
+    effects: [{ type: 'resolve', activated }],
+  });
+  switch (event.type) {
+    case 'controllerChange':
+      return event.matched ? settle(true) : { state, effects: [] };
+    case 'workerState':
+      if (event.state === 'activated' && event.isController) return settle(true);
+      if (event.state === 'redundant') return settle(false);
+      return { state, effects: [] };
+    case 'postFailed':
+    case 'timeout':
+      return settle(false);
+    default:
+      return { state, effects: [] };
+  }
+}
+
 export function createSwController({ needsSlash, isPlayground, build, stage }) {
   let swUpdate = { kind: 'idle' };
   let swControlWired = false;
@@ -228,56 +284,57 @@ export function createSwController({ needsSlash, isPlayground, build, stage }) {
   function waitForWaitingWorker(reg, sw, timeoutMs = WASM_MISMATCH_UPDATE_TIMEOUT_MS) {
     const initialController = sw.controller ?? null;
     return new Promise(resolve => {
-      let settled = false;
-      let updateDone = false;
+      let waitState = { kind: 'checkingUpdate' };
       const tracked = new Set();
       const cleanups = [];
-      const finish = (result) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        for (const fn of cleanups) { try { fn(); } catch {} }
-        resolve(result);
-      };
+      let timer = null;
       const addListener = (target, type, fn) => {
         if (!target || typeof target.addEventListener !== 'function') return;
         target.addEventListener(type, fn);
         cleanups.push(() => target.removeEventListener?.(type, fn));
       };
-      const maybeDone = () => {
-        if (!updateDone || reg.installing) return;
-        if (reg.waiting) finish({ kind: 'waiting', worker: reg.waiting });
-        else finish({ kind: 'none' });
-      };
       const watchWorker = (worker) => {
         if (!worker || tracked.has(worker)) return;
         tracked.add(worker);
-        const onState = () => {
-          if (worker.state === 'installed') finish({ kind: 'waiting', worker });
-          else if (worker.state === 'activated' && sw.controller === worker) finish({ kind: 'controllerchange' });
-          else if (worker.state === 'redundant') maybeDone();
-        };
+        const onState = () => dispatchWait({
+          type: 'workerState',
+          worker,
+          state: worker.state,
+          isController: sw.controller === worker,
+          installing: reg.installing ?? null,
+          waiting: reg.waiting ?? null,
+        });
         addListener(worker, 'statechange', onState);
         onState();
       };
-      const timer = setTimeout(() => {
-        finish(reg.waiting ? { kind: 'waiting', worker: reg.waiting } : { kind: 'timeout', worker: null });
+      const dispatchWait = (event) => {
+        const { state, effects } = stepWaitingWorker(waitState, event);
+        waitState = state;
+        for (const effect of effects) {
+          if (effect.type === 'watchWorker') {
+            watchWorker(effect.worker);
+          } else if (effect.type === 'resolve') {
+            if (timer !== null) { clearTimeout(timer); timer = null; }
+            for (const fn of cleanups) { try { fn(); } catch {} }
+            resolve(effect.result);
+          }
+        }
+      };
+      timer = setTimeout(() => {
+        dispatchWait({ type: 'timeout', waiting: reg.waiting ?? null });
       }, timeoutMs);
       addListener(sw, 'controllerchange', () => {
         const controller = sw.controller ?? null;
-        if (controller && controller !== initialController && (controller === reg.active || tracked.has(controller))) {
-          finish({ kind: 'controllerchange' });
-        }
+        const accepted = !!(controller && controller !== initialController && (controller === reg.active || tracked.has(controller)));
+        dispatchWait({ type: 'controllerChange', accepted });
       });
-      addListener(reg, 'updatefound', () => watchWorker(reg.installing));
-      if (reg.installing) watchWorker(reg.installing);
+      addListener(reg, 'updatefound', () => dispatchWait({ type: 'updateFound', worker: reg.installing ?? null }));
+      if (reg.installing) dispatchWait({ type: 'updateFound', worker: reg.installing });
       Promise.resolve()
         .then(() => (typeof reg.update === 'function' ? reg.update() : undefined))
         .catch(() => {})
         .finally(() => {
-          updateDone = true;
-          if (reg.installing) watchWorker(reg.installing);
-          else maybeDone();
+          dispatchWait({ type: 'updateFinished', installing: reg.installing ?? null, waiting: reg.waiting ?? null });
         });
     });
   }
@@ -286,24 +343,26 @@ export function createSwController({ needsSlash, isPlayground, build, stage }) {
     if (!worker) return Promise.resolve(false);
     if (worker.state === 'activated' && sw.controller === worker) return Promise.resolve(true);
     return new Promise(resolve => {
-      let settled = false;
-      const finish = (activated) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        sw.removeEventListener?.('controllerchange', onControllerChange);
-        worker.removeEventListener?.('statechange', onStateChange);
-        resolve(activated);
+      let activateState = { kind: 'waiting' };
+      let timer = null;
+      const dispatchActivate = (event) => {
+        const { state, effects } = stepActivateWorker(activateState, event);
+        activateState = state;
+        for (const effect of effects) {
+          if (effect.type === 'resolve') {
+            if (timer !== null) { clearTimeout(timer); timer = null; }
+            sw.removeEventListener?.('controllerchange', onControllerChange);
+            worker.removeEventListener?.('statechange', onStateChange);
+            resolve(effect.activated);
+          }
+        }
       };
-      const onControllerChange = () => { if (sw.controller === worker) finish(true); };
-      const onStateChange = () => {
-        if (worker.state === 'activated' && sw.controller === worker) finish(true);
-        else if (worker.state === 'redundant') finish(false);
-      };
-      const timer = setTimeout(() => finish(false), timeoutMs);
+      const onControllerChange = () => dispatchActivate({ type: 'controllerChange', matched: sw.controller === worker });
+      const onStateChange = () => dispatchActivate({ type: 'workerState', state: worker.state, isController: sw.controller === worker });
+      timer = setTimeout(() => dispatchActivate({ type: 'timeout' }), timeoutMs);
       sw.addEventListener?.('controllerchange', onControllerChange);
       worker.addEventListener?.('statechange', onStateChange);
-      try { worker.postMessage({ type: 'SKIP_WAITING' }); } catch { finish(false); }
+      try { worker.postMessage({ type: 'SKIP_WAITING' }); } catch { dispatchActivate({ type: 'postFailed' }); }
     });
   }
 
