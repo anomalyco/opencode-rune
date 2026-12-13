@@ -13,8 +13,8 @@ import {
   isBlockedHttp,
   isRetryableReason,
   isSameOrigin,
-  normalizeBase,
   normalizeServerBase,
+  serverKey,
 } from './boot-pairing.js';
 import {
   DECLINED_KEY,
@@ -28,10 +28,8 @@ import {
   readJson,
   readKeptSync,
   remembered,
-  revokePendingCandidate,
   revokeRejectedCredential,
   signInKind,
-  storePendingCandidate,
   writeJson,
 } from './boot-auth.js';
 
@@ -152,19 +150,18 @@ if (!needsSlash && (rawPassword !== null || rawAuthToken !== null || hashAuth.st
 }
 
 const wasmUrl = new URL(PAGE.build ? `app_bg.wasm?v=${PAGE.build}` : 'app_bg.wasm', import.meta.url);
+// Keep browser default credentials mode ('same-origin') to match `<link rel="preload" crossorigin>`
+// so the byte-0 Wasm preload is reused without a duplicate download.
 const download = url => fetch(url);
 const OFFLINE_RELOAD_KEY = 'opencode-rune.offline-module-reload';
-let loadedAppModule = null;
-let modulePoisoned = false;
-let autoRetriedOffline = false;
 let noFrameTimer = null;
 
-function reloadOnceForPoisonedModule() {
-  if (!modulePoisoned || !navigator.onLine) return false;
-  try {
-    if (sessionStorage.getItem(OFFLINE_RELOAD_KEY)) return false;
-    sessionStorage.setItem(OFFLINE_RELOAD_KEY, '1');
-  } catch { return false; }
+function canReloadForPoisonedModule() {
+  if (!navigator.onLine) return false;
+  try { return !sessionStorage.getItem(OFFLINE_RELOAD_KEY); } catch { return false; }
+}
+function triggerPoisonedModuleReload() {
+  try { sessionStorage.setItem(OFFLINE_RELOAD_KEY, '1'); } catch { return false; }
   if (noFrameTimer !== null) { clearTimeout(noFrameTimer); noFrameTimer = null; }
   location.reload();
   return true;
@@ -173,40 +170,148 @@ function clearOfflineReloadGuard() {
   try { sessionStorage.removeItem(OFFLINE_RELOAD_KEY); } catch {}
 }
 
-function startWasmLoad() {
-  const load = { compiled: null, ready: null, failed: false, error: null, offlineFailure: false, moduleFailed: false };
+// Explicit Wasm load & offline recovery state machine:
+// `idle | loading | ready | failed(cause: 'offlinePoisoned' | 'offline' | 'wasmMismatch' | 'fatal') | reloading`.
+let wasmLoadSeq = 0;
+let wasmState = { kind: 'idle', appModule: null, retriedOffline: false };
+function stepWasmLoad(state, event) {
+  switch (event.type) {
+    case 'ensureLoad': {
+      if (state.kind === 'loading' || state.kind === 'ready' || state.kind === 'reloading') {
+        return { state, effects: [] };
+      }
+      if (state.kind === 'failed') {
+        if (state.cause === 'offlinePoisoned' && event.online && event.canReloadPoisoned) {
+          return { state: { kind: 'reloading' }, effects: [{ type: 'reloadForPoisonedModule' }] };
+        }
+        if (state.cause === 'wasmMismatch' && event.online && !event.isPlayground) {
+          return { state, effects: [{ type: 'reuseFailed' }] };
+        }
+      }
+      const next = {
+        kind: 'loading',
+        attemptId: event.attemptId,
+        appModule: state.appModule ?? null,
+        compiled: null,
+        ready: null,
+        retriedOffline: !!state.retriedOffline,
+      };
+      return { state: next, effects: [{ type: 'startLoad', attemptId: event.attemptId, appModule: next.appModule }] };
+    }
+    case 'attachPromises': {
+      if (state.kind !== 'loading' || state.attemptId !== event.attemptId) return { state, effects: [] };
+      return { state: { ...state, compiled: event.compiled, ready: event.ready }, effects: [] };
+    }
+    case 'loadSucceeded': {
+      if (state.kind !== 'loading' || state.attemptId !== event.attemptId) return { state, effects: [] };
+      return {
+        state: { kind: 'ready', appModule: event.appModule, compiled: state.compiled, ready: state.ready },
+        effects: [{ type: 'clearOfflineReloadGuard' }],
+      };
+    }
+    case 'loadFailed': {
+      if (state.kind === 'reloading') return { state, effects: [] };
+      if (state.kind === 'loading' && state.attemptId !== event.attemptId) return { state, effects: [] };
+      const offline = !event.online || event.offlineFailure;
+      const cause = event.moduleFailed && offline
+        ? 'offlinePoisoned'
+        : offline
+          ? 'offline'
+          : event.isMismatch
+            ? 'wasmMismatch'
+            : 'fatal';
+      const appModule = state.appModule ?? null;
+      if ((cause === 'offline' || cause === 'offlinePoisoned') && event.online) {
+        if (cause === 'offlinePoisoned' && event.canReloadPoisoned) {
+          return { state: { kind: 'reloading' }, effects: [{ type: 'reloadForPoisonedModule' }] };
+        }
+        if (!state.retriedOffline) {
+          return {
+            state: { kind: 'idle', appModule, retriedOffline: true },
+            effects: [{ type: 'retryOfflineBoot' }],
+          };
+        }
+      }
+      if (cause === 'offline' || cause === 'offlinePoisoned') {
+        return {
+          state: { kind: 'failed', appModule, error: event.error, cause, ready: null, retriedOffline: false },
+          effects: [{ type: 'showOffline', error: event.error }],
+        };
+      }
+      if (cause === 'wasmMismatch' && event.online && !event.isPlayground) {
+        return {
+          state: { kind: 'failed', appModule, error: event.error, cause, ready: null, retriedOffline: !!state.retriedOffline },
+          effects: [{ type: 'recoverWasmMismatch', error: event.error }],
+        };
+      }
+      return {
+        state: { kind: 'failed', appModule, error: event.error, cause, ready: null, retriedOffline: !!state.retriedOffline },
+        effects: [{ type: 'showFatalError', error: event.error }],
+      };
+    }
+    case 'retryFromOffline': {
+      if (state.kind === 'failed' && state.cause === 'offlinePoisoned' && event.online && event.canReloadPoisoned) {
+        return { state: { kind: 'reloading' }, effects: [{ type: 'reloadForPoisonedModule' }] };
+      }
+      return {
+        state: { kind: 'idle', appModule: state.appModule ?? null, retriedOffline: false },
+        effects: [{ type: 'retryBoot' }],
+      };
+    }
+    default:
+      return { state, effects: [] };
+  }
+}
+
+function startWasmPromises(attemptId, cachedAppModule) {
+  const meta = { moduleFailed: false, offlineFailure: false };
   const fetched = download(wasmUrl);
-  const appModule = loadedAppModule
-    ? Promise.resolve(loadedAppModule)
-    : import('./app.js').then(mod => { loadedAppModule = mod; return mod; }, err => {
-        load.moduleFailed = true;
-        if (!navigator.onLine) { load.offlineFailure = true; modulePoisoned = true; }
+  const appModule = cachedAppModule
+    ? Promise.resolve(cachedAppModule)
+    : import('./app.js').catch(err => {
+        meta.moduleFailed = true;
+        if (!navigator.onLine) meta.offlineFailure = true;
         throw err;
       });
   appModule.catch(() => {});
   const compiled = typeof WebAssembly.compileStreaming === 'function'
     ? WebAssembly.compileStreaming(fetched).catch(err => {
-        if (!navigator.onLine) { load.offlineFailure = true; throw err; }
+        if (!navigator.onLine) { meta.offlineFailure = true; throw err; }
         return download(wasmUrl);
       })
     : fetched;
-  compiled.catch(() => { if (!navigator.onLine) load.offlineFailure = true; });
+  compiled.catch(() => { if (!navigator.onLine) meta.offlineFailure = true; });
   const ready = Promise.all([appModule, compiled]).then(async ([app, mod]) => {
     const wasm = await app.default({ module_or_path: mod });
     globalThis.__runeWasm = wasm;
-    return { app, wasm };
+    return { app, wasm, meta };
+  }, err => {
+    if (!navigator.onLine) meta.offlineFailure = true;
+    throw { error: err, meta };
   });
-  ready.catch(err => {
-    load.failed = true;
-    load.error = err;
-    if (!navigator.onLine) load.offlineFailure = true;
-    if (load.moduleFailed && load.offlineFailure) modulePoisoned = true;
-  });
-  load.compiled = compiled;
-  load.ready = ready;
-  return load;
+  ready.catch(() => {});
+  return { attemptId, compiled, ready };
 }
-let wasmLoad = !needsSlash && hasJspi ? startWasmLoad() : null;
+
+function dispatchWasmLoad(event) {
+  const { state, effects } = stepWasmLoad(wasmState, event);
+  wasmState = state;
+  for (const effect of effects) {
+    if (effect.type === 'startLoad') {
+      const { compiled, ready } = startWasmPromises(effect.attemptId, effect.appModule);
+      const attached = stepWasmLoad(wasmState, { type: 'attachPromises', attemptId: effect.attemptId, compiled, ready });
+      wasmState = attached.state;
+    } else if (effect.type === 'clearOfflineReloadGuard') {
+      clearOfflineReloadGuard();
+    } else if (effect.type === 'reloadForPoisonedModule') {
+      triggerPoisonedModuleReload();
+    }
+  }
+  return effects;
+}
+if (!needsSlash && hasJspi) {
+  dispatchWasmLoad({ type: 'ensureLoad', attemptId: ++wasmLoadSeq, online: navigator.onLine, canReloadPoisoned: canReloadForPoisonedModule(), isPlayground });
+}
 
 const cores = navigator.hardwareConcurrency ?? 2;
 const warming = !needsSlash && hasJspi && !!navigator.userAgentData && !(navigator.deviceMemory < 4) && cores >= 4;
@@ -225,9 +330,9 @@ function stopWarming() {
   for (const worker of workers) { worker.onmessage = null; worker.onerror = null; worker.terminate(); }
   workers.clear();
 }
-if (warmState.kind === 'active' && wasmLoad) {
+if (warmState.kind === 'active' && wasmState.kind === 'loading' && wasmState.compiled) {
   const laneCount = initialLanes.length;
-  wasmLoad.compiled.then((compiled) => {
+  wasmState.compiled.then((compiled) => {
     if (warmState.kind !== 'active') return;
     if (!(compiled instanceof WebAssembly.Module) || !WebAssembly.Module.customSections(compiled, 'rune.warm').length) {
       stopWarming();
@@ -299,8 +404,8 @@ const offline = createOfflineController({
   offlineRetryBtn: document.querySelector('#offline-retry'),
   setStatus,
   onRetry: () => {
-    wasmLoad = null;
-    if (reloadOnceForPoisonedModule()) return;
+    const effects = dispatchWasmLoad({ type: 'retryFromOffline', online: navigator.onLine, canReloadPoisoned: canReloadForPoisonedModule() });
+    if (effects.some(e => e.type === 'reloadForPoisonedModule')) return;
     retryLocaleIfNeeded();
     boot();
   },
@@ -346,91 +451,124 @@ const hasCachedProfileState = () => {
   } catch { return false; }
 };
 
-let bootGate = { kind: 'idle' };
+// Explicit boot/verification phase state machine (single source of truth; attempt identity and
+// cancellation live directly inside the active state):
+// `idle | probing | optimisticPending | optimisticRunning | readyVerified | readyUnverified | rejected | signedOut`.
+let bootPhase = { kind: 'idle' };
 let bootSeq = 0;
 let verifySeq = 0;
-let activeVerifyController = null;
-function invalidateActiveVerification() {
-  verifySeq += 1;
-  if (activeVerifyController) {
-    activeVerifyController.abort();
-    activeVerifyController = null;
-  }
+
+function isActiveVerification(state, verifyId) {
+  return (state.kind === 'probing' || state.kind === 'optimisticPending' || state.kind === 'optimisticRunning')
+    && state.verifyId === verifyId;
 }
-function stepBootGate(state, event) {
+
+function stepBootPhase(state, event) {
+  if (state.kind === 'signedOut') {
+    const effects = event.controller ? [{ type: 'abort', controller: event.controller }] : [];
+    return { state, effects, action: 'signedOut' };
+  }
+  const abortPrevious = () => (state.controller ? [{ type: 'abort', controller: state.controller }] : []);
   switch (event.type) {
-    case 'beginOptimistic': {
-      const normalized = normalizeBase(event.at);
+    case 'signOut':
+      return { state: { kind: 'signedOut' }, effects: abortPrevious(), action: 'signedOut' };
+    case 'beginProbe':
       return {
-        state: { kind: 'pending', verifyId: event.verifyId, at: event.at, server: normalized, given: event.given, authHeader: authOf(event.given), restoreUrl: event.restoreUrl },
+        state: { kind: 'probing', verifyId: event.verifyId, server: serverKey(event.server), controller: event.controller },
+        effects: abortPrevious(),
         action: 'none',
       };
-    }
-    case 'startApp':
-      if (state.kind === 'rejected') return { state, action: 'abortBoot' };
-      if (state.kind === 'pending') {
-        return {
-          state: { kind: 'startedOptimistic', verifyId: state.verifyId, at: state.at, server: state.server, given: state.given, authHeader: state.authHeader, restoreUrl: state.restoreUrl },
-          action: 'startOptimisticApp',
-        };
-      }
+    case 'beginOptimistic':
       return {
-        state: { kind: 'verified', server: normalizeBase(event.server), authHeader: event.authHeader ?? '' },
-        action: 'startApp',
+        state: {
+          kind: 'optimisticPending',
+          verifyId: event.verifyId,
+          at: event.at,
+          server: serverKey(event.at),
+          given: event.given,
+          authHeader: authOf(event.given),
+          restoreUrl: event.restoreUrl,
+          controller: event.controller,
+        },
+        effects: abortPrevious(),
+        action: 'none',
       };
-    case 'verifyOk':
-      if ((state.kind !== 'pending' && state.kind !== 'startedOptimistic') || state.verifyId !== event.verifyId) {
-        return { state, action: 'ignore' };
-      }
+    case 'prepareConnect':
       return {
-        state: { kind: 'verified', server: event.server ?? state.server, authHeader: event.authHeader ?? state.authHeader },
-        action: 'clearSkip',
+        state: {
+          kind: event.verified ? 'readyVerified' : 'readyUnverified',
+          server: serverKey(event.server),
+          authHeader: event.authHeader ?? '',
+        },
+        effects: abortPrevious(),
+        action: 'none',
+      };
+    case 'startApp':
+      if (state.kind === 'rejected') return { state, effects: [], action: 'abortBoot' };
+      if (state.kind === 'optimisticPending') {
+        return { state: { ...state, kind: 'optimisticRunning' }, effects: [], action: 'startOptimisticApp' };
+      }
+      if (state.kind === 'readyVerified') return { state, effects: [], action: 'startVerifiedApp' };
+      if (state.kind === 'readyUnverified') return { state, effects: [], action: 'startUnverifiedApp' };
+      if (state.kind === 'idle') return { state, effects: [], action: 'startPlaygroundApp' };
+      return { state, effects: [], action: 'abortBoot' };
+    case 'verifyOk':
+      if (!isActiveVerification(state, event.verifyId)) return { state, effects: [], action: 'ignore' };
+      return {
+        state: { kind: 'readyVerified', server: serverKey(event.server ?? state.server), authHeader: event.authHeader ?? state.authHeader ?? '' },
+        effects: [{ type: 'clearSkip' }],
+        action: 'verified',
       };
     case 'verifyUnreachable':
-      if ((state.kind !== 'pending' && state.kind !== 'startedOptimistic') || state.verifyId !== event.verifyId) {
-        return { state, action: 'ignore' };
+      if (!isActiveVerification(state, event.verifyId)) return { state, effects: [], action: 'ignore' };
+      return {
+        state: { kind: 'readyUnverified', server: state.server, authHeader: authOf(event.given) },
+        effects: [],
+        action: 'unverified',
+      };
+    case 'probeRejected':
+      if (state.kind === 'rejected') return { state, effects: [], action: 'ignore' };
+      if ((state.kind === 'probing' || state.kind === 'optimisticPending' || state.kind === 'optimisticRunning') && state.verifyId !== event.verifyId) {
+        return { state, effects: [], action: 'ignore' };
       }
-      if (state.kind === 'pending') {
-        return {
-          state: { ...state, given: event.given, authHeader: authOf(event.given) },
-          action: 'none',
-        };
-      }
-      return { state, action: 'none' };
-    case 'reject':
-      if (state.kind === 'rejected') return { state, action: 'ignore' };
-      if ((state.kind === 'pending' || state.kind === 'startedOptimistic') && event.verifyId !== undefined && state.verifyId !== event.verifyId) {
-        return { state, action: 'ignore' };
-      }
-      return state.kind === 'startedOptimistic'
-        ? { state: { kind: 'rejected', server: state.server, authHeader: state.authHeader, source: 'probe' }, action: 'reloadForAuth' }
-        : { state: { kind: 'rejected', server: state.server ?? '', authHeader: state.authHeader ?? '', source: 'probe' }, action: 'abortBoot' };
+      return state.kind === 'optimisticRunning'
+        ? { state: { kind: 'rejected', server: state.server, authHeader: state.authHeader, source: 'probe' }, effects: [], action: 'reloadForAuth' }
+        : { state: { kind: 'rejected', server: state.server ?? '', authHeader: state.authHeader ?? '', source: 'probe' }, effects: [], action: 'abortBoot' };
     case 'runtimeAuthRejected': {
-      const matches = (state.kind === 'pending' || state.kind === 'startedOptimistic' || state.kind === 'verified')
-        && state.server === event.server
-        && state.authHeader === event.authHeader;
-      if (!matches) return { state, action: 'none' };
+      const matches = (
+        state.kind === 'optimisticPending'
+        || state.kind === 'optimisticRunning'
+        || state.kind === 'readyVerified'
+        || state.kind === 'readyUnverified'
+      ) && state.server === serverKey(event.server) && state.authHeader === event.authHeader;
+      if (!matches) return { state, effects: [], action: 'ignore' };
+      const effects = abortPrevious();
+      if (state.kind === 'optimisticPending' || state.kind === 'optimisticRunning') {
+        effects.push({ type: 'markSkip' });
+      }
       return {
         state: { kind: 'rejected', server: state.server, authHeader: state.authHeader, source: 'runtime' },
-        action: state.kind === 'startedOptimistic' ? 'markSkip' : 'none',
+        effects,
+        action: 'rejected',
       };
     }
-    case 'reset':
-      return { state: { kind: 'idle' }, action: 'none' };
     default:
-      return { state, action: 'none' };
+      return { state, effects: [], action: 'none' };
   }
 }
-function dispatchBootGate(event) {
-  const { state, action } = stepBootGate(bootGate, event);
-  bootGate = state;
-  if (action === 'clearSkip') clearOptimisticSkip();
-  else if (action === 'markSkip') markOptimisticSkip();
+
+function dispatchBootPhase(event) {
+  const { state, effects, action } = stepBootPhase(bootPhase, event);
+  bootPhase = state;
+  for (const effect of effects) {
+    if (effect.type === 'abort') effect.controller.abort();
+    else if (effect.type === 'clearSkip') clearOptimisticSkip();
+    else if (effect.type === 'markSkip') markOptimisticSkip();
+  }
   return action;
 }
 
 let signIn = 'none';
-let serverVerified = false;
 const queryServer = params.get('server');
 const rememberedServer = isPlayground ? null : remembered();
 let server = isPlayground ? null : (queryServer ?? rememberedServer);
@@ -452,8 +590,13 @@ const auth = createAuthRuntime({
     connect(next, answered);
   },
   onAuthRejected: (rejectedServer, rejectedAuthHeader) => {
-    invalidateActiveVerification();
-    dispatchBootGate({ type: 'runtimeAuthRejected', server: rejectedServer, authHeader: rejectedAuthHeader });
+    verifySeq += 1;
+    dispatchBootPhase({ type: 'runtimeAuthRejected', server: rejectedServer, authHeader: rejectedAuthHeader });
+  },
+  onSignOut: () => {
+    bootSeq += 1;
+    verifySeq += 1;
+    dispatchBootPhase({ type: 'signOut' });
   },
 });
 
@@ -467,12 +610,13 @@ installPanicRecovery({
 });
 
 async function boot() {
+  if (bootPhase.kind === 'signedOut') return;
   const seq = ++bootSeq;
   stage(isPlayground ? 'playground' : 'signedin', isPlayground ? 'preview' : signIn);
   setStatus({ kind: 'loading' });
   let drawn = false;
   let compiled = false;
-  let currentLoad = null;
+  let loadAttemptId = null;
   const onDrawn = () => { drawn = true; };
   const abortPendingBoot = () => {
     document.removeEventListener('runepresent', onDrawn);
@@ -482,48 +626,47 @@ async function boot() {
   if (noFrameTimer !== null) { clearTimeout(noFrameTimer); noFrameTimer = null; }
   if (!isPlayground) {
     noFrameTimer = setTimeout(() => { if (!drawn) unstarted('no-frame-45s', statusEl?.textContent ?? ''); }, 45000);
-    if (bootGate.kind === 'pending') { try { auth.startFirstReads(bootGate.at, bootGate.given); } catch {} }
-    else if (serverVerified) { try { auth.startFirstReads(); } catch {} }
+    if (bootPhase.kind === 'optimisticPending') { try { auth.startFirstReads(bootPhase.at, bootPhase.given); } catch {} }
+    else if (bootPhase.kind === 'readyVerified') { try { auth.startFirstReads(); } catch {} }
     else auth.clearFirstReads();
   }
   try {
     if (!hasJspi) { await messagesReady; throw new Error(say('rune.web.needsJspi')); }
-    if (wasmLoad?.failed) {
-      if (wasmLoad.moduleFailed && wasmLoad.offlineFailure) modulePoisoned = true;
-      if (navigator.onLine && !isWasmMismatchError(wasmLoad.error)) {
-        if (reloadOnceForPoisonedModule()) return;
-        wasmLoad = startWasmLoad();
-      }
-    } else if (!wasmLoad) {
-      if (reloadOnceForPoisonedModule()) return;
-      wasmLoad = startWasmLoad();
-    }
-    currentLoad = wasmLoad;
-    const { app } = await currentLoad.ready;
-    if (seq !== bootSeq || bootGate.kind === 'rejected') { abortPendingBoot(); return; }
+    const loadEffects = dispatchWasmLoad({
+      type: 'ensureLoad',
+      attemptId: ++wasmLoadSeq,
+      online: navigator.onLine,
+      canReloadPoisoned: canReloadForPoisonedModule(),
+      isPlayground,
+    });
+    if (loadEffects.some(e => e.type === 'reloadForPoisonedModule')) { abortPendingBoot(); return; }
+    if (loadEffects.some(e => e.type === 'reuseFailed')) throw wasmState.error;
+    if (wasmState.kind === 'loading') loadAttemptId = wasmState.attemptId;
+    const readyPromise = wasmState.ready;
+    const { app } = await readyPromise;
+    if (seq !== bootSeq || bootPhase.kind === 'rejected' || bootPhase.kind === 'signedOut') { abortPendingBoot(); return; }
+    if (loadAttemptId !== null) dispatchWasmLoad({ type: 'loadSucceeded', attemptId: loadAttemptId, appModule: app });
     compiled = true;
-    autoRetriedOffline = false;
-    modulePoisoned = false;
-    clearOfflineReloadGuard();
     stage('compiled');
     await localeLoadPromise;
-    if (seq !== bootSeq || bootGate.kind === 'rejected') { abortPendingBoot(); return; }
-    const startAction = dispatchBootGate({ type: 'startApp', server, authHeader: authOf(password) });
-    if (startAction === 'abortBoot') { abortPendingBoot(); return; }
-    const optimisticAt = startAction === 'startOptimisticApp' ? bootGate.at : null;
-    const startPassword = startAction === 'startOptimisticApp' ? bootGate.given : password;
+    if (seq !== bootSeq || bootPhase.kind === 'rejected' || bootPhase.kind === 'signedOut') { abortPendingBoot(); return; }
+    const startAction = dispatchBootPhase({ type: 'startApp' });
+    if (startAction === 'abortBoot' || startAction === 'signedOut') { abortPendingBoot(); return; }
+    const optimisticAt = startAction === 'startOptimisticApp' ? bootPhase.at : null;
+    const startPassword = startAction === 'startOptimisticApp' ? bootPhase.given : password;
     if (startAction === 'startOptimisticApp') {
-      server = bootGate.at;
-      params.set('server', bootGate.at);
+      server = bootPhase.at;
+      params.set('server', bootPhase.at);
       history.replaceState(null, '', `${location.pathname}?${params}${location.hash}`);
     }
     stopWarming();
-    const offer = !isPlayground && startAction !== 'startOptimisticApp' && serverVerified && signIn === 'offer' && !readJson(DECLINED_KEY, []).includes(server) ? { server, password } : null;
+    const declined = readJson(DECLINED_KEY, []).map(serverKey);
+    const offer = !isPlayground && startAction === 'startVerifiedApp' && signIn === 'offer' && !declined.includes(serverKey(server)) ? { server: serverKey(server), password } : null;
     document.addEventListener('runepresent', () => {
       if (noFrameTimer !== null) { clearTimeout(noFrameTimer); noFrameTimer = null; }
       stopWarming();
       sw.clearWasmMismatchReloadGuard();
-      if (bootGate.kind === 'verified' || bootGate.kind === 'idle') clearOptimisticSkip();
+      if (bootPhase.kind === 'readyVerified' || bootPhase.kind === 'idle') clearOptimisticSkip();
       offline.dispatch({ type: 'clear' });
       offlineBox?.remove();
       setStatus({ kind: 'done' });
@@ -548,7 +691,7 @@ async function boot() {
       navigator.serviceWorker?.register('sw.js', { scope: './' })
         .then(sw.watchServiceWorkerRegistration)
         .catch(() => {});
-      if (!offer || bootGate.kind === 'rejected') { notice(); return; }
+      if (!offer || bootPhase.kind === 'rejected' || bootPhase.kind === 'signedOut') { notice(); return; }
       const box = document.querySelector('#stay');
       document.querySelector('#stay-body').textContent = say('rune.web.stay.body', { server: offer.server });
       box.style.display = 'block';
@@ -567,29 +710,38 @@ async function boot() {
     app.start(isPlayground ? undefined : (startPassword ?? undefined));
     auth.releaseFirstReads();
     password = null;
-  } catch (error) {
+  } catch (caught) {
     abortPendingBoot();
-    if (seq !== bootSeq || bootGate.kind === 'rejected') return;
+    if (seq !== bootSeq || bootPhase.kind === 'rejected' || bootPhase.kind === 'signedOut') return;
     stopWarming();
     auth.clearFirstReads();
-    const failedLoad = currentLoad;
-    if (!compiled && wasmLoad === failedLoad) wasmLoad = null;
-    if (failedLoad?.moduleFailed && (failedLoad.offlineFailure || !navigator.onLine)) modulePoisoned = true;
+    const error = caught && typeof caught === 'object' && 'error' in caught && 'meta' in caught ? caught.error : caught;
+    const meta = caught && typeof caught === 'object' && 'meta' in caught ? caught.meta : { moduleFailed: false, offlineFailure: false };
     const text = error instanceof Error ? error.message : String(error);
-    const offlineFailed = !navigator.onLine || !!failedLoad?.offlineFailure;
-    if (!compiled && hasJspi && offlineFailed) {
-      if (navigator.onLine) {
-        if (reloadOnceForPoisonedModule()) return;
-        if (!autoRetriedOffline) { autoRetriedOffline = true; retryLocaleIfNeeded(); boot(); return; }
-      } else {
-        autoRetriedOffline = false;
-        offline.dispatch({ type: 'fail', onOnline: () => offline.dispatch({ type: 'retry' }) });
-        stage('offline', text);
-        return;
+    if (!compiled && hasJspi) {
+      const effects = dispatchWasmLoad({
+        type: 'loadFailed',
+        attemptId: loadAttemptId,
+        error,
+        moduleFailed: !!meta.moduleFailed,
+        offlineFailure: !!meta.offlineFailure,
+        online: navigator.onLine,
+        isMismatch: isWasmMismatchError(error),
+        canReloadPoisoned: canReloadForPoisonedModule(),
+        isPlayground,
+      });
+      for (const effect of effects) {
+        if (effect.type === 'reloadForPoisonedModule') return;
+        if (effect.type === 'retryOfflineBoot') { retryLocaleIfNeeded(); boot(); return; }
+        if (effect.type === 'showOffline') {
+          offline.dispatch({ type: 'fail', onOnline: () => offline.dispatch({ type: 'retry' }) });
+          stage('offline', text);
+          return;
+        }
+        if (effect.type === 'recoverWasmMismatch') {
+          if (await sw.recoverFromWasmMismatch(effect.error)) return;
+        }
       }
-    }
-    if (!compiled && hasJspi && !isPlayground && navigator.onLine && isWasmMismatchError(error)) {
-      if (await sw.recoverFromWasmMismatch(error)) return;
     }
     offline.dispatch({ type: 'clear' });
     setStatus({ kind: 'error', text });
@@ -600,22 +752,29 @@ async function boot() {
 }
 
 function connect(next, answered) {
-  invalidateActiveVerification();
-  dispatchBootGate({ type: 'reset' });
-  server = next;
-  serverVerified = !!answered;
-  if (isSameOrigin(next)) hostedByServer = true;
-  params.set('server', next);
+  if (bootPhase.kind === 'signedOut') return;
+  const canonical = serverKey(next);
+  verifySeq += 1;
+  const action = dispatchBootPhase({ type: 'prepareConnect', server: canonical, authHeader: authOf(password), verified: !!answered });
+  if (action === 'signedOut') return;
+  server = canonical;
+  if (isSameOrigin(canonical)) hostedByServer = true;
+  params.set('server', canonical);
   history.replaceState(null, '', `${location.pathname}?${params}${location.hash}`);
-  if (answered) { try { localStorage.setItem(SERVER_KEY, next); } catch {} }
+  if (answered) { try { localStorage.setItem(SERVER_KEY, canonical); } catch {} }
   else auth.clearFirstReads();
   boot();
 }
 
 async function probeSameOrigin({ fallback = true } = {}) {
+  if (bootPhase.kind === 'signedOut') return false;
   const origin = location.origin;
   if (!origin || origin === 'null') { if (fallback) auth.ask(null, null, 'no server'); return false; }
-  const { result, given, kept, fromSilent, fromCandidate, nextPassword } = await auth.knockWithStoredAuth(origin);
+  const verifyId = ++verifySeq;
+  const controller = new AbortController();
+  if (dispatchBootPhase({ type: 'beginProbe', verifyId, server: origin, controller }) === 'signedOut') return false;
+  const { result, given, kept, fromSilent, nextPassword } = await auth.knockWithStoredAuth(origin, { signal: controller.signal });
+  if (!isActiveVerification(bootPhase, verifyId) || result.answer === 'aborted') return false;
   if (result.answer === 'ok') {
     hostedByServer = true;
     password = nextPassword;
@@ -627,8 +786,7 @@ async function probeSameOrigin({ fallback = true } = {}) {
   if (result.answer === 'password') {
     hostedByServer = true;
     if (given) auth.report('open', origin, given, kept ? 'kept' : 'address');
-    if (fromCandidate && !kept) await revokePendingCandidate(origin, authOf(given));
-    else await revokeRejectedCredential(origin, authOf(given));
+    await revokeRejectedCredential(origin, authOf(given));
     auth.ask(origin, given ? () => auth.refused(origin, given) : () => say('rune.web.connect.needsPassword'), given ? (kept ? 'kept password refused' : 'password in the address refused') : 'needs a password');
     return true;
   }
@@ -636,11 +794,13 @@ async function probeSameOrigin({ fallback = true } = {}) {
   return false;
 }
 
-function canOptimisticBoot(at, { fromUrl, keptSync }) {
-  return !isPlayground && !fromUrl && !!at && !isBlockedHttp(at) && at === remembered()
-    && hasCachedProfileState() && (keptSync !== null || !authHinted(at)) && canWriteOptimisticSkip();
+function canOptimisticBoot(at, { keptSync }) {
+  const key = serverKey(at);
+  return !isPlayground && !!key && !isBlockedHttp(key) && key === serverKey(remembered())
+    && hasCachedProfileState() && (keptSync !== null || !authHinted(key)) && canWriteOptimisticSkip();
 }
 function reloadWithOptimisticFallback(restoreUrl, rejection = null) {
+  if (bootPhase.kind === 'signedOut') return false;
   if (!markOptimisticSkip(rejection)) return false;
   if (restoreUrl) history.replaceState(null, '', restoreUrl);
   location.reload();
@@ -648,56 +808,53 @@ function reloadWithOptimisticFallback(restoreUrl, rejection = null) {
 }
 
 async function open(at, { fromRemembered = false } = {}) {
-  invalidateActiveVerification();
-  const verifyId = verifySeq;
+  if (bootPhase.kind === 'signedOut') return;
+  const canonical = serverKey(at);
+  const verifyId = ++verifySeq;
   const verifyController = new AbortController();
-  activeVerifyController = verifyController;
-  const fromUrl = password?.trim() || null;
-  const keptSync = fromUrl ? null : readKeptSync(at);
-  const optimistic = canOptimisticBoot(at, { fromUrl, keptSync });
+  const keptSync = readKeptSync(canonical);
+  const optimistic = canOptimisticBoot(canonical, { keptSync });
   const optimisticGiven = keptSync;
   const restoreUrl = `${location.pathname}${location.search}${location.hash}`;
-  const knockPromise = auth.knockWithStoredAuth(at, { recoverOnUnreachable: true, signal: verifyController.signal });
   if (optimistic) {
-    serverVerified = false;
-    dispatchBootGate({ type: 'beginOptimistic', verifyId, at, given: optimisticGiven, restoreUrl });
+    if (dispatchBootPhase({ type: 'beginOptimistic', verifyId, at: canonical, given: optimisticGiven, restoreUrl, controller: verifyController }) === 'signedOut') return;
     boot();
+  } else {
+    if (dispatchBootPhase({ type: 'beginProbe', verifyId, server: canonical, controller: verifyController }) === 'signedOut') return;
   }
-  const { result, given, kept, fromSilent, fromCandidate, candidateCode, nextPassword } = await knockPromise;
-  if (activeVerifyController === verifyController) activeVerifyController = null;
-  if (verifyId !== verifySeq || bootGate.kind === 'rejected') return;
-  if (isSameOrigin(at) && (result.answer === 'ok' || result.answer === 'password')) hostedByServer = true;
+  const { result, given, kept, fromSilent, nextPassword } = await auth.knockWithStoredAuth(canonical, { recoverOnUnreachable: true, signal: verifyController.signal });
+  if (!isActiveVerification(bootPhase, verifyId) || result.answer === 'aborted') return;
+  if (isSameOrigin(canonical) && (result.answer === 'ok' || result.answer === 'password')) hostedByServer = true;
   if (result.answer === 'password') {
-    const action = optimistic ? dispatchBootGate({ type: 'reject', verifyId }) : 'abortBoot';
-    if (action === 'ignore') return;
-    if (given) auth.report('open', at, given, kept ? 'kept' : 'address');
-    if (fromCandidate && !fromUrl) await revokePendingCandidate(at, authOf(given));
-    else await revokeRejectedCredential(at, authOf(given));
+    const action = dispatchBootPhase({ type: 'probeRejected', verifyId });
+    if (action === 'ignore' || action === 'signedOut') return;
+    if (given) auth.report('open', canonical, given, kept ? 'kept' : 'address');
+    await revokeRejectedCredential(canonical, authOf(given));
     const why = given ? (kept ? 'kept password refused' : 'password in the address refused') : 'needs a password';
     if (action === 'reloadForAuth') {
-      const rejection = { kind: 'password', at, why, refusedCount: given ? [...given.trim()].length : null };
+      const rejection = { kind: 'password', at: canonical, why, refusedCount: given ? [...given.trim()].length : null };
       if (reloadWithOptimisticFallback(restoreUrl, rejection)) return;
     }
-    auth.ask(at, given ? () => auth.refused(at, given) : () => say('rune.web.connect.needsPassword'), why);
+    auth.ask(canonical, given ? () => auth.refused(canonical, given) : () => say('rune.web.connect.needsPassword'), why);
     return;
   }
   if (result.answer === 'notServer' || result.answer === 'insecure') {
-    const action = optimistic ? dispatchBootGate({ type: 'reject', verifyId }) : 'abortBoot';
-    if (action === 'ignore') return;
-    forgetRememberedServer(at);
+    const action = dispatchBootPhase({ type: 'probeRejected', verifyId });
+    if (action === 'ignore' || action === 'signedOut') return;
+    forgetRememberedServer(canonical);
     if (action === 'reloadForAuth') {
-      const rejection = { kind: result.answer, at, why: result.answer };
+      const rejection = { kind: result.answer, at: canonical, why: result.answer };
       if (reloadWithOptimisticFallback(restoreUrl, rejection)) return;
     }
-    auth.ask(at, () => auth.problem(result.answer), result.answer);
+    auth.ask(canonical, () => auth.problem(result.answer), result.answer);
     return;
   }
-  if (fromRemembered && isRetryableReason(result.answer) && !isSameOrigin(at)) {
-    if (optimistic && bootGate.kind === 'startedOptimistic') {
+  if (fromRemembered && isRetryableReason(result.answer) && !isSameOrigin(canonical)) {
+    if (optimistic && bootPhase.kind === 'optimisticRunning') {
       const origin = location.origin;
       if (origin && origin !== 'null') {
         const probe = await auth.knockWithStoredAuth(origin, { signal: verifyController.signal });
-        if (verifyId !== verifySeq || bootGate.kind === 'rejected') return;
+        if (!isActiveVerification(bootPhase, verifyId) || probe.result.answer === 'aborted') return;
         if (probe.result.answer === 'ok') {
           try { localStorage.setItem(SERVER_KEY, origin); } catch {}
           if (probe.nextPassword) promoteVerifiedToken(origin, probe.nextPassword);
@@ -707,69 +864,57 @@ async function open(at, { fromRemembered = false } = {}) {
         }
         if (probe.result.answer === 'password') {
           if (probe.given) auth.report('open', origin, probe.given, probe.kept ? 'kept' : 'address');
-          if (probe.fromCandidate && !probe.kept) await revokePendingCandidate(origin, authOf(probe.given));
-          else await revokeRejectedCredential(origin, authOf(probe.given));
-          forgetRememberedServer(at);
+          await revokeRejectedCredential(origin, authOf(probe.given));
+          forgetRememberedServer(canonical);
           const why = probe.given ? (probe.kept ? 'kept password refused' : 'password in the address refused') : 'needs a password';
           const rejection = { kind: 'password', at: origin, why, refusedCount: probe.given ? [...probe.given.trim()].length : null };
           if (reloadWithOptimisticFallback(restoreUrl, rejection)) return;
         }
       }
     } else {
-      if (optimistic) dispatchBootGate({ type: 'reject', verifyId });
+      if (optimistic) dispatchBootPhase({ type: 'probeRejected', verifyId });
       if (await probeSameOrigin({ fallback: false })) return;
-      if (verifyId !== verifySeq || (bootGate.kind === 'rejected' && bootGate.source === 'runtime')) return;
+      if (bootPhase.kind === 'signedOut' || (bootPhase.kind === 'rejected' && bootPhase.source === 'runtime')) return;
       if (optimistic) {
         password = nextPassword;
-        if (password && fromCandidate) storePendingCandidate(at, password, candidateCode);
         signIn = 'none';
-        connect(at, false);
+        connect(canonical, false);
         return;
       }
     }
   }
   const verified = result.answer === 'ok';
   if (optimistic) {
-    if (verifyId !== verifySeq || bootGate.kind === 'rejected') return;
+    if (!isActiveVerification(bootPhase, verifyId)) return;
     const authChanged = authOf(nextPassword) !== authOf(optimisticGiven);
-    if (authChanged && bootGate.kind === 'startedOptimistic') {
-      if (kept && !nextPassword) await revokeRejectedCredential(at, authOf(kept));
-      if (nextPassword) {
-        if (verified) promoteVerifiedToken(at, nextPassword);
-        else if (fromCandidate) storePendingCandidate(at, nextPassword, candidateCode);
-      }
+    if (authChanged && bootPhase.kind === 'optimisticRunning') {
+      if (kept && !nextPassword) await revokeRejectedCredential(canonical, authOf(kept));
+      if (nextPassword && verified) promoteVerifiedToken(canonical, nextPassword);
       if (reloadWithOptimisticFallback(restoreUrl)) return;
     }
     password = nextPassword;
-    if (password) {
-      if (verified) promoteVerifiedToken(at, password);
-      else if (fromCandidate) storePendingCandidate(at, password, candidateCode);
-    }
-    signIn = verified ? signInKind(at, password, { fromSilent }) : 'none';
+    if (password && verified) promoteVerifiedToken(canonical, password);
+    signIn = verified ? signInKind(canonical, password, { fromSilent }) : 'none';
     if (verified) {
-      serverVerified = true;
-      try { localStorage.setItem(SERVER_KEY, at); } catch {}
-      if (authChanged) { try { auth.startFirstReads(at, nextPassword); } catch {} }
+      try { localStorage.setItem(SERVER_KEY, canonical); } catch {}
+      if (authChanged) { try { auth.startFirstReads(canonical, nextPassword); } catch {} }
     }
-    if (bootGate.kind === 'pending') {
-      server = at;
-      params.set('server', at);
+    if (bootPhase.kind === 'optimisticPending') {
+      server = canonical;
+      params.set('server', canonical);
       history.replaceState(null, '', `${location.pathname}?${params}${location.hash}`);
     }
     if (verified) {
-      dispatchBootGate({ type: 'verifyOk', verifyId, server: normalizeBase(at), authHeader: authOf(nextPassword) });
+      dispatchBootPhase({ type: 'verifyOk', verifyId, server: canonical, authHeader: authOf(nextPassword) });
     } else {
-      dispatchBootGate({ type: 'verifyUnreachable', verifyId, given: nextPassword });
+      dispatchBootPhase({ type: 'verifyUnreachable', verifyId, given: nextPassword });
     }
     return;
   }
   password = nextPassword;
-  if (password) {
-    if (verified) promoteVerifiedToken(at, password);
-    else if (fromCandidate) storePendingCandidate(at, password, candidateCode);
-  }
-  signIn = verified ? signInKind(at, password, { fromSilent }) : 'none';
-  connect(at, verified);
+  if (password && verified) promoteVerifiedToken(canonical, password);
+  signIn = verified ? signInKind(canonical, password, { fromSilent }) : 'none';
+  connect(canonical, verified);
 }
 
 function showOptimisticRejection(rejection) {
@@ -808,12 +953,17 @@ if (!needsSlash) {
     auth.redeemHashPair(resolveExplicitTarget(), pairCode);
   } else if (hasUrlCredential) {
     const tokenTarget = resolveExplicitTarget();
+    const urlToken = password;
+    password = null;
     if (!tokenTarget) {
-      password = null;
       auth.ask(null, queryServer ? () => auth.problem('notServer') : null, 'credential link missing server');
+    } else if (urlToken) {
+      auth.verifyUrlCandidate(tokenTarget, urlToken);
     } else {
       open(tokenTarget, { fromRemembered: false });
     }
+  } else if (auth.resumePendingCandidate(queryServer)) {
+    // Resumed an outstanding unverified pairing or URL candidate through `stepConnect`.
   } else if (optimisticRejection) {
     showOptimisticRejection(optimisticRejection);
   } else if (queryServer) {

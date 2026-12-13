@@ -66,7 +66,13 @@ export const authOf = pw => pw?.trim() ? basic(pw) : '';
 export const isBlockedHttp = base => location.protocol === 'https:' && /^http:\/\//i.test(base) && !loopback(parseUrl(base)?.hostname ?? '');
 export const hostOf = at => (at ?? '').trim().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
 export const normalizeBase = at => (at ?? '').trim().replace(/\/+$/, '');
-export const authOriginKey = at => originOf(at) || normalizeBase(at);
+// Canonical server key including normalized path so distinct mounts on the same host (e.g. /one
+// and /two) never collide in sessionStorage, localStorage, or auth hints.
+export const serverKey = at => normalizeServerBase(at) ?? normalizeBase(at);
+export function isRootServerKey(key) {
+  const parsed = parseUrl(key);
+  return !!parsed && (parsed.pathname === '' || parsed.pathname === '/');
+}
 export const tidy = pw => pw.replace(/\u2014/g, '--').replace(/[\u2010-\u2013\u2212]/g, '-').replace(/[\s\u00A0\u200B-\u200D\u2060\uFEFF]/g, '').replace(/^["'\u2018\u2019\u201C\u201D`]+|["'\u2018\u2019\u201C\u201D`]+$/g, '');
 
 export function normalizeServerBase(raw) {
@@ -159,29 +165,37 @@ export function parsePairingInput(raw) {
 
 const isBusyState = state => (
   state.kind === 'redeeming'
-  || state.kind === 'verifyingPair'
+  || state.kind === 'verifyingCandidate'
   || state.kind === 'verifyingPassword'
   || state.kind === 'connected'
+  || state.kind === 'signedOut'
 );
 
-// Unified explicit connect/pairing state machine shared by `#pair=<code>` boot links and `#connect`
-// form submissions (both pairing links/QR JSON and manual server URL + password entry).
-// States: `idle | redeeming | verifyingPair | verifyingPassword | retryablePair | connected`.
+// Unified explicit connect/candidate state machine shared by `#pair=<code>` links, explicit URL
+// credentials (`#token=`/`?password=`/`?auth_token=`), reload resumption of outstanding pending
+// candidates, and `#connect` form submissions.
+// States: `idle | redeeming | verifyingCandidate | verifyingPassword | retryableCandidate | connected | signedOut`.
 // Guarantees at most one active attempt at a time and zero side effects inside the transition.
 export function stepConnect(state, event) {
+  if (state.kind === 'signedOut') return { state, effects: [] };
   switch (event.type) {
+    case 'signOut':
+      return { state: { kind: 'signedOut' }, effects: [{ type: 'clearFirstReads' }] };
     case 'submitLink': {
       if (isBusyState(state)) return { state, effects: [] };
-      if (state.kind === 'retryablePair' && event.link.code === state.code) {
+      if (state.kind === 'retryableCandidate' && state.candidateKind === 'pair' && event.link.code === state.code) {
         return {
-          state: { kind: 'verifyingPair', reqId: event.reqId, source: event.source, server: state.server, token: state.token, code: state.code },
-          effects: [{ type: 'verifyPair', reqId: event.reqId, server: state.server, token: state.token }],
+          state: { kind: 'verifyingCandidate', reqId: event.reqId, source: event.source, server: state.server, token: state.token, code: state.code, candidateKind: 'pair' },
+          effects: [{ type: 'verifyCandidate', reqId: event.reqId, server: state.server, token: state.token, candidateKind: 'pair' }],
         };
       }
       if (event.cachedCandidate?.server && event.cachedCandidate?.token) {
         return {
-          state: { kind: 'verifyingPair', reqId: event.reqId, source: event.source, server: event.cachedCandidate.server, token: event.cachedCandidate.token, code: event.link.code },
-          effects: [{ type: 'verifyPair', reqId: event.reqId, server: event.cachedCandidate.server, token: event.cachedCandidate.token }],
+          state: { kind: 'verifyingCandidate', reqId: event.reqId, source: event.source, server: event.cachedCandidate.server, token: event.cachedCandidate.token, code: event.link.code, candidateKind: 'pair' },
+          effects: [
+            { type: 'storeCandidate', server: event.cachedCandidate.server, token: event.cachedCandidate.token, code: event.link.code, candidateKind: 'pair' },
+            { type: 'verifyCandidate', reqId: event.reqId, server: event.cachedCandidate.server, token: event.cachedCandidate.token, candidateKind: 'pair' },
+          ],
         };
       }
       const targetBase = event.link.urls[0] ?? '';
@@ -190,17 +204,40 @@ export function stepConnect(state, event) {
         effects: [{ type: 'redeem', reqId: event.reqId, link: event.link }],
       };
     }
+    case 'submitUrlCandidate': {
+      if (isBusyState(state)) return { state, effects: [] };
+      // Persist the explicit URL candidate before probing so non-auth failures (redirect, HTML
+      // maintenance page, malformed JSON, 503, timeout) remain retryable even after URL stripping.
+      return {
+        state: { kind: 'verifyingCandidate', reqId: event.reqId, source: 'url', server: event.server, token: event.token, code: null, candidateKind: 'url' },
+        effects: [
+          { type: 'storeCandidate', server: event.server, token: event.token, code: null, candidateKind: 'url' },
+          { type: 'verifyCandidate', reqId: event.reqId, server: event.server, token: event.token, candidateKind: 'url' },
+        ],
+      };
+    }
+    case 'resumeCandidate': {
+      if (isBusyState(state) || !event.server || !event.token) return { state, effects: [] };
+      const candidateKind = event.candidateKind === 'url' ? 'url' : 'pair';
+      return {
+        state: { kind: 'verifyingCandidate', reqId: event.reqId, source: 'reload', server: event.server, token: event.token, code: event.code ?? null, candidateKind },
+        effects: [
+          { type: 'verifyCandidate', reqId: event.reqId, server: event.server, token: event.token, candidateKind },
+        ],
+      };
+    }
     case 'retryVerify': {
-      if (state.kind === 'retryablePair') {
+      if (state.kind === 'retryableCandidate') {
         return {
-          state: { kind: 'verifyingPair', reqId: event.reqId, source: event.source, server: state.server, token: state.token, code: state.code },
-          effects: [{ type: 'verifyPair', reqId: event.reqId, server: state.server, token: state.token }],
+          state: { kind: 'verifyingCandidate', reqId: event.reqId, source: event.source, server: state.server, token: state.token, code: state.code, candidateKind: state.candidateKind },
+          effects: [{ type: 'verifyCandidate', reqId: event.reqId, server: state.server, token: state.token, candidateKind: state.candidateKind }],
         };
       }
       if (state.kind === 'idle' && event.server && event.token) {
+        const candidateKind = event.candidateKind === 'url' ? 'url' : 'pair';
         return {
-          state: { kind: 'verifyingPair', reqId: event.reqId, source: event.source, server: event.server, token: event.token, code: event.code ?? null },
-          effects: [{ type: 'verifyPair', reqId: event.reqId, server: event.server, token: event.token }],
+          state: { kind: 'verifyingCandidate', reqId: event.reqId, source: event.source, server: event.server, token: event.token, code: event.code ?? null, candidateKind },
+          effects: [{ type: 'verifyCandidate', reqId: event.reqId, server: event.server, token: event.token, candidateKind }],
         };
       }
       return { state, effects: [] };
@@ -216,10 +253,10 @@ export function stepConnect(state, event) {
       if (state.kind !== 'redeeming' || state.reqId !== event.reqId) return { state, effects: [] };
       // Keep the unverified candidate separate from the verified session slot until /api/info succeeds.
       return {
-        state: { kind: 'verifyingPair', reqId: event.reqId, source: state.source, server: event.server, token: event.token, code: state.link.code },
+        state: { kind: 'verifyingCandidate', reqId: event.reqId, source: state.source, server: event.server, token: event.token, code: state.link.code, candidateKind: 'pair' },
         effects: [
-          { type: 'storeCandidate', server: event.server, token: event.token, code: state.link.code },
-          { type: 'verifyPair', reqId: event.reqId, server: event.server, token: event.token },
+          { type: 'storeCandidate', server: event.server, token: event.token, code: state.link.code, candidateKind: 'pair' },
+          { type: 'verifyCandidate', reqId: event.reqId, server: event.server, token: event.token, candidateKind: 'pair' },
         ],
       };
     }
@@ -231,36 +268,39 @@ export function stepConnect(state, event) {
         effects: [{ type: 'showError', source: state.source, server: state.targetBase, reason: event.reason, isPairing: true }],
       };
     }
-    case 'pairVerifySucceeded': {
-      if (state.kind !== 'verifyingPair' || state.reqId !== event.reqId) return { state, effects: [] };
-      return {
-        state: { kind: 'connected', server: state.server, token: state.token },
-        effects: [
-          { type: 'promoteToken', server: state.server, token: state.token },
-          { type: 'connect', server: state.server, token: state.token },
-        ],
-      };
+    case 'candidateVerifySucceeded': {
+      if (state.kind !== 'verifyingCandidate' || state.reqId !== event.reqId) return { state, effects: [] };
+      const finalToken = event.token ?? state.token;
+      const effects = [];
+      if (authOf(finalToken) !== authOf(state.token)) effects.push({ type: 'clearFirstReads' });
+      effects.push({ type: 'promoteToken', server: state.server, token: finalToken, candidateAuth: authOf(state.token) });
+      effects.push({ type: 'connect', server: state.server, token: finalToken });
+      return { state: { kind: 'connected', server: state.server, token: finalToken }, effects };
     }
-    case 'pairVerifyFailed': {
-      if (state.kind !== 'verifyingPair' || state.reqId !== event.reqId) return { state, effects: [] };
-      // Revoke a redeemed candidate ONLY on definitive credential refusal (401/403). For non-auth
-      // failures (transient 408/429/5xx, network timeout, temporary redirect, HTML maintenance
-      // page, malformed 200), keep the redeemed candidate bound to its server for retry.
+    case 'candidateVerifyFailed': {
+      if (state.kind !== 'verifyingCandidate' || state.reqId !== event.reqId) return { state, effects: [] };
+      if (event.reason === 'aborted') {
+        return { state: { kind: 'idle' }, effects: [{ type: 'clearFirstReads' }] };
+      }
+      // Revoke an unverified candidate ONLY on definitive credential refusal (401/403). For
+      // non-auth failures (transient 408/429/5xx, network timeout, temporary redirect, HTML
+      // maintenance page, malformed 200), keep the candidate bound to its server for retry.
       if (event.reason === 'password') {
-        return {
-          state: { kind: 'idle' },
-          effects: [
-            { type: 'clearFirstReads' },
-            { type: 'revokeCandidate', server: state.server, rejectedAuth: authOf(state.token) },
-            { type: 'showError', source: state.source, server: state.server, reason: event.reason, token: state.token, isPairing: true },
-          ],
-        };
+        const effects = [{ type: 'clearFirstReads' }];
+        if (state.candidateKind === 'url') {
+          effects.push({ type: 'revokeRejectedToken', server: state.server, rejectedAuth: authOf(state.token) });
+          effects.push({ type: 'reportRefused', server: state.server, typed: state.token, stageName: 'open', diagSource: 'address' });
+        } else {
+          effects.push({ type: 'revokeCandidate', server: state.server, rejectedAuth: authOf(state.token) });
+        }
+        effects.push({ type: 'showError', source: state.source, server: state.server, reason: event.reason, token: state.token, isPairing: state.candidateKind === 'pair' });
+        return { state: { kind: 'idle' }, effects };
       }
       return {
-        state: { kind: 'retryablePair', source: state.source, server: state.server, token: state.token, code: state.code, reason: event.reason },
+        state: { kind: 'retryableCandidate', source: state.source, server: state.server, token: state.token, code: state.code, candidateKind: state.candidateKind, reason: event.reason },
         effects: [
           { type: 'clearFirstReads' },
-          { type: 'showError', source: state.source, server: state.server, reason: event.reason, keepToken: true, isPairing: true },
+          { type: 'showError', source: state.source, server: state.server, reason: event.reason, keepToken: true, isPairing: state.candidateKind === 'pair' },
         ],
       };
     }
@@ -270,16 +310,20 @@ export function stepConnect(state, event) {
       if (authOf(event.token) !== authOf(state.typed)) effects.push({ type: 'clearFirstReads' });
       if (event.token) effects.push({ type: 'promoteToken', server: state.server, token: event.token });
       else effects.push({ type: 'setAuthHint', server: state.server, required: false });
+      effects.push({ type: 'clearActiveCandidate', server: state.server });
       effects.push({ type: 'connect', server: state.server, token: event.token });
       return { state: { kind: 'connected', server: state.server, token: event.token }, effects };
     }
     case 'passwordVerifyFailed': {
       if (state.kind !== 'verifyingPassword' || state.reqId !== event.reqId) return { state, effects: [] };
+      if (event.reason === 'aborted') {
+        return { state: { kind: 'idle' }, effects: [{ type: 'clearFirstReads' }] };
+      }
       const effects = [{ type: 'clearFirstReads' }];
       if (event.reason === 'password') {
         effects.push({ type: 'setAuthHint', server: state.server, required: true });
         effects.push({ type: 'revokeRejectedToken', server: state.server, rejectedAuth: authOf(state.typed) });
-        if (state.typed) effects.push({ type: 'reportRefused', server: state.server, typed: state.typed });
+        if (state.typed) effects.push({ type: 'reportRefused', server: state.server, typed: state.typed, stageName: 'form', diagSource: 'form' });
       }
       effects.push({ type: 'showError', source: 'form', server: state.server, reason: event.reason, token: state.typed, isPairing: false });
       return { state: { kind: 'idle' }, effects };

@@ -4,17 +4,19 @@
 
 import {
   authOf,
-  authOriginKey,
   hostOf,
   isBlockedHttp,
   isRetryableHttpStatus,
   isRetryableReason,
+  isRootServerKey,
   isSameOrigin,
   normalizeBase,
+  originOf,
   parsePairingInput,
   parseUrl,
   readBoundedBody,
   redeemPairingLink,
+  serverKey,
   stepConnect,
   tidy,
 } from './boot-pairing.js';
@@ -28,6 +30,8 @@ export const DECLINED_KEY = 'opencode-rune.signin-declined';
 const AUTH_HINT_KEY = 'opencode-rune.auth-origins';
 const MAX_AUTH_HINTS = 32;
 const KNOCK_TIMEOUT_MS = 4000;
+const AUTH_DIAG_TIMEOUT_MS = 500;
+const AUTH_DIAG_MAX_BYTES = 8192;
 const folder = typeof location !== 'undefined' ? location.pathname.replace(/[^/]*$/, '') : '/';
 const credentials = typeof window !== 'undefined' && 'PasswordCredential' in window && !!navigator.credentials;
 
@@ -47,13 +51,13 @@ export function writeSessionTokens(map) {
   } catch {}
 }
 export function readSessionToken(at) {
-  const key = authOriginKey(at);
+  const key = serverKey(at);
   if (!key) return null;
   const tok = readSessionTokens()[key];
   return typeof tok === 'string' && tok.trim() ? tok.trim() : null;
 }
 export function storeSessionToken(at, tok) {
-  const key = authOriginKey(at);
+  const key = serverKey(at);
   if (!key) return;
   const value = tok?.trim() || '';
   const map = readSessionTokens();
@@ -63,63 +67,95 @@ export function storeSessionToken(at, tok) {
 }
 export function clearSessionToken(at) { storeSessionToken(at, null); }
 
-// Unverified candidate credentials (redeemed pairing tokens or unverified URL credentials) live in
-// a separate `sessionStorage` slot keyed by normalized server base URL so they never clobber an
+// Unverified candidate credentials (redeemed pairing tokens or explicit URL credentials) live in
+// a separate `sessionStorage` slot keyed by canonical server base URL so they never clobber an
 // already-verified session token and are promoted only after `/api/info` succeeds.
-export function readPendingCandidates() {
+export function readPendingStore() {
   try {
     const parsed = JSON.parse(sessionStorage.getItem(PENDING_TOKEN_KEY) ?? 'null');
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
-  } catch { return {}; }
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const byServer = parsed.byServer && typeof parsed.byServer === 'object' && !Array.isArray(parsed.byServer) ? parsed.byServer : {};
+      const active = typeof parsed.active === 'string' && parsed.active.trim() ? serverKey(parsed.active) : null;
+      return { active, byServer };
+    }
+  } catch {}
+  return { active: null, byServer: {} };
 }
-export function writePendingCandidates(map) {
+export function writePendingStore(store) {
   try {
-    if (Object.keys(map).length) sessionStorage.setItem(PENDING_TOKEN_KEY, JSON.stringify(map));
+    const byServer = store?.byServer && typeof store.byServer === 'object' ? store.byServer : {};
+    const keys = Object.keys(byServer);
+    const active = store?.active && byServer[store.active] ? store.active : null;
+    if (keys.length) sessionStorage.setItem(PENDING_TOKEN_KEY, JSON.stringify({ active, byServer }));
     else sessionStorage.removeItem(PENDING_TOKEN_KEY);
   } catch {}
 }
-export function readPendingCandidate(at) {
-  const key = normalizeBase(at);
-  if (!key) return null;
-  const entry = readPendingCandidates()[key];
+function normalizeCandidateEntry(key, entry) {
   if (!entry || typeof entry !== 'object') return null;
   const token = typeof entry.token === 'string' && entry.token.trim() ? entry.token.trim() : null;
   if (!token) return null;
   const code = typeof entry.code === 'string' && entry.code.trim() ? entry.code.trim() : null;
-  return { server: key, token, code };
+  const candidateKind = entry.candidateKind === 'url' ? 'url' : 'pair';
+  return { server: key, token, code, candidateKind };
+}
+export function readPendingCandidate(at) {
+  const key = serverKey(at);
+  if (!key) return null;
+  return normalizeCandidateEntry(key, readPendingStore().byServer[key]);
+}
+export function readActivePendingCandidate(preferredServer = null) {
+  const store = readPendingStore();
+  if (preferredServer) {
+    const key = serverKey(preferredServer);
+    if (!key) return null;
+    return normalizeCandidateEntry(key, store.byServer[key]);
+  }
+  if (!store.active) return null;
+  return normalizeCandidateEntry(store.active, store.byServer[store.active]);
 }
 export function findPendingCandidateByCode(urls, code) {
   const cleanCode = typeof code === 'string' ? code.trim() : '';
   if (!cleanCode || !Array.isArray(urls)) return null;
-  const map = readPendingCandidates();
+  const { byServer } = readPendingStore();
   for (const url of urls) {
-    const key = normalizeBase(url);
-    const entry = key ? map[key] : null;
-    const token = typeof entry?.token === 'string' ? entry.token.trim() : '';
-    const storedCode = typeof entry?.code === 'string' ? entry.code.trim() : '';
-    if (token && storedCode === cleanCode) return { server: key, token, code: storedCode };
+    const key = serverKey(url);
+    const entry = key ? normalizeCandidateEntry(key, byServer[key]) : null;
+    if (entry && entry.code === cleanCode) return entry;
   }
   return null;
 }
-export function storePendingCandidate(at, tok, code = null) {
-  const key = normalizeBase(at);
+export function storePendingCandidate(at, tok, code = null, candidateKind = 'pair') {
+  const key = serverKey(at);
   if (!key) return;
   const value = tok?.trim() || '';
-  const map = readPendingCandidates();
-  if (value) map[key] = { token: value, code: code?.trim() || null };
-  else delete map[key];
-  writePendingCandidates(map);
+  const store = readPendingStore();
+  if (value) {
+    store.byServer[key] = { token: value, code: code?.trim() || null, candidateKind: candidateKind === 'url' ? 'url' : 'pair' };
+    store.active = key;
+  } else {
+    delete store.byServer[key];
+    if (store.active === key) store.active = null;
+  }
+  writePendingStore(store);
+}
+export function clearActivePendingTarget(at = null) {
+  const store = readPendingStore();
+  if (!store.active) return;
+  if (!at || store.active === serverKey(at)) {
+    store.active = null;
+    writePendingStore(store);
+  }
 }
 export function clearPendingCandidate(at, expectedAuth = null) {
-  const key = normalizeBase(at);
+  const key = serverKey(at);
   if (!key) return false;
-  const map = readPendingCandidates();
-  const entry = map[key];
-  if (!entry || typeof entry !== 'object') return false;
-  const token = typeof entry.token === 'string' ? entry.token.trim() : '';
-  if (expectedAuth !== null && (!token || authOf(token) !== expectedAuth)) return false;
-  delete map[key];
-  writePendingCandidates(map);
+  const store = readPendingStore();
+  const entry = normalizeCandidateEntry(key, store.byServer[key]);
+  if (!entry) return false;
+  if (expectedAuth !== null && authOf(entry.token) !== expectedAuth) return false;
+  delete store.byServer[key];
+  if (store.active === key) store.active = null;
+  writePendingStore(store);
   return true;
 }
 export function revokePendingCandidate(at, rejectedAuth) {
@@ -128,12 +164,13 @@ export function revokePendingCandidate(at, rejectedAuth) {
   clearLegacyCookies();
   return removed;
 }
-export function promoteVerifiedToken(at, tok) {
+export function promoteVerifiedToken(at, tok, candidateAuth = null) {
   const value = tok?.trim() || '';
   if (!value) return;
   storeSessionToken(at, value);
   setAuthHint(at, true);
-  clearPendingCandidate(at, authOf(value));
+  clearPendingCandidate(at, candidateAuth ?? authOf(value));
+  clearActivePendingTarget(at);
 }
 
 export function clearLegacyCookies() {
@@ -160,12 +197,12 @@ function writeHintList(getStore, list) {
   } catch {}
 }
 export function authHinted(at) {
-  const key = authOriginKey(at);
+  const key = serverKey(at);
   if (!key) return false;
   return readHintList(() => sessionStorage).includes(key) || readHintList(() => localStorage).includes(key);
 }
 export function setAuthHint(at, required) {
-  const key = authOriginKey(at);
+  const key = serverKey(at);
   if (!key) return;
   for (const getStore of [() => sessionStorage, () => localStorage]) {
     const list = readHintList(getStore).filter(v => v !== key);
@@ -174,20 +211,40 @@ export function setAuthHint(at, required) {
   }
 }
 
+// Restrict legacy origin-only fallback strictly to a root server so mounted paths (/one, /two)
+// never read or revoke each other's or the root server's credentials.
+function localSignInKeys(at) {
+  const key = serverKey(at);
+  const raw = typeof at === 'string' ? at.trim() : '';
+  const trimmed = normalizeBase(at);
+  const keys = new Set([key, raw, trimmed].filter(Boolean));
+  if (key && isRootServerKey(key)) {
+    const origin = originOf(at);
+    if (origin) {
+      keys.add(origin);
+      keys.add(`${origin}/`);
+    }
+  }
+  return [...keys];
+}
 export function readLocalKept(at) {
   const page = readJson(SIGNIN_KEY, {});
-  const trimmed = normalizeBase(at);
-  const origin = authOriginKey(at);
-  return (page[at] ?? (trimmed ? page[trimmed] : null) ?? (origin ? page[origin] : null) ?? null)?.trim() || null;
+  for (const key of localSignInKeys(at)) {
+    const value = typeof page[key] === 'string' ? page[key].trim() : '';
+    if (value) return value;
+  }
+  return null;
 }
 function removeAllLocalKept(at) {
   const page = readJson(SIGNIN_KEY, {});
-  const trimmed = normalizeBase(at);
-  const origin = authOriginKey(at);
-  delete page[at];
-  if (trimmed) delete page[trimmed];
-  if (origin) delete page[origin];
-  writeJson(SIGNIN_KEY, page);
+  let changed = false;
+  for (const key of localSignInKeys(at)) {
+    if (Object.prototype.hasOwnProperty.call(page, key)) {
+      delete page[key];
+      changed = true;
+    }
+  }
+  if (changed) writeJson(SIGNIN_KEY, page);
 }
 export function readKeptSync(at) { return readSessionToken(at) ?? readLocalKept(at); }
 export const signInKind = (at, tok, { fromSilent = false } = {}) => (!tok ? 'none' : (fromSilent || readLocalKept(at) === tok) ? 'kept' : 'offer');
@@ -196,15 +253,23 @@ export async function keptPassword(at, { allowSilent = false } = {}) {
   const kept = readKeptSync(at);
   if (kept) return { pw: kept, fromSilent: false };
   if (!credentials || (!allowSilent && !authHinted(at))) return { pw: null, fromSilent: false };
+  const key = serverKey(at);
   const found = await navigator.credentials.get({ password: true, mediation: 'silent' }).catch(() => null);
-  const pw = found?.id === 'opencode' && found.name === at ? (found.password?.trim() || null) : null;
+  const pw = found?.id === 'opencode' && serverKey(found.name) === key ? (found.password?.trim() || null) : null;
   return { pw, fromSilent: !!pw };
 }
 export async function keep(at, pw) {
-  writeJson(SIGNIN_KEY, { ...readJson(SIGNIN_KEY, {}), [at]: pw });
-  storeSessionToken(at, pw);
-  setAuthHint(at, true);
-  if (credentials) await navigator.credentials.store(new PasswordCredential({ id: 'opencode', password: pw, name: at })).catch(() => {});
+  const key = serverKey(at);
+  if (!key) return;
+  const page = readJson(SIGNIN_KEY, {});
+  for (const k of localSignInKeys(at)) {
+    if (k !== key) delete page[k];
+  }
+  page[key] = pw;
+  writeJson(SIGNIN_KEY, page);
+  storeSessionToken(key, pw);
+  setAuthHint(key, true);
+  if (credentials) await navigator.credentials.store(new PasswordCredential({ id: 'opencode', password: pw, name: key })).catch(() => {});
 }
 // Compare-before-delete: removes ONLY `sessionStorage` and `localStorage` entries for `at` whose
 // Basic Authorization header matches `rejectedAuth` (and always expires legacy cookies). Never
@@ -222,10 +287,8 @@ export async function revokeRejectedCredential(at, rejectedAuth) {
       removedAny = true;
     }
     const page = readJson(SIGNIN_KEY, {});
-    const trimmed = normalizeBase(at);
-    const origin = authOriginKey(at);
     let localChanged = false;
-    for (const key of new Set([at, trimmed, origin].filter(Boolean))) {
+    for (const key of localSignInKeys(at)) {
       const stored = typeof page[key] === 'string' ? page[key].trim() : '';
       if (stored && authOf(stored) === expected) {
         delete page[key];
@@ -253,17 +316,21 @@ export async function forget(at) {
 }
 export const remembered = () => { try { return localStorage.getItem(SERVER_KEY); } catch { return null; } };
 export function forgetRememberedServer(at) {
-  try { if (localStorage.getItem(SERVER_KEY) === at) localStorage.removeItem(SERVER_KEY); } catch {}
+  try {
+    const saved = localStorage.getItem(SERVER_KEY);
+    if (saved && serverKey(saved) === serverKey(at)) localStorage.removeItem(SERVER_KEY);
+  } catch {}
   clearLegacyCookies();
 }
 
-export function createAuthRuntime({ params, say, messagesReady, setStatus, stage, postDiag, getServer, getPassword, setHostedByServer, isHostedByServer, onConnect, onAuthRejected }) {
+export function createAuthRuntime({ params, say, messagesReady, setStatus, stage, postDiag, getServer, getPassword, setHostedByServer, isHostedByServer, onConnect, onAuthRejected, onSignOut }) {
   let firstReads = { kind: 'idle' };
   let lastKnockInfo = null;
   let lastKnock = null;
   let activeSession = null;
   let connectState = { kind: 'idle' };
   let connectSeq = 0;
+  let connectAbort = null;
   let activeForm = null;
 
   function stashKnockInfo(map, base, auth) {
@@ -283,7 +350,7 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
     lastKnockInfo = null;
   }
   function startFirstReads(targetServer = getServer() ?? params.get('server'), targetPassword = getPassword()) {
-    const base = normalizeBase(targetServer);
+    const base = serverKey(targetServer);
     if (!base || isBlockedHttp(base)) return;
     const auth = authOf(targetPassword);
     if (firstReads.kind === 'active' && firstReads.base === base && firstReads.auth === auth && window.opencodeStarted === firstReads.map) {
@@ -335,11 +402,11 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
   const pairForbiddenMessage = srv => `Pairing was denied by ${hostOf(srv) || 'the server'} (HTTP 403). Check server access policy or enter the server password.`;
 
   async function knock(srv, pw, signal = null) {
-    const base = normalizeBase(srv);
+    const base = serverKey(srv);
     lastKnock = { status: 0, challenge: false, bodyTag: '' };
     lastKnockInfo = null;
     if (isBlockedHttp(base)) return 'insecure';
-    if (signal?.aborted) return 'unreachable';
+    if (signal?.aborted) return 'aborted';
     const controller = new AbortController();
     const onAbort = () => controller.abort();
     if (signal) signal.addEventListener('abort', onAbort, { once: true });
@@ -354,15 +421,66 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
         redirect: 'manual',
         signal: controller.signal,
       });
+      if (signal?.aborted) {
+        response.body?.cancel().catch(() => {});
+        return 'aborted';
+      }
       if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
         lastKnock = { status: response.status || 302, challenge: false, bodyTag: 'redirect' };
         return 'notServer';
       }
       lastKnock = { status: response.status, challenge: response.headers.has('www-authenticate'), bodyTag: '' };
       if (response.status === 401 || response.status === 403) {
-        try { const body = await response.json(); lastKnock.bodyTag = String(body?._tag ?? ''); }
-        catch (err) { if (controller.signal.aborted || err?.name === 'AbortError') throw err; lastKnock.bodyTag = 'not-json'; }
-        return 'password';
+        // The 401/403 status header is authoritative: bound optional diagnostic body parsing and
+        // cancel the locked reader (plus fetch controller) on timeout so a stalled error body never
+        // hangs or converts a definitive refusal into 'unreachable'.
+        clearTimeout(timer);
+        let reader = null;
+        let diagTimedOut = false;
+        const cancelDiag = () => {
+          reader?.cancel().catch(() => {});
+          controller.abort();
+        };
+        const diagTimer = setTimeout(() => { diagTimedOut = true; cancelDiag(); }, AUTH_DIAG_TIMEOUT_MS);
+        const onSignalAbort = () => cancelDiag();
+        if (signal) signal.addEventListener('abort', onSignalAbort, { once: true });
+        try {
+          if (response.body) {
+            reader = response.body.getReader();
+            const chunks = [];
+            let size = 0;
+            while (size < AUTH_DIAG_MAX_BYTES) {
+              const { done, value } = await reader.read();
+              if (done || diagTimedOut || signal?.aborted) break;
+              const n = Math.min(AUTH_DIAG_MAX_BYTES - size, value.length);
+              chunks.push(n === value.length ? value : value.slice(0, n));
+              size += n;
+            }
+            if (size >= AUTH_DIAG_MAX_BYTES || diagTimedOut || signal?.aborted) {
+              await reader.cancel().catch(() => {});
+            }
+            if (!diagTimedOut && !signal?.aborted) {
+              const buf = new Uint8Array(size);
+              let pos = 0;
+              for (const chunk of chunks) { buf.set(chunk, pos); pos += chunk.length; }
+              const body = JSON.parse(new TextDecoder().decode(buf));
+              lastKnock.bodyTag = String(body?._tag ?? '');
+            } else {
+              lastKnock.bodyTag = signal?.aborted ? 'aborted' : 'timeout';
+            }
+          } else {
+            lastKnock.bodyTag = 'empty';
+          }
+        } catch {
+          lastKnock.bodyTag = signal?.aborted ? 'aborted' : diagTimedOut ? 'timeout' : 'not-json';
+        } finally {
+          clearTimeout(diagTimer);
+          if (signal) signal.removeEventListener('abort', onSignalAbort);
+          if (reader) {
+            try { reader.releaseLock(); } catch {}
+          }
+        }
+        return signal?.aborted ? 'aborted' : 'password';
       }
       if (isRetryableHttpStatus(response.status)) return 'retryable';
       if (!response.ok) return 'notServer';
@@ -381,7 +499,7 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
       }
       return 'ok';
     } catch {
-      return 'unreachable';
+      return signal?.aborted ? 'aborted' : 'unreachable';
     } finally {
       clearTimeout(timer);
       if (signal) signal.removeEventListener('abort', onAbort);
@@ -395,28 +513,28 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
     const cleaned = tidy(pw);
     if (cleaned && cleaned !== pw.trim()) {
       const seen = lastKnock;
-      if (await knock(srv, cleaned, signal) === 'ok') return { answer: 'ok', pw: cleaned };
+      const retry = await knock(srv, cleaned, signal);
+      if (retry === 'aborted') return { answer: 'aborted', pw };
+      if (retry === 'ok') return { answer: 'ok', pw: cleaned };
       lastKnock = seen;
     }
     return { answer: first, pw };
   }
 
+  // Reads ONLY verified stored credentials (sessionStorage, localStorage, or silent PasswordCredential).
+  // Unverified pairing and explicit URL candidates are handled exclusively through `stepConnect`.
   async function knockWithStoredAuth(at, { recoverOnUnreachable = false, signal = null } = {}) {
-    const fromUrl = getPassword()?.trim() || null;
-    const triedSilent = !fromUrl && credentials && authHinted(at);
-    const stored = fromUrl ? { pw: null, fromSilent: false } : await keptPassword(at);
-    const pending = !fromUrl && !stored.pw ? readPendingCandidate(at) : null;
+    const triedSilent = credentials && authHinted(at);
+    const stored = await keptPassword(at);
     let kept = stored.pw;
     let fromSilent = stored.fromSilent;
-    let fromCandidate = !!fromUrl || !!pending;
-    let candidateCode = pending?.code ?? null;
-    let given = fromUrl ?? kept ?? pending?.token ?? null;
+    let given = kept;
     const knockPromise = knockAny(at, given, signal);
     try { startFirstReads(at, given); } catch {}
     let result = await knockPromise;
-    if (signal?.aborted) {
+    if (signal?.aborted || result.answer === 'aborted') {
       clearFirstReads();
-      return { result: { answer: 'unreachable', pw: given }, given, kept, fromSilent, fromCandidate, candidateCode, nextPassword: given?.trim() || null };
+      return { result: { answer: 'aborted', pw: given }, given, kept, fromSilent, nextPassword: given?.trim() || null };
     }
     if (result.answer === 'password' && !given) {
       setAuthHint(at, true);
@@ -425,13 +543,11 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
         const silent = await keptPassword(at, { allowSilent: true });
         if (signal?.aborted) {
           clearFirstReads();
-          return { result: { answer: 'unreachable', pw: given }, given, kept, fromSilent, fromCandidate, candidateCode, nextPassword: given?.trim() || null };
+          return { result: { answer: 'aborted', pw: given }, given, kept, fromSilent, nextPassword: given?.trim() || null };
         }
         if (silent.pw) {
           kept = silent.pw;
           fromSilent = silent.fromSilent;
-          fromCandidate = false;
-          candidateCode = null;
           given = silent.pw;
           const retryKnock = knockAny(at, given, signal);
           try { startFirstReads(at, given); } catch {}
@@ -444,11 +560,11 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
       setAuthHint(at, false);
     } else if (recoverOnUnreachable && isRetryableReason(result.answer) && !given && credentials && !triedSilent) {
       const silent = await keptPassword(at, { allowSilent: true });
-      if (silent.pw) { kept = silent.pw; fromSilent = silent.fromSilent; fromCandidate = false; candidateCode = null; result = { answer: result.answer, pw: silent.pw }; }
+      if (silent.pw) { kept = silent.pw; fromSilent = silent.fromSilent; result = { answer: result.answer, pw: silent.pw }; }
     }
     const nextPassword = result.pw?.trim() || null;
     if (result.answer !== 'ok' || authOf(nextPassword) !== authOf(given)) clearFirstReads();
-    return { result, given, kept, fromSilent, fromCandidate, candidateCode, nextPassword };
+    return { result, given, kept, fromSilent, nextPassword };
   }
 
   async function report(stageName, srv, pw, source) {
@@ -460,8 +576,9 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
   function syncFormBusy() {
     if (!activeForm?.submitBtn) return;
     activeForm.submitBtn.disabled = connectState.kind === 'redeeming'
-      || connectState.kind === 'verifyingPair'
-      || connectState.kind === 'verifyingPassword';
+      || connectState.kind === 'verifyingCandidate'
+      || connectState.kind === 'verifyingPassword'
+      || connectState.kind === 'signedOut';
   }
 
   function formatConnectError(effect) {
@@ -493,15 +610,25 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
     }
   }
 
+  function abortConnectProbe() {
+    if (connectAbort) {
+      connectAbort.abort();
+      connectAbort = null;
+    }
+  }
+
   function dispatchConnect(event) {
     const { state, effects } = stepConnect(connectState, event);
     connectState = state;
+    if (event.type === 'signOut') abortConnectProbe();
     syncFormBusy();
     for (const effect of effects) {
       if (effect.type === 'storeCandidate') {
-        storePendingCandidate(effect.server, effect.token, effect.code);
+        storePendingCandidate(effect.server, effect.token, effect.code, effect.candidateKind);
       } else if (effect.type === 'promoteToken') {
-        promoteVerifiedToken(effect.server, effect.token);
+        promoteVerifiedToken(effect.server, effect.token, effect.candidateAuth);
+      } else if (effect.type === 'clearActiveCandidate') {
+        clearActivePendingTarget();
       } else if (effect.type === 'setAuthHint') {
         setAuthHint(effect.server, effect.required);
       } else if (effect.type === 'clearFirstReads') {
@@ -511,7 +638,7 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
       } else if (effect.type === 'revokeRejectedToken') {
         revokeRejectedCredential(effect.server, effect.rejectedAuth);
       } else if (effect.type === 'reportRefused') {
-        report('form', effect.server, effect.typed, 'form');
+        report(effect.stageName ?? 'form', effect.server, effect.typed, effect.diagSource ?? 'form');
       } else if (effect.type === 'showError') {
         if (isSameOrigin(effect.server) && (effect.reason === 'expired' || effect.reason === 'forbidden' || effect.reason === 'password')) {
           setHostedByServer(true);
@@ -525,18 +652,31 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
             dispatchConnect({ type: 'redeemFailed', reqId: effect.reqId, reason: res.kind });
           }
         });
-      } else if (effect.type === 'verifyPair') {
-        const knockPromise = knock(effect.server, effect.token);
+      } else if (effect.type === 'verifyCandidate') {
+        abortConnectProbe();
+        const controller = new AbortController();
+        connectAbort = controller;
+        const knockPromise = effect.candidateKind === 'url'
+          ? knockAny(effect.server, effect.token, controller.signal)
+          : knock(effect.server, effect.token, controller.signal).then(answer => ({ answer, pw: effect.token }));
         try { startFirstReads(effect.server, effect.token); } catch {}
-        knockPromise.then(answer => {
-          if (isSameOrigin(effect.server) && (answer === 'ok' || answer === 'password')) setHostedByServer(true);
-          if (answer === 'ok') dispatchConnect({ type: 'pairVerifySucceeded', reqId: effect.reqId });
-          else dispatchConnect({ type: 'pairVerifyFailed', reqId: effect.reqId, reason: answer });
+        knockPromise.then(result => {
+          if (connectAbort === controller) connectAbort = null;
+          if (isSameOrigin(effect.server) && (result.answer === 'ok' || result.answer === 'password')) setHostedByServer(true);
+          if (result.answer === 'ok') {
+            dispatchConnect({ type: 'candidateVerifySucceeded', reqId: effect.reqId, token: result.pw?.trim() || effect.token });
+          } else {
+            dispatchConnect({ type: 'candidateVerifyFailed', reqId: effect.reqId, reason: result.answer });
+          }
         });
       } else if (effect.type === 'verifyPassword') {
-        const knockPromise = knockAny(effect.server, effect.typed);
+        abortConnectProbe();
+        const controller = new AbortController();
+        connectAbort = controller;
+        const knockPromise = knockAny(effect.server, effect.typed, controller.signal);
         try { startFirstReads(effect.server, effect.typed); } catch {}
         knockPromise.then(result => {
+          if (connectAbort === controller) connectAbort = null;
           if (isSameOrigin(effect.server) && (result.answer === 'ok' || result.answer === 'password')) setHostedByServer(true);
           if (result.answer === 'ok') {
             dispatchConnect({ type: 'passwordVerifySucceeded', reqId: effect.reqId, token: result.pw?.trim() || null });
@@ -564,6 +704,29 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
     const link = { urls: [targetBase], code };
     const cachedCandidate = findPendingCandidateByCode(link.urls, link.code);
     dispatchConnect({ type: 'submitLink', source: 'hash', link, cachedCandidate, reqId: ++connectSeq });
+  }
+
+  function verifyUrlCandidate(targetBase, token) {
+    const key = serverKey(targetBase);
+    if (!key) {
+      ask(null, params.get('server') ? () => problem('notServer') : null, 'credential link missing server');
+      return;
+    }
+    dispatchConnect({ type: 'submitUrlCandidate', server: key, token, reqId: ++connectSeq });
+  }
+
+  function resumePendingCandidate(preferredServer = null) {
+    const candidate = readActivePendingCandidate(preferredServer);
+    if (!candidate) return false;
+    dispatchConnect({
+      type: 'resumeCandidate',
+      server: candidate.server,
+      token: candidate.token,
+      code: candidate.code,
+      candidateKind: candidate.candidateKind,
+      reqId: ++connectSeq,
+    });
+    return true;
   }
 
   async function ask(at, error, why) {
@@ -598,7 +761,7 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
     (url.value ? field : url).focus();
     form.onsubmit = event => {
       event.preventDefault();
-      if (connectState.kind === 'redeeming' || connectState.kind === 'verifyingPair' || connectState.kind === 'verifyingPassword' || connectState.kind === 'connected') {
+      if (connectState.kind === 'redeeming' || connectState.kind === 'verifyingCandidate' || connectState.kind === 'verifyingPassword' || connectState.kind === 'connected' || connectState.kind === 'signedOut') {
         return;
       }
       const rawUrl = url.value.trim();
@@ -609,11 +772,11 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
         dispatchConnect({ type: 'submitLink', source: 'form', link: pairLink, cachedCandidate, reqId: ++connectSeq });
         return;
       }
-      if (connectState.kind === 'retryablePair' && normalizeBase(rawUrl) === connectState.server && !rawField) {
+      const next = serverKey(rawUrl);
+      if (connectState.kind === 'retryableCandidate' && next === connectState.server && !rawField) {
         dispatchConnect({ type: 'retryVerify', source: 'form', reqId: ++connectSeq });
         return;
       }
-      const next = normalizeBase(rawUrl);
       const parsedNext = parseUrl(next);
       if (!next || !parsedNext || (parsedNext.protocol !== 'http:' && parsedNext.protocol !== 'https:') || parsedNext.username || parsedNext.password) {
         message.textContent = problem('notServer');
@@ -624,7 +787,7 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
       if (connectState.kind === 'idle' && !rawField) {
         const pending = readPendingCandidate(next);
         if (pending) {
-          dispatchConnect({ type: 'retryVerify', source: 'form', server: pending.server, token: pending.token, code: pending.code, reqId: ++connectSeq });
+          dispatchConnect({ type: 'retryVerify', source: 'form', server: pending.server, token: pending.token, code: pending.code, candidateKind: pending.candidateKind, reqId: ++connectSeq });
           return;
         }
       }
@@ -633,7 +796,7 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
   }
 
   function setActiveSession(srv, tok) {
-    activeSession = srv ? { server: normalizeBase(srv), authHeader: authOf(tok) } : null;
+    activeSession = srv ? { server: serverKey(srv), authHeader: authOf(tok) } : null;
   }
 
   // Runtime auth refusal hook invoked by `opencode-kit` on confirmed 401 (or /api/info-confirmed
@@ -641,7 +804,7 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
   // and notifies the boot state machine so any outstanding verification probe is invalidated.
   window.opencodeAuthRejected = (rejectedBase, rejectedAuth) => {
     if (!activeSession) return;
-    const target = normalizeBase(rejectedBase);
+    const target = serverKey(rejectedBase);
     if (!target || target !== activeSession.server) return;
     const expectedAuth = typeof rejectedAuth === 'string' ? rejectedAuth : '';
     if (expectedAuth !== activeSession.authHeader) return;
@@ -655,9 +818,15 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
 
   window.opencodeSignOut = async () => {
     const srv = getServer();
+    // Synchronously transition connect + boot state machines to signedOut and abort any active
+    // verification BEFORE awaiting storage/credential cleanup so a late /api/info completion can
+    // never re-write a signed-out token or restart boot.
     activeSession = null;
+    dispatchConnect({ type: 'signOut' });
+    clearFirstReads();
+    onSignOut?.();
     if (srv) await forget(srv);
-    else { writeSessionTokens({}); writePendingCandidates({}); clearLegacyCookies(); }
+    else { writeSessionTokens({}); writePendingStore({ active: null, byServer: {} }); clearLegacyCookies(); }
     const target = new URL(folder, window.location.origin);
     const next = new URLSearchParams(window.location.search);
     next.delete('password');
@@ -681,6 +850,8 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
     refused,
     ask,
     redeemHashPair,
+    verifyUrlCandidate,
+    resumePendingCandidate,
     setActiveSession,
   };
 }
