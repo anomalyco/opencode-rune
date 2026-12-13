@@ -472,9 +472,6 @@ fn run_version_probe(
     }
 }
 
-/// Runs `--stage-warm` first (verifying the exact `--version` line and warming fontconfig/GPU
-/// caches in a single subprocess launch) and falls back cleanly to `--version` if an older or
-/// custom binary rejects `--stage-warm`.
 /// Verifies and warms an unpacked native ELF binary via `--version` with `OPENCODE_STAGE_WARM=1`
 /// under a scrubbed environment, isolated process group, strictly bounded non-blocking `FD_CLOEXEC`
 /// pipe drain, and hard timeout.

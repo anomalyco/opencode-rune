@@ -167,7 +167,7 @@ fn read_go_token(fd: libc::c_int) -> bool {
 fn redirect_stderr_to_devnull() {
     // Replaces fd 2 (the supervisor's pre-'M' capture pipe) with `/dev/null` so C libraries never
     // hit broken-pipe SIGPIPE after the supervisor exits.
-    redirect_fd_to_devnull(2);
+    let _ = redirect_fd_to_devnull(2, false);
 }
 
 /// Whether the update supervisor already issued page-cache prewarm (`F_RDADVISE` / `fadvise`).
@@ -269,16 +269,24 @@ pub fn stage_warm_if_asked() {
 }
 
 #[cfg(target_os = "linux")]
-fn redirect_fd_to_devnull(target_fd: libc::c_int) {
-    // SAFETY: replaces `target_fd` with `/dev/null` opened `O_WRONLY | O_CLOEXEC`.
+fn redirect_fd_to_devnull(target_fd: libc::c_int, cloexec: bool) -> bool {
+    // SAFETY: atomically replaces `target_fd` with `/dev/null` via `dup3` (handling
+    // `devnull == target_fd` without `EINVAL`) and closes the temporary descriptor.
     unsafe {
         let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
-        if devnull >= 0 {
-            let _ = libc::dup2(devnull, target_fd);
-            if devnull != target_fd {
-                let _ = libc::close(devnull);
-            }
+        if devnull < 0 {
+            return false;
         }
+        if devnull == target_fd {
+            if !cloexec {
+                let _ = libc::fcntl(target_fd, libc::F_SETFD, 0);
+            }
+            return true;
+        }
+        let flags = if cloexec { libc::O_CLOEXEC } else { 0 };
+        let rc = libc::dup3(devnull, target_fd, flags);
+        let _ = libc::close(devnull);
+        rc >= 0
     }
 }
 
@@ -320,9 +328,11 @@ pub(super) fn stage_warm_on_version_if_asked() {
         std::env::remove_var("OPENCODE_STAGE_WARM");
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
-    redirect_fd_to_devnull(1);
+    if !redirect_fd_to_devnull(1, true) {
+        std::process::exit(0);
+    }
 
-    std::thread::Builder::new()
+    if std::thread::Builder::new()
         .name("stage-warm-watchdog".into())
         .spawn(|| {
             std::thread::sleep(Duration::from_secs(3));
@@ -330,7 +340,10 @@ pub(super) fn stage_warm_on_version_if_asked() {
             // background staging.
             unsafe { libc::_exit(0) };
         })
-        .ok();
+        .is_err()
+    {
+        std::process::exit(0);
+    }
 
     let deadline = rune::time::Instant::now() + Duration::from_millis(2500);
     let _ = rune::warm_gpu_cache();
@@ -347,8 +360,8 @@ pub(super) fn stage_warm_on_version_if_asked() {
         None
     };
 
-    // Populate fontconfig's system collection and mmap cache synchronously so the background
-    // font prewarm worker finishes before exit rather than being torn down mid-load.
+    // Kick off best-effort background fallback-font mmap preloading, then synchronously enumerate
+    // `installed_families()` so fontconfig's system collection finishes building before exit.
     rune::text::prewarm_system_fonts();
     let _ = rune::text::installed_families();
 

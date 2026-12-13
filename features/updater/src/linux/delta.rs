@@ -2,7 +2,9 @@
 //!
 //! `ocpatch-v1` patches directory trees, so an AppImage delta packages a single-entry bundle
 //! (`update.AppImage`, with `app.AppImage` accepted as an alias for interoperability). Staging
-//! builds an ephemeral `0700` hardlink base view (`delta-base`) and output directory (`delta-out`)
+//! builds an ephemeral `0700` base view (`delta-base`) via `LinuxCloner::copy_path_or_reflink`
+//! (O(1) CoW reflink on Btrfs/XFS, `copy_file_range` on ext4/tmpfs — never mutating the source
+//! inode's `st_nlink` or `st_ctime`) and output directory (`delta-out`)
 //! inside the private `stage_dir`, streams the HTTP patch directly through `VerifiedBodyReader`
 //! into `update_delta::apply_patch_reader_with` with `LinuxCloner` CoW reflinks (zero temp
 //! `.ocpatch` file on disk), verifies exact output size and SHA-256 against `target.sha256`,
@@ -145,13 +147,17 @@ pub fn apply_appimage_delta(
     let out_dir = create_private_subdir(stage_dir, "delta-out")?;
     let _out_guard = RemoveDirGuard(out_dir.clone());
 
-    // Hardlink the verified regular base AppImage into the 1-entry delta view (O(1), 0 B copied,
-    // preserves underlying inode for `FICLONE` CoW reflinks on Btrfs/XFS).
-    fs::hard_link(base_appimage, base_dir.join(APPIMAGE_DELTA_ENTRY))
-        .map_err(|e| format!("could not link AppImage delta base: {e}"))?;
-    fs::hard_link(base_appimage, base_dir.join(APPIMAGE_DELTA_ALIAS)).ok();
-
     let cloner = LinuxCloner::new();
+    // Populate the ephemeral delta base view via CoW reflink (Btrfs/XFS) or `copy_file_range`
+    // instead of hardlinking `base_appimage`, so we never bump `st_nlink` or mutate `st_ctime`
+    // on a verified `ready-*` or running AppImage inode.
+    let primary_base = base_dir.join(APPIMAGE_DELTA_ENTRY);
+    cloner
+        .copy_path_or_reflink(base_appimage, &primary_base, Some(0o600))
+        .map_err(|e| format!("could not prepare AppImage delta base: {e}"))?;
+    // Hardlinking our own ephemeral `primary_base` to the alias costs 0 B and never touches `base_appimage`.
+    fs::hard_link(&primary_base, base_dir.join(APPIMAGE_DELTA_ALIAS)).ok();
+
     let clone_hook: update_delta::CloneFileFn<'_> =
         &|src, dst, mode| cloner.try_clone_for_delta(src, dst, mode);
 
