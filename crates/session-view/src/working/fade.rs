@@ -22,7 +22,7 @@ pub(super) const FADE_IN: f32 = 0.14;
 pub(super) const FADE: f32 = FADE_OUT;
 
 /// Last mounted activity, held through the exit even if the transcript changes.
-#[derive(Default)]
+#[derive(Default, Hash)]
 pub(crate) enum Activity {
     #[default]
     Empty,
@@ -93,6 +93,13 @@ impl Fades {
             self.interrupted.is_visible_for(key),
             self.footer.is_visible_for(key),
         ]
+    }
+
+    pub(super) fn visible_for_turn(&self, session: &str, run: &str) -> bool {
+        [&self.working, &self.interrupted, &self.footer].into_iter().any(|fade| {
+            let state = fade.state.borrow();
+            state.phase != Phase::Out && state.key.split_once('\0') == Some((session, run))
+        })
     }
 
     /// Narrow per-session fade state stamp (`0` when no lane fade belongs to `session`).

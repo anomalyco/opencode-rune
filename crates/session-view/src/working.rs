@@ -172,11 +172,7 @@ impl Working {
 
     #[inline]
     fn bump_session(&mut self, sid: &str) {
-        if let Some(v) = self.session_transitions.get_mut(sid) {
-            *v = v.wrapping_add(1);
-        } else {
-            self.session_transitions.insert(sid.to_owned(), 1);
-        }
+        landings::bump_map(&mut self.session_transitions, sid);
     }
 
     /// Per-session transition generation isolated from unrelated streaming sessions.
@@ -186,9 +182,13 @@ impl Working {
             ^ self.session_transitions.get(session).copied().unwrap_or(0)
     }
 
-    #[inline]
+    /// A past transition still needs cleanup, but can't keep a settled row on Live tracks.
+    pub fn has_session_data(&self, session: &str) -> bool {
+        self.session_transitions.contains_key(session) || self.has_session_state(session)
+    }
+
     pub fn has_session_state(&self, session: &str) -> bool {
-        self.session_transitions.contains_key(session) || self.since.contains_key(session) || self.landings.has_session(session)
+        self.since.contains_key(session) || self.landings.has_session(session)
     }
 
     pub fn forget_session(&mut self, session: &str) {
@@ -356,9 +356,9 @@ fn eval_sync<S: TimelineHost>(
     turn_info: Option<(&str, Option<&LandingOwner>, &str)>, steady_changed: bool, check_tracked: bool,
 ) -> Option<SyncUpdate> {
     let w = s.working_state();
-    let landing = w.landings.change(active_sid, turn_info);
+    let active_draining = active_sid.zip(turn_info.and_then(|(_, r, _)| r)).is_some_and(|(id, owner)| s.line_hold().is_draining(id, &owner.reply_id));
+    let landing = w.landing_change(active_sid, turn_info, active_live || active_draining);
     let turn_info = turn_info.map(|(run, owner, _)| (run, owner));
-    let active_draining = active_sid.zip(turn_info.and_then(|(_, r)| r)).is_some_and(|(id, owner)| s.line_hold().is_draining(id, &owner.reply_id));
     let active_has_prose = turn_info.is_some_and(|(_, r)| r.is_some());
     let active_run = active_sid.filter(|_| active_live).map(|id| (id, s.run_state(id)));
     let raw = active_run.and_then(|(id, run)| {
@@ -550,8 +550,9 @@ fn sync_with<S: TimelineHost>(s: &mut S, tx: &mut rune::Tx, check_tracked: bool)
     let sr: &S = s;
     let active_sid = sr.active_session_id();
     let active_live = active_sid.is_some_and(|id| sr.is_session_live(id) && !sr.is_session_stopped(id));
-    let need_turn_info = active_sid.is_some()
-        && (active_live || !sr.line_hold().is_empty() || !matches!(sr.working_state().handoff, Handoff::Idle) || sr.working_state().landings.has_current());
+    let need_turn_info = active_sid.is_some_and(|id| {
+        active_live || sr.working_state().tracks_turn(id) || sr.line_hold().has_draining(id)
+    });
     let update = match active_sid.filter(|_| need_turn_info) {
         Some(sid) => read_turn_info(sr, sid, |info| eval_sync(sr, clock, active_sid, active_live, info, steady_changed, check_tracked)),
         None => eval_sync(sr, clock, active_sid, active_live, None, steady_changed, check_tracked),

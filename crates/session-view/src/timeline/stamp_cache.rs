@@ -688,11 +688,17 @@ pub(super) fn turn_tail_ver_hash<S: TimelineHost>(
     let lane = super::tail::lane_state(s, t, tk, reply, anchor, tail_detail);
     let interrupted = lane.state == crate::run_state::TurnTailState::Interrupted;
     let shown = lane.copy;
-    let footer_vis = lane.mask.is_some_and(|m| m[2]);
-    let launch_ver = is_active.then(|| {
-        let f = &s.working_state().fades;
-        (row_key.strip_prefix("tail-").is_some_and(|turn| f.launched(turn)), f.launches())
+    let footer_vis = lane.mask.is_some_and(|m| m[1] || m[2]);
+    let w = s.working_state();
+    let fade_ver = lane.mask.map(|[drawn, _, _]| {
+        let f = &w.fades;
+        let landing = row_key.strip_prefix("tail-").is_some_and(|turn| f.launched(turn));
+        let status = super::tail::live_tracks(s, session, f, lane.working || drawn, landing);
+        let footer = super::tail::live_tracks(s, session, f, lane.state.status().is_some(), landing);
+        (landing, f.launches(), status, footer, f.working.id(), f.interrupted.id(), f.footer.id())
     });
+    // Only an exiting status reads the previous activity instead of the lane's label.
+    let frozen = (!lane.working && lane.mask.is_some_and(|m| m[0])).then(|| w.fades.activity.borrow());
     let sources = (ctx.sources_enabled && !interrupted).then(|| reply.and_then(|i| super::parts::sources_of(s, t, i))).flatten();
     let favicons = (sources.is_some() && ctx.sources_icons).then(|| s.media_store().markdown.version());
     let (copy_y, footer) = super::tail::geometry(t, reply, sources.is_some(), interrupted, tail_detail.tail);
@@ -702,14 +708,14 @@ pub(super) fn turn_tail_ver_hash<S: TimelineHost>(
     let footer_info = (footer_ver != 0).then(|| super::tail::turn_footer_info(t, reply.unwrap_or(anchor), lane.state.status().is_none())).flatten();
     let k = s.knobs();
     let tail_geom = ([tail_detail.tail.to_bits(), copy_y.to_bits(), footer.to_bits(), crate::knobs::actions_tail(k).duration.to_bits()], crate::knobs::working_knobs_stamp(k));
-    let working_ver = (s.working_state().since(session).map(f64::to_bits), s.working_state().label(), is_active.then(|| s.working_state().transition_gen_for(session)));
+    let working_ver = (w.since(session).map(f64::to_bits), w.label(), is_active.then(|| w.transition_gen_for(session)));
     let turn_media_ver = (shown && !interrupted && s.transcript_media()).then(|| crate::media::turn::turn_media_stamp(s, t, reply.unwrap_or(anchor), ctx.media_cfg, ctx.detail));
     let ver = (
         ctx.turn(base), &**run, copy_id,
         [tail_detail.busy, reply.is_some(), is_active, copied],
-        (lane, working_ver),
+        (lane, working_ver, fade_ver, frozen.as_deref()),
         tail_geom,
-        (launch_ver, sources, favicons, meta),
+        (sources, favicons, meta),
         (s.turn_tail_extra_version(session), footer_ver, footer_info, turn_media_ver),
     );
     hash_content_ver(TAG_TURN_TAIL, ver)

@@ -52,7 +52,7 @@ pub(super) enum Change {
     Replace { current: Option<Turn>, seal: bool },
 }
 
-fn bump_map(map: &mut FxHashMap<String, u64>, sid: &str) {
+pub(super) fn bump_map(map: &mut FxHashMap<String, u64>, sid: &str) {
     if let Some(v) = map.get_mut(sid) {
         *v = v.wrapping_add(1);
     } else {
@@ -61,9 +61,6 @@ fn bump_map(map: &mut FxHashMap<String, u64>, sid: &str) {
 }
 
 impl Landings {
-    #[inline]
-    pub(super) fn has_current(&self) -> bool { self.current.is_some() }
-
     pub(super) fn has_session(&self, session: &str) -> bool {
         self.current.as_ref().is_some_and(|o| &*o.session == session)
             || self.sealed.iter().any(|s| &*s.turn.session == session)
@@ -84,23 +81,13 @@ impl Landings {
                 (
                     item.turn.prompt.as_ref(),
                     item.fades.footer.id(),
+                    item.fades.visible_mask(&item.key),
                     std::mem::discriminant(&item.phase),
                 )
                     .hash(&mut h);
             }
         }
         if any { h.finish() } else { 0 }
-    }
-
-    pub(super) fn change(&self, sid: Option<&str>, turn: Option<(&str, Option<&LandingOwner>, &str)>) -> Change {
-        let next = sid.zip(turn).map(|(sid, (run, owner, prompt))| (sid, run, owner, prompt));
-        let old = self.current.as_ref().map(|t| (&*t.session, &*t.run, t.owner.as_ref(), &*t.prompt));
-        if old == next { return Change::Same; }
-        let seal = old.zip(next).is_some_and(|(a, b)| a.0 == b.0 && a.3 != b.3);
-        let current = next.map(|(sid, run, owner, prompt)| Turn {
-            session: sid.into(), run: run.into(), owner: owner.cloned(), prompt: prompt.into(),
-        });
-        Change::Replace { current, seal }
     }
 
     pub(super) fn retain(&mut self, keep: impl Fn(&str) -> bool) {
@@ -130,6 +117,39 @@ fn follows_session<S: TimelineHost>(s: &S, id: &str) -> bool {
 }
 
 impl Working {
+    fn handoff_turn(&self) -> Option<(&str, &str)> {
+        match &self.handoff {
+            Handoff::Idle => None,
+            Handoff::Active { session, run_key } | Handoff::Settled { session, run_key } => Some((session, run_key)),
+            Handoff::Settling { owner, .. } => Some((&owner.session, &owner.run_key)),
+        }
+    }
+
+    pub(super) fn tracks_turn(&self, session: &str) -> bool {
+        self.landings.current.as_ref().is_some_and(|t| &*t.session == session)
+            || self.handoff_turn().is_some_and(|(sid, _)| sid == session)
+    }
+
+    pub(super) fn landing_change(
+        &self, sid: Option<&str>, turn: Option<(&str, Option<&LandingOwner>, &str)>, live_or_draining: bool,
+    ) -> Change {
+        let old = self.landings.current.as_ref().map(|t| (&*t.session, &*t.run, t.owner.as_ref(), &*t.prompt));
+        let next = sid.zip(turn).map(|(sid, (run, owner, prompt))| (sid, run, owner, prompt));
+        let seal = old.zip(next).is_some_and(|(a, b)| a.0 == b.0 && a.3 != b.3);
+        // A static Copy on a cold tab also sets its fade target. Visibility can
+        // extend an existing landing, but can't start one on its own.
+        let next = next.filter(|&(sid, run, _, prompt)| {
+            live_or_draining || self.handoff_turn() == Some((sid, run))
+                || (old.is_some_and(|(s, r, _, p)| (s, r, p) == (sid, run, prompt))
+                    && self.fades.visible_for_turn(sid, run))
+        });
+        if old == next { return Change::Same; }
+        let current = next.map(|(sid, run, owner, prompt)| Turn {
+            session: sid.into(), run: run.into(), owner: owner.cloned(), prompt: prompt.into(),
+        });
+        Change::Replace { current, seal }
+    }
+
     pub(super) fn landings_due<S: TimelineHost>(&self, s: &S, now: f64) -> bool {
         self.landings.sealed.iter().any(|item| {
             if !follows_session(s, &item.turn.session) || item.fades.due(now) { return true; }
@@ -189,10 +209,17 @@ impl Working {
             }
             true
         });
-        if let Change::Replace { current, seal } = change
-            && let Some(turn) = std::mem::replace(&mut pending.current, current)
-            && seal && follows_session(s, &turn.session)
-        {
+        let Change::Replace { current, seal } = change else { return changed };
+        let previous = std::mem::replace(&mut pending.current, current);
+        let from = previous.as_ref().map(|t| &*t.session);
+        let to = pending.current.as_ref().map(|t| &*t.session);
+        if from != to {
+            for sid in from.into_iter().chain(to) {
+                bump_map(transitions, sid);
+            }
+            changed = true;
+        }
+        if let Some(turn) = previous && seal && follows_session(s, &turn.session) {
             let key = format!("{}\0{}", turn.session, turn.run);
             let [working, interrupted, copy] = self.fades.visible_mask(&key);
             if working || interrupted || copy {
@@ -230,8 +257,8 @@ impl Working {
         Some((&item.fades, &item.key, matches!(item.phase, Phase::Showing { .. })))
     }
 
-    pub(crate) fn sealed_footer_id(&self, session: &str, row: &str) -> Option<(NonZeroU64, bool, bool)> {
-        self.sealed_footer(session, row).map(|(f, k, landed)| (f.footer.id(), landed, f.working.is_visible_for(k)))
+    pub(crate) fn sealed_footer_id(&self, session: &str, row: &str) -> Option<(NonZeroU64, bool, [bool; 3])> {
+        self.sealed_footer(session, row).map(|(f, k, landed)| (f.footer.id(), landed, f.visible_mask(k)))
     }
 
     pub(super) fn release_sealed(&mut self, owner: &LandingOwner, now: f64) -> bool {

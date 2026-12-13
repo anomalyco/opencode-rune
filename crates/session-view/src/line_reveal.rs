@@ -139,6 +139,12 @@ impl Hold {
             .is_some_and(|parts| parts.values().any(Drip::draining))
     }
 
+    pub(crate) fn has_draining(&self, session: &str) -> bool {
+        self.drip.borrow().get(session).is_some_and(|messages| {
+            messages.values().any(|parts| parts.values().any(Drip::draining))
+        })
+    }
+
     /// True when no streaming text parts are currently tracked by Adaptive Drip.
     pub fn is_empty(&self) -> bool {
         self.drip.borrow().is_empty()

@@ -21,7 +21,7 @@ use crate::TimelineHost;
 use crate::palette::Pal;
 use crate::run_state::{LiveActivity, TurnTailState};
 use crate::style::{INSTANT, UI};
-use crate::working::{Activity, COPY};
+use crate::working::{Activity, COPY, Fades};
 
 /// Aggregated assistant turn metrics passed to [`TimelineHost::message_footer`].
 #[derive(Clone, Debug, PartialEq)]
@@ -253,6 +253,12 @@ pub(crate) fn grouped_live_thoughts<'a, S: TimelineHost>(
     crate::working::live_thoughts(&t.messages, detail, s.is_session_executing(&t.session))
 }
 
+/// Both the memo key and the row must agree on static opacity vs a Live binding.
+pub(super) fn live_tracks<S: TimelineHost>(s: &S, session: &str, f: &Fades, on: bool, landing: bool) -> bool {
+    !(s.reduced_motion() || s.software_decorative_reduced())
+        && (on || landing || !f.resting() || s.working_state().has_session_state(session))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn turn_tail<S: TimelineHost>(
     s: &S, p: &Pal, t: &Transcript, row_key: &str, detail: &super::TurnTailDetail, reply: Option<usize>, anchor: usize,
@@ -282,8 +288,7 @@ pub(super) fn turn_tail<S: TimelineHost>(
     let frozen = fades.map(|f| f.activity.borrow());
     let status = status_row(s, p, session, &tk, frozen.as_deref().unwrap_or(&activity), state.working, drawn, delay, live || fades.is_some(), landing, fades);
     let status = if reply.is_some() && !live { status.ride_bottom(f32::MAX) } else { status };
-    let quiet = s.reduced_motion() || s.software_decorative_reduced();
-    let tracks = fades.filter(|f| !quiet && (live || landing || !f.resting() || s.working_state().has_session_state(session)));
+    let tracks = fades.filter(|f| live_tracks(s, session, f, live, landing));
     let sources = reply.filter(|_| !interrupted).and_then(|i| sources_of(s, t, i));
     let (y, height) = geometry(t, reply, sources.is_some(), interrupted, detail.tail);
     let lane_h = if reply.is_none() && !interrupted && !drawn { 0.0 } else { height };
@@ -380,7 +385,7 @@ fn status_row<S: TimelineHost>(
             .matched_motion(opencode_ui::roll::SLIDE);
     }
     let status_pair = match fades {
-        Some(f) if !quiet && (working || drawn || landing || !f.resting() || s.working_state().has_session_state(session)) => {
+        Some(f) if live_tracks(s, session, f, working || drawn, landing) => {
             status_pair.live_opacity(f.working.binding_working(delay_in))
         }
         _ => status_pair.opacity(if working { 1.0 } else { 0.0 }).opacity_motion(INSTANT),
