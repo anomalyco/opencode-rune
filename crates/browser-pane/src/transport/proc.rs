@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 #[cfg(windows)]
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{PoisonError, mpsc};
+use std::sync::{MutexGuard, PoisonError, mpsc};
 use std::time::Duration;
 
 use rune::time::Instant;
@@ -326,6 +326,7 @@ pub(crate) fn spawn_and_attach(
     profile: &Path,
     mach_service: Option<String>,
     link: &Link,
+    gate: &MutexGuard<'_, ()>,
 ) {
     if !link.current() {
         return;
@@ -484,7 +485,7 @@ pub(crate) fn spawn_and_attach(
     let pid = child.id();
     let sidecar = group.id();
     match UnixStream::connect(&spawn_sock) {
-        Ok(stream) => match wire_stream(stream, mach_service, &link, ConnectOrigin::Spawned, Some(sidecar), Some(pid)) {
+        Ok(stream) => match wire_stream(stream, mach_service, &link, ConnectOrigin::Spawned, Some(sidecar), Some(pid), gate) {
             WireResult::Attached => {}
             // Do not kill `child`: on `Stale` a newer generation may already be using it on the
             // same socket, and on `Failed` a newer generation may attach once `lost` released

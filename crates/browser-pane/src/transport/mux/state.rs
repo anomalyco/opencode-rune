@@ -16,7 +16,7 @@ use rune::time::Instant;
 
 use super::super::{Link, Route, SharedCpuSlots, SidecarId, Surfaces, classify_engine_msg, host_request_id};
 use crate::installer::Ended;
-use crate::machine::{ConnectOrigin, SharedEngine, TxDone};
+use crate::machine::{SharedEngine, TxDone};
 use crate::protocol::{EngineMsg, ExtensionActionSnapshot, HostMsg, TabSnapshot};
 
 /// Maximum age of an extension toolbar click considered the cause of `ExtensionPopupRequested`.
@@ -136,7 +136,7 @@ pub(super) enum DetachMode { Shutdown, Unprepare, PreserveForRelaunch }
 
 pub(super) enum LastClientTeardown {
     Shutdown { raw_tx: Sender<HostMsg>, sidecar: Option<SidecarId>, wait_shutdown: bool, tx_done: TxDone },
-    Preserve { raw_tx: Sender<HostMsg>, tx_done: TxDone },
+    Preserve { raw_tx: Sender<HostMsg>, close_tabs: Vec<u64>, had_preserve_closes: bool, tx_done: TxDone },
 }
 
 pub(super) struct KillSidecarEffect {
@@ -232,9 +232,11 @@ pub(super) struct MuxState {
     pub(super) phase: MuxPhase,
     pub(super) clients: Vec<ClientEntry>,
     pub(super) active_client: Option<u64>,
-    pub(super) reused_owner: Option<u64>,
-    /// True only while awaiting the initial `TabList` of a `ConnectOrigin::Reused` session.
-    pub(super) reused_claim_open: bool,
+    /// Sticky once any host starts an update relaunch preserve so no sibling detach or hold timer
+    /// can subsequently emit `HostMsg::Shutdown`, kill the sidecar, or unlink its socket.
+    pub(super) preserved: bool,
+    /// True when an earlier sibling already queued `CloseTab` messages during relaunch preserve.
+    pub(super) had_preserve_closes: bool,
     pub(super) routes: RoutingTables,
 }
 
@@ -244,8 +246,8 @@ impl MuxState {
             phase: MuxPhase::Live { raw_tx, sidecar, handshake: Box::default() },
             clients: Vec::new(),
             active_client: None,
-            reused_owner: None,
-            reused_claim_open: false,
+            preserved: false,
+            had_preserve_closes: false,
             routes: RoutingTables::default(),
         }
     }
@@ -279,23 +281,12 @@ impl MuxState {
         }
         union
     }
-
-    fn claim_initial_reused_tab(&mut self, tab_id: u64) -> Option<u64> {
-        if !self.reused_claim_open || self.routes.retired_tabs.contains(&tab_id) {
-            return None;
-        }
-        let claimer = self.reused_owner.filter(|id| self.client(*id).is_some())?;
-        self.routes.tab_owners.insert(tab_id, TabSlot { client_id: claimer, pending_reopen_closes: 0, closing: false });
-        if let Some(c) = self.clients.iter_mut().find(|c| c.id == claimer) {
-            c.owned_tabs.insert(tab_id);
-        }
-        Some(claimer)
-    }
 }
 
 pub(super) enum MuxEvent {
-    AttachClient { entry: Box<ClientEntry>, origin: ConnectOrigin, opens: Vec<(u64, HostMsg)> },
+    AttachClient { entry: Box<ClientEntry>, opens: Vec<(u64, HostMsg)> },
     ClientMsg { client_id: u64, msg: Box<HostMsg>, now: Instant },
+    MarkPreserved,
     DetachClient { client_id: u64, mode: DetachMode },
     EngineMsg { msg: Box<EngineMsg>, now: Instant },
     PreviewCredit { req_id: u64, bytes: usize, cancel: bool },
@@ -336,8 +327,11 @@ pub(super) struct MuxEffects {
 pub(super) fn step(st: &mut MuxState, event: MuxEvent) -> MuxEffects {
     let mut fx = MuxEffects::default();
     match event {
-        MuxEvent::AttachClient { entry, origin, opens } => step_attach(st, *entry, origin, opens, &mut fx),
+        MuxEvent::AttachClient { entry, opens } => step_attach(st, *entry, opens, &mut fx),
         MuxEvent::ClientMsg { client_id, msg, now } => step_client_msg(st, client_id, *msg, now, &mut fx),
+        MuxEvent::MarkPreserved => {
+            st.preserved = true;
+        }
         MuxEvent::DetachClient { client_id, mode } => step_detach(st, client_id, mode, &mut fx),
         MuxEvent::EngineMsg { msg, now } => step_engine_msg(st, *msg, now, &mut fx),
         MuxEvent::PreviewCredit { req_id, bytes, cancel } => {
@@ -358,13 +352,16 @@ pub(super) fn step(st: &mut MuxState, event: MuxEvent) -> MuxEffects {
     fx
 }
 
-fn step_attach(st: &mut MuxState, mut entry: ClientEntry, origin: ConnectOrigin, opens: Vec<(u64, HostMsg)>, fx: &mut MuxEffects) {
+fn step_attach(st: &mut MuxState, mut entry: ClientEntry, opens: Vec<(u64, HostMsg)>, fx: &mut MuxEffects) {
+    if st.preserved {
+        fx.attach_closed = true;
+        return;
+    }
     let MuxPhase::Live { handshake, .. } = &st.phase else {
         fx.attach_closed = true;
         return;
     };
     let client_id = entry.id;
-    let first_client = st.clients.is_empty();
     let mut replay_msgs = Vec::new();
     if let Some(ready) = &handshake.ready {
         fx.credit_enabled.push((entry.generation, entry.preview_chunk_budget.clone(), handshake.preview_credit));
@@ -390,13 +387,6 @@ fn step_attach(st: &mut MuxState, mut entry: ClientEntry, origin: ConnectOrigin,
     }
     if let Some(w) = &entry.waker {
         fx.wakes.push(w.clone());
-    }
-    if first_client && origin == ConnectOrigin::Reused {
-        st.reused_owner = Some(client_id);
-        st.reused_claim_open = true;
-    } else if !first_client {
-        // Once a second host joins, never implicitly claim unclaimed tabs for the first host.
-        st.reused_claim_open = false;
     }
     st.active_client = Some(client_id);
     st.clients.push(entry);
@@ -455,14 +445,13 @@ fn step_detach(st: &mut MuxState, client_id: u64, mode: DetachMode, fx: &mut Mux
     let removed = st.clients.swap_remove(pos);
     let owned_tabs: Vec<u64> = removed.owned_tabs.iter().copied().collect();
     let siblings_remain = !st.clients.is_empty();
-    let preserve = mode == DetachMode::PreserveForRelaunch;
-    st.routes.remove_client(client_id, &owned_tabs, siblings_remain && !preserve);
+    if mode == DetachMode::PreserveForRelaunch {
+        st.preserved = true;
+    }
+    let preserve = st.preserved;
+    st.routes.remove_client(client_id, &owned_tabs, siblings_remain);
     if st.active_client == Some(client_id) {
         st.active_client = st.clients.last().map(|c| c.id);
-    }
-    if st.reused_owner == Some(client_id) {
-        st.reused_owner = None;
-        st.reused_claim_open = false;
     }
     if !siblings_remain {
         let tx_done = removed.tx_done.clone();
@@ -471,7 +460,12 @@ fn step_detach(st: &mut MuxState, client_id: u64, mode: DetachMode, fx: &mut Mux
             fx.evict_and_unlink = Some(!preserve);
             fx.clear_all_shared_surfaces = true;
             fx.teardown_last = Some(if preserve {
-                LastClientTeardown::Preserve { raw_tx, tx_done }
+                LastClientTeardown::Preserve {
+                    raw_tx,
+                    close_tabs: owned_tabs,
+                    had_preserve_closes: st.had_preserve_closes,
+                    tx_done,
+                }
             } else {
                 LastClientTeardown::Shutdown { raw_tx, sidecar, wait_shutdown: mode == DetachMode::Shutdown, tx_done }
             });
@@ -489,14 +483,14 @@ fn step_detach(st: &mut MuxState, client_id: u64, mode: DetachMode, fx: &mut Mux
     };
     fx.detached_clients.push(DetachedClientCleanup::from_entry(removed, Some(!preserve)));
     fx.remove_shared_surfaces.extend(&owned_tabs);
-    if preserve {
-        return;
-    }
     fx.release_tabs.extend(&owned_tabs);
+    if preserve && !owned_tabs.is_empty() {
+        st.had_preserve_closes = true;
+    }
     for tab_id in owned_tabs {
         fx.wire_out.push(HostMsg::CloseTab { tab_id });
     }
-    if tab_lifecycle {
+    if !preserve && tab_lifecycle {
         fx.wire_out.push(HostMsg::SetVisibleTabs { tab_ids: st.visible_union() });
     }
 }
@@ -652,18 +646,15 @@ fn step_tab_list(st: &mut MuxState, tabs: Vec<TabSnapshot>, fx: &mut MuxEffects)
         if st.routes.retired_tabs.contains(&snap.tab_id) {
             continue;
         }
-        let owner_id = st
-            .routes
-            .tab_owners
-            .get(&snap.tab_id)
-            .map(|s| s.client_id)
-            .or_else(|| st.claim_initial_reused_tab(snap.tab_id));
-        if let Some(id) = owner_id {
-            by_client.entry(id).or_default().push(snap);
+        if let Some(owner_id) = st.routes.tab_owners.get(&snap.tab_id).map(|s| s.client_id) {
+            by_client.entry(owner_id).or_default().push(snap);
+        } else {
+            // Reused sidecar still holds an unclaimed tab from a prior process: retire and close
+            // it so stale pre-relaunch tabs never leak into an arbitrary window or linger in CEF.
+            st.routes.retired_tabs.insert(snap.tab_id);
+            fx.wire_out.push(HostMsg::CloseTab { tab_id: snap.tab_id });
         }
     }
-    // Close the one-shot reused-engine claim window once the initial `TabList` has been reconciled.
-    st.reused_claim_open = false;
     for (cid, client_tabs) in by_client {
         if let Some(c) = st.client(cid) {
             let ids: Vec<u64> = client_tabs.iter().map(|t| t.tab_id).collect();
@@ -679,12 +670,7 @@ fn step_tab_update(st: &mut MuxState, tab: TabSnapshot, fx: &mut MuxEffects) {
     if st.routes.retired_tabs.contains(&tab_id) {
         return;
     }
-    let owner_id = st
-        .routes
-        .tab_owners
-        .get(&tab_id)
-        .map(|s| s.client_id)
-        .or_else(|| st.claim_initial_reused_tab(tab_id));
+    let owner_id = st.routes.tab_owners.get(&tab_id).map(|s| s.client_id);
     if let Some(c) = owner_id.and_then(|id| st.client(id)) {
         fx.mirror_tabs = Some((c.surfaces.clone(), vec![tab_id]));
         fx.deliveries.push((c.target(), EngineMsg::TabUpdate { tab }));
@@ -727,8 +713,6 @@ fn step_rx_exit(st: &mut MuxState, fx: &mut MuxEffects) {
     let taken = std::mem::take(&mut st.clients);
     st.routes = RoutingTables::default();
     st.active_client = None;
-    st.reused_owner = None;
-    st.reused_claim_open = false;
     let lost: Vec<LostClient> = if matches!(st.phase, MuxPhase::Live { .. }) {
         let lost: Vec<_> = taken.iter().map(ClientEntry::to_lost).collect();
         st.phase = MuxPhase::Lost { lost_clients: lost.clone() };
@@ -766,8 +750,6 @@ fn step_terminate_all(st: &mut MuxState, caller_client_id: Option<u64>, graceful
     let taken = std::mem::take(&mut st.clients);
     st.routes = RoutingTables::default();
     st.active_client = None;
-    st.reused_owner = None;
-    st.reused_claim_open = false;
     if let MuxPhase::Live { raw_tx, sidecar, .. } = prev {
         fx.kill_sidecar = Some(KillSidecarEffect { raw_tx, sidecar, graceful });
     }

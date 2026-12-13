@@ -726,10 +726,11 @@ pub(crate) fn custom_socket(path: &Path) -> Result<PathBuf, &'static str> {
     Ok(path.to_owned())
 }
 
-/// Per-executable socket file name so each app installation runs its own sidecar.
+/// Per-executable, per-`ENGINE_REVISION` socket file name so each app installation runs its own
+/// sidecar and an update that bumps `ENGINE_REVISION` never reattaches to an older sidecar.
 #[cfg(feature = "engine")]
 pub fn socket_name_for(exe: &Path, uid: u32) -> String {
-    format!("browser-{uid}-{}.sock", exe_tag(exe))
+    format!("browser-r{ENGINE_REVISION}-{uid}-{}.sock", exe_tag(exe))
 }
 
 #[cfg(feature = "engine")]
