@@ -10,8 +10,8 @@ use crate::machine::{ConnectOrigin, EngineEffect, EngineEvent};
 use crate::prefetch::Mode;
 use crate::profile;
 use crate::transport::{
-    Link, MuxKey, UnixStream, connect_gate, has_live_session_for_sock, is_sock_preserved,
-    spawn_and_attach, try_attach_existing, wire_stream,
+    AttachExisting, Link, MuxKey, UnixStream, connect_gate, has_live_session_for_sock,
+    is_sock_preserved, spawn_and_attach, try_attach_existing, wire_stream,
 };
 
 impl BrowserHost {
@@ -267,12 +267,16 @@ impl BrowserHost {
             if !link.current() || is_sock_preserved(&sock, profile.as_deref()) {
                 return;
             }
-            if try_attach_existing(&link, start == Start::FreshForPage, &connect_guard) {
-                crate::engine_log::log(
-                    link.profile.as_deref(),
-                    &format!("gen={generation} attach-mux sock={}", sock.display()),
-                );
-                return;
+            match try_attach_existing(&link, start == Start::FreshForPage, &connect_guard) {
+                AttachExisting::Attached => {
+                    crate::engine_log::log(
+                        link.profile.as_deref(),
+                        &format!("gen={generation} attach-mux sock={}", sock.display()),
+                    );
+                    return;
+                }
+                AttachExisting::Preserved => return,
+                AttachExisting::Miss => {}
             }
             if start != Start::FreshForPage
                 && let Ok(stream) = UnixStream::connect(&sock)

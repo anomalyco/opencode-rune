@@ -12,7 +12,7 @@ mod paint;
 mod proc;
 
 pub(crate) use cpu_slots::SharedCpuSlots;
-pub(crate) use mux::{MuxBinding, MuxBindingSlot, try_attach_existing};
+pub(crate) use mux::{AttachExisting, MuxBinding, MuxBindingSlot, try_attach_existing};
 pub(crate) use os_proc::SidecarId;
 pub(crate) use paint::{PaintEvent, paint_event};
 pub(crate) use proc::{kill_sidecar, spawn_and_attach, wait_exit_or_kill};

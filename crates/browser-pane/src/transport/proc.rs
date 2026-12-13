@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use rune::time::Instant;
 
-use super::{Link, UnixStream, WireResult, lost, os_proc, wire_stream};
+use super::{Link, UnixStream, WireResult, is_sock_preserved, lost, os_proc, wire_stream};
 use crate::engine_log;
 use crate::installer::{self, Ended, EngineStatus, Fault, Installed};
 use crate::machine::{ConnectOrigin, EngineEvent};
@@ -328,7 +328,7 @@ pub(crate) fn spawn_and_attach(
     link: &Link,
     gate: &MutexGuard<'_, ()>,
 ) {
-    if !link.current() {
+    if !link.current() || is_sock_preserved(sock, Some(profile)) {
         return;
     }
     #[cfg(windows)]
@@ -338,7 +338,7 @@ pub(crate) fn spawn_and_attach(
         return;
     };
     profile::wait_until_free(profile, profile::UNLOCK_WAIT);
-    if !link.current() {
+    if !link.current() || is_sock_preserved(sock, Some(profile)) {
         return;
     }
     let spawn_sock = prepare_spawn_socket(sock, profile);

@@ -100,22 +100,39 @@ fn evict_and_unlink(session: &Arc<MuxSession>, unlink: bool) {
     evict_and_unlink_locked(session, unlink, &guard);
 }
 
+/// Outcome of attempting to attach to an existing in-process [`MuxSession`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AttachExisting { Attached, Miss, Preserved }
+
 /// Attaches `link` to an existing live [`MuxSession`] while the caller holds `connect_gate`.
 /// For `fresh == true` (`Start::FreshForPage`), refuses incompatible accelerated or reused
 /// sessions and tears them down cleanly (notifying siblings) so a fresh sidecar can spawn.
-pub(crate) fn try_attach_existing(link: &Link, fresh: bool, gate: &MutexGuard<'_, ()>) -> bool {
+pub(crate) fn try_attach_existing(link: &Link, fresh: bool, gate: &MutexGuard<'_, ()>) -> AttachExisting {
+    if is_key_preserved(&link.mux_key) {
+        return AttachExisting::Preserved;
+    }
     let Some(session) = registry().lock().unwrap_or_else(PoisonError::into_inner).get(&link.mux_key).cloned() else {
-        return false;
+        return AttachExisting::Miss;
     };
+    if session.is_preserved() {
+        return AttachExisting::Preserved;
+    }
     if fresh && !session.compatible_for_fresh(link.software_frames) {
         session.force_restart_locked(gate);
-        return false;
+        return if is_key_preserved(&link.mux_key) || session.is_preserved() {
+            AttachExisting::Preserved
+        } else {
+            AttachExisting::Miss
+        };
     }
     match session.attach_client(link, ConnectOrigin::Reused, gate) {
-        AttachOutcome::Attached | AttachOutcome::Stale => true,
+        AttachOutcome::Attached | AttachOutcome::Stale => AttachExisting::Attached,
         AttachOutcome::Closed => {
+            if is_key_preserved(&link.mux_key) || session.is_preserved() {
+                return AttachExisting::Preserved;
+            }
             evict_and_unlink_locked(&session, false, gate);
-            false
+            AttachExisting::Miss
         }
     }
 }
