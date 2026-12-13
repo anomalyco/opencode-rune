@@ -1,6 +1,7 @@
 //! The "Removed from queue" toast's Undo: the prompt goes back into the queue where it was, as
 //! the server held it (its words, files, mentions and metadata), not into the composer.
 
+use opencode_kit::client::rewrite::Progress;
 use opencode_kit::client::{Prompt, Server, message_id};
 use opencode_kit::model::{self, Attachment, Delivery, InboxItem, InboxRead};
 use opencode_kit::wire_error::WireError;
@@ -71,9 +72,14 @@ pub fn execute_restore(srv: &Server, task: RestoreTask) -> QueueReply {
             body
         }
     };
-    let result = srv.restore_queued(&session, &id, &body, removed.at);
+    let mut hidden = Vec::new();
+    let result = srv.restore_queued_with_progress(&session, &id, &body, removed.at, &mut |progress| {
+        if let Progress::Hidden(id) = progress {
+            hidden.push(id);
+        }
+    });
     let listed = Listing::fetch(srv, &session, read);
-    QueueReply::Restored { session, id, result: result.map_err(Some), listed, removed }
+    QueueReply::Restored { session, id, result: result.map_err(Some), hidden, listed, removed }
 }
 
 /// The restore's answer: the queue as the server lists it now, or, refused, the words back in

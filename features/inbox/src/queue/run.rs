@@ -141,6 +141,7 @@ pub enum QueueReply {
         session: String,
         id: String,
         result: Result<(), Option<WireError>>,
+        hidden: Vec<String>,
         listed: Listing,
         removed: super::Removed,
     },
@@ -184,11 +185,22 @@ pub fn execute_rewrite(srv: &Server, task: RewriteTask, on_progress: impl Fn(Que
     QueueReply::Finished { session, attempt, ok, hidden, why, listed }
 }
 
+/// Each Hidden is a confirmed HTTP cancellation, even if the next one failed.
+/// Retire it before a listing can retain the echo or settlement can pump the outbox.
+pub(super) fn retire_cancelled(host: &mut dyn QueueHost, session: &str, hidden: &[String]) {
+    if !hidden.is_empty() && let Some(sf) = host.send_failed_mut() {
+        for id in hidden {
+            super::send_failed::drop_cancelled(sf, session, id);
+        }
+    }
+}
+
 /// Applies a [`QueueReply`] back onto `host` on the UI thread.
 pub fn apply_reply(host: &mut dyn QueueHost, reply: QueueReply, tx: &mut Tx) {
     match reply {
         QueueReply::Progress { session, attempt, progress } => queue_progress(host, &session, attempt, progress),
         QueueReply::Finished { session, attempt, ok, hidden, why, listed } => {
+            retire_cancelled(host, &session, &hidden);
             host.queue_runs_mut().remove(&session, attempt);
             let had_listed = listed.apply(host, &session);
             let now = host.clock();
@@ -204,7 +216,8 @@ pub fn apply_reply(host: &mut dyn QueueHost, reply: QueueReply, tx: &mut Tx) {
             super::sync_queue(host, &session, None);
             super::transfer::reconcile(host, &session);
         }
-        QueueReply::Restored { session, id, result, listed, removed } => {
+        QueueReply::Restored { session, id, result, hidden, listed, removed } => {
+            retire_cancelled(host, &session, &hidden);
             listed.apply(host, &session);
             super::restore::apply_restored(host, &session, &id, result, removed);
         }

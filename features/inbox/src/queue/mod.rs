@@ -504,6 +504,8 @@ fn poll_timers_inner(host: &mut dyn QueueHost, tx: &mut Tx, arm_wake: bool) -> b
             Some((attempt, _)) => host.queue_runs().progress(&session, *attempt),
             None => (Stage::Running, Vec::new()),
         };
+        // A settled rewrite can finish here while its listing is still in flight.
+        run::retire_cancelled(host, &session, &hidden);
         step_queue(host, &session, Event::Tick { now, stage, hidden });
         if !matches!(stage, Stage::Committed | Stage::Settled)
             && let Some((attempt, _)) = running
