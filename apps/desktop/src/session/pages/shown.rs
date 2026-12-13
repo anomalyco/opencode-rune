@@ -99,12 +99,7 @@ impl crate::App {
     /// non-monotonic IDs (such as automation prompts `msg_aut_*`) may sort past `to` in either
     /// direction (`opencode#68219`).
     pub(crate) fn reread_inbox(&mut self, sid: &str) {
-        if matches!(&*self.source, crate::Source::Live { requests: Some(_), .. }) {
-            let req = self.inbox_request(sid);
-            if let crate::Source::Live { requests: Some(r), .. } = &*self.source {
-                r.send(req).ok();
-            }
-        }
+        self.send_inbox_request(sid);
     }
 
     /// Resets stored pagination cursors after server-confirmed revert or compaction events and

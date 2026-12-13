@@ -208,8 +208,12 @@ pub struct Inbox {
     pub items: Vec<InboxItem>,
     /// True once a full server inbox listing (`replace` / `merge_listed`) has synced this session's inbox.
     pub synced: bool,
-    /// True while an async `Request::Inbox` read is in flight so mid-burst SSE events don't prune `tombstones` early.
-    list_pending: bool,
+    /// Owner-scoped in-flight `Request::Inbox` reads `(owner, count)`. Empty `Vec` (`0` heap bytes)
+    /// at rest so mid-burst SSE events, tab closes, and memory sweeps keep entries until settled.
+    pending_reads: Vec<(u64, u32)>,
+    /// Minimum `since` revision accepted by [`Self::end_list_read`] so stale replies from before
+    /// creation or [`Self::clear_list_reads`] never decrement a newer read's count.
+    reads_floor_rev: u64,
     /// The id of a compaction the server admitted but hasn't started.
     pub compaction: Option<String>,
     /// Background shells and subagents that came back, in admission order: the notices
@@ -235,7 +239,8 @@ impl Default for Inbox {
         Self {
             items: Vec::new(),
             synced: false,
-            list_pending: false,
+            pending_reads: Vec::new(),
+            reads_floor_rev: rev,
             compaction: None,
             notices: Vec::new(),
             notice_effects: Vec::new(),
@@ -255,7 +260,8 @@ impl Clone for Inbox {
         Self {
             items: self.items.clone(),
             synced: self.synced,
-            list_pending: self.list_pending,
+            pending_reads: self.pending_reads.clone(),
+            reads_floor_rev: self.reads_floor_rev,
             compaction: self.compaction.clone(),
             notices: self.notices.clone(),
             notice_effects: self.notice_effects.clone(),
@@ -273,38 +279,76 @@ impl Clone for Inbox {
 impl Inbox {
     /// Process-monotonic revision at which this `Inbox` instance was created.
     #[inline]
-    pub fn created_rev(&self) -> u64 {
-        self.created_rev
-    }
+    pub fn created_rev(&self) -> u64 { self.created_rev }
 
     /// Current monotonic inbox revision.
     #[inline]
-    pub fn revision(&self) -> u64 {
+    pub fn revision(&self) -> u64 { self.revision }
+
+    /// True while any window/owner has an async `Request::Inbox` read in flight against this entry.
+    #[inline]
+    pub fn has_pending_list_read(&self) -> bool { !self.pending_reads.is_empty() }
+
+    /// True while `owner` has an async `Request::Inbox` read in flight against this entry.
+    #[inline]
+    pub fn has_pending_list_read_for(&self, owner: u64) -> bool {
+        self.pending_reads.iter().any(|(o, c)| *o == owner && *c > 0)
+    }
+
+    /// Records an async `Request::Inbox` read for `owner` and returns the `since` revision it starts from.
+    pub fn begin_list_read(&mut self, owner: u64) -> u64 {
+        match self.pending_reads.iter_mut().find(|(o, _)| *o == owner) {
+            Some((_, count)) => *count = count.saturating_add(1),
+            None => self.pending_reads.push((owner, 1)),
+        }
         self.revision
     }
 
-    /// True while an async inbox listing read is in flight against this entry.
-    #[inline]
-    pub fn has_pending_list_read(&self) -> bool {
-        self.list_pending
+    /// Decrements `owner`'s in-flight list-read count when a read started at `since` settles.
+    pub fn end_list_read(&mut self, owner: u64, since: u64) -> bool {
+        if since < self.reads_floor_rev { return false; }
+        let Some(idx) = self.pending_reads.iter().position(|(o, _)| *o == owner) else { return false };
+        if self.pending_reads[idx].1 > 1 {
+            self.pending_reads[idx].1 -= 1;
+        } else {
+            self.pending_reads.swap_remove(idx);
+            if self.pending_reads.is_empty() { self.pending_reads = Vec::new(); }
+        }
+        true
     }
 
-    /// Marks an async inbox listing read in flight and returns the `since` revision it starts from.
-    #[inline]
-    pub fn begin_list_read(&mut self) -> u64 {
-        self.list_pending = true;
-        self.revision
+    /// Releases all in-flight list reads owned by `owner` (when a window leaves its server peer).
+    pub fn release_list_reads(&mut self, owner: u64) -> bool {
+        let Some(idx) = self.pending_reads.iter().position(|(o, _)| *o == owner) else { return false };
+        self.pending_reads.swap_remove(idx);
+        if self.pending_reads.is_empty() { self.pending_reads = Vec::new(); }
+        true
+    }
+
+    /// Clears all in-flight list reads across owners on server reset or disconnect.
+    pub fn clear_list_reads(&mut self) -> bool {
+        if self.pending_reads.is_empty() { return false; }
+        self.pending_reads = Vec::new();
+        self.reads_floor_rev = self.bump_revision();
+        true
+    }
+
+    /// Merges any in-flight list-read counts from `from` when absorbing a joining window's store.
+    pub fn absorb_pending_list_reads(&mut self, from: &Self) {
+        for &(owner, count) in &from.pending_reads {
+            if count == 0 { continue; }
+            match self.pending_reads.iter_mut().find(|(o, _)| *o == owner) {
+                Some((_, slot)) => *slot = slot.saturating_add(count),
+                None => self.pending_reads.push((owner, count)),
+            }
+        }
     }
 
     /// Shared read-only revision handle for stamping off-thread list reads right before `GET /inbox`.
-    pub fn revision_handle(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.shared_rev)
-    }
+    pub fn revision_handle(&self) -> Arc<AtomicU64> { Arc::clone(&self.shared_rev) }
 
     /// Last mutation revision of currently present item `id`, if any.
-    pub fn item_revision(&self, id: &str) -> Option<u64> {
-        self.item_revs.get(id).copied()
-    }
+    pub fn item_revision(&self, id: &str) -> Option<u64> { self.item_revs.get(id).copied() }
 
     /// Revision at which `id` was most recently removed, cancelled, or delivered.
     pub fn tombstone_revision(&self, id: &str) -> Option<u64> {
@@ -319,7 +363,9 @@ impl Inbox {
         };
         let tomb_base = self.tombstones.capacity().saturating_mul(size_of::<(String, u64)>());
         let tomb = self.tombstones.iter().fold(tomb_base, |acc, (k, _)| acc.saturating_add(k.capacity()));
+        let reads = self.pending_reads.capacity().saturating_mul(size_of::<(u64, u32)>());
         size_of::<AtomicU64>()
+            .saturating_add(reads)
             .saturating_add(map_bytes(&self.item_revs))
             .saturating_add(map_bytes(&self.notice_revs))
             .saturating_add(tomb)
@@ -440,7 +486,7 @@ impl Inbox {
     /// True when the entry holds no active items/compaction/notices/effects, has no pending list read,
     /// and has never synced a listing.
     pub fn is_prunable(&self) -> bool {
-        !self.synced && !self.list_pending && self.is_empty()
+        !self.synced && !self.has_pending_list_read() && self.is_empty()
     }
 
     /// Steps the waiting notice `id` (or a new one, when admitted), dropping it once it's done.
@@ -572,7 +618,6 @@ impl Inbox {
     /// and compaction state untouched since `since` and respecting terminal tombstones newer than
     /// `since`. Returns items that were present before the merge and dropped by it.
     pub fn merge_listed(&mut self, rows: &[Value], since: u64) -> Vec<InboxItem> {
-        self.list_pending = false;
         self.synced = true;
         let rev = self.bump_revision();
         if self.compaction_rev <= since {

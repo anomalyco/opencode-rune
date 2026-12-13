@@ -26,7 +26,7 @@ use self::maintenance::{
     run_tail_hooks, sweep_media_store, take_periodic_mode, take_rested_due,
     trim_media_after_tab_close,
 };
-pub(crate) use self::soak::prune_empty_inbox;
+pub(crate) use self::soak::{prune_empty_inbox, prune_settled_inbox, trim_inboxes_map};
 use self::sweep::{
     InputActivity, InputEvent, MemorySweep, SweepEffect, SweepEvent, step_input_activity,
     step_sweep,

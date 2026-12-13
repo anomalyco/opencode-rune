@@ -15,7 +15,7 @@ use rune::time::Instant;
 
 use super::machines::{Bridge, BridgeEffect, BridgeEvent, HistoryEvent};
 use super::{Job, Key, Page};
-use crate::{App, Route, Source};
+use crate::{App, Route};
 
 /// Which read a page answers.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -287,11 +287,8 @@ impl App {
         if self.running.contains(id) {
             crate::reconnect::request_active(self, false);
         }
-        if self.inbox_busy(id) && matches!(&*self.source, Source::Live { requests: Some(_), .. }) {
-            let req = self.inbox_request(id);
-            if let Source::Live { requests: Some(r), .. } = &*self.source {
-                r.send(req).ok();
-            }
+        if self.inbox_busy(id) {
+            self.send_inbox_request(id);
         }
         self.reload_session(id);
         changed

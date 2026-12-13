@@ -62,7 +62,7 @@ rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
     // The `queue-3` scene with its first row held while its change is sent (a story's stage is
     // empty in a run without the storybook, so this is the one a headless release run can open).
     ("queue-sending", |s| {
-        super::scene(s, 3, false);
+        scene(s, 3, false);
         let crate::Route::Session { id, .. } = (*s.route).clone() else { return };
         hold_undo(s, &id, "msg_zzqueued0", "Then write up what changed in the PR description");
     }),
@@ -184,4 +184,91 @@ rune_register::register!(crate::stories::STORY_LIST: crate::stories::Story = [
         ..crate::stories::Story::session("Timeline/Pending to queue", &[replay(open_fly)])
     }
     .variants(FLY_VARIANTS),
+]);
+
+/// Timeline › Sends behind waiting steers: two steers wait, the run stops, and two more sends
+/// join them under Working, in the order the server delivers them all.
+mod behind_story {
+    use rune::Play;
+    use serde_json::json;
+
+    use crate::App;
+    use crate::stories::{Trigger, emit, replay, sid};
+
+    const WORDS: [&str; 4] = ["or did he give me stuff?", "can you check", "this is really weird", "what"];
+
+    const KEYS: &[Trigger] = &[
+        replay(open),
+        Trigger { key: 's', label: "Send", run: send },
+        Trigger { key: 'x', label: "Stop the run", run: stop },
+        Trigger { key: 'd', label: "Deliver the oldest", run: deliver },
+    ];
+
+    fn open(s: &mut App, tx: &mut Play<App>) {
+        s.finish_stream();
+        let id = sid(s);
+        s.running.insert(id);
+        tx.after(0.4, send);
+        tx.after(1.0, send);
+        tx.after(1.8, stop);
+        tx.after(2.4, send);
+        tx.after(3.0, send);
+        for k in 0..4 {
+            tx.after(4.2 + 0.1 * k as f64, deliver);
+        }
+    }
+
+    fn send(s: &mut App, tx: &mut Play<App>) {
+        let sent = s.inbox_for(&sid(s)).map_or(0, |i| i.items.len());
+        *s.composer = rune::TextEdit::new(WORDS[sent % WORDS.len()]);
+        s.send(tx);
+    }
+
+    fn stop(s: &mut App, tx: &mut Play<App>) {
+        emit(s, "session.execution.interrupted", json!({ "reason": "user" }), tx);
+    }
+
+    fn deliver(s: &mut App, tx: &mut Play<App>) {
+        let Some(id) = s.inbox_for(&sid(s)).and_then(|i| i.steering().next()).map(|i| i.id.clone()) else { return };
+        emit(s, "session.inbox.delivered", json!({ "inboxID": id }), tx);
+    }
+
+    rune_register::register!(crate::stories::STORY_LIST: crate::stories::Story = [
+        crate::stories::Story::session("Timeline/Sends behind waiting steers", KEYS),
+    ]);
+}
+
+/// The `queue*` scenes: the open session busy with `n` prompts queued, over the question dock
+/// when `ask`.
+pub fn scene(s: &mut App, n: usize, ask: bool) {
+    crate::scenes::busy_scene(s);
+    let crate::Route::Session { id, .. } = (*s.route).clone() else { return };
+    let words = ["Then write up what changed in the PR description", "And keep the retry budget as it is", "Bump the version and tag it"];
+    for k in 0..n {
+        let item = InboxItem { id: format!("msg_zzqueued{k}"), text: words[k % words.len()].into(), delivery: Delivery::Queue, files: Vec::new() };
+        s.inboxes.entry(id.clone()).or_default().upsert(item);
+    }
+    if ask {
+        let q = s.fixture_run.fixture["question"].clone();
+        s.apply_event("form.created", &q);
+    }
+}
+
+rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
+    // Busy with prompts queued above the composer or above the question dock;
+    // `queue-question-morph` answers the question at 1.5 s and asks again at 2.5 s.
+    ("queue", |s| scene(s, 1, false)),
+    ("queue-3", |s| scene(s, 3, false)),
+    // SCALE's queue sizes (harness/scale `queued_prompts`): a long queue over the composer.
+    ("queue-5", |s| scene(s, 5, false)),
+    ("queue-25", |s| scene(s, 25, false)),
+    ("queue-50", |s| scene(s, 50, false)),
+    ("queue-question", |s| scene(s, 1, true)),
+    ("queue-question-3", |s| scene(s, 3, true)),
+    ("queue-question-morph", |s| {
+        scene(s, 1, true);
+        let q = s.fixture_run.fixture["question"].clone();
+        let replied = serde_json::json!({ "id": q["id"], "sessionID": q["sessionID"] });
+        *s.fixture_run.playback = [(1.5, "form.replied".into(), replied), (2.5, "form.created".into(), q)].into();
+    }),
 ]);

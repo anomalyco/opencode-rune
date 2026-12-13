@@ -142,7 +142,7 @@ fn has_active_inbox_work(s: &App, server: &ServerKey, sid: &str) -> bool {
         || crate::queue::QueueHost::queue_runs(s).has_session(sid)
 }
 
-fn trim_inboxes_map(map: &mut std::collections::HashMap<String, opencode_kit::model::Inbox>) {
+pub(crate) fn trim_inboxes_map(map: &mut std::collections::HashMap<String, opencode_kit::model::Inbox>) {
     if map.is_empty() {
         if map.capacity() > 0 {
             *map = std::collections::HashMap::new();
@@ -175,6 +175,38 @@ pub(crate) fn prune_empty_inbox(s: &mut App, sid: &str) {
     trim_inboxes_map(&mut s.inboxes);
 }
 
+/// Drops an empty inbox entry with no remaining in-flight list reads once a `Request::Inbox`
+/// settles (or is rolled back/cleared) if no window, running session, ancestor tab, or active
+/// inbox write still holds `sid`.
+pub(crate) fn prune_settled_inbox(s: &mut App, sid: &str) {
+    if !Tracked::untracked(&s.inboxes)
+        .get(sid)
+        .is_some_and(|ib| ib.is_empty() && !ib.has_pending_list_read())
+    {
+        return;
+    }
+    let server = crate::servers::runtime::active(s);
+    if has_active_inbox_work(s, server, sid) {
+        return;
+    }
+    let win_id = &Tracked::untracked(&s.window).id;
+    if windows::any_other_window_unreported(win_id) {
+        return;
+    }
+    let other_shown = windows::other_windows_shown(win_id, server);
+    let running = Tracked::untracked(&s.running);
+    let kept = s.ancestors(sid).any(|anc| {
+        window_keeps_on_server(s, server, anc)
+            || running.contains(anc)
+            || other_shown.iter().any(|r| r == anc)
+    });
+    if kept {
+        return;
+    }
+    s.inboxes.remove(sid);
+    trim_inboxes_map(&mut s.inboxes);
+}
+
 /// Cleans per-window queue reveal channels, idle queue state, and empty shared `s.inboxes` entries
 /// when `sid` closes on `server`.
 pub(super) fn on_tab_closed_session(s: &mut App, server: &ServerKey, sid: &str, prune_shared: bool) {
@@ -193,7 +225,9 @@ pub(super) fn on_tab_closed_session(s: &mut App, server: &ServerKey, sid: &str, 
         }
     }
     if prune_shared
-        && Tracked::untracked(&s.inboxes).get(sid).is_some_and(opencode_kit::model::Inbox::is_empty)
+        && Tracked::untracked(&s.inboxes)
+            .get(sid)
+            .is_some_and(|ib| ib.is_empty() && !ib.has_pending_list_read())
         && !has_active_inbox_work(s, server, sid)
     {
         s.inboxes.remove(sid);
@@ -240,6 +274,7 @@ pub(super) fn prune_server_inboxes(
     }
     let keep_entry = |sid: &str, ib: &opencode_kit::model::Inbox| {
         !ib.is_empty()
+            || ib.has_pending_list_read()
             || window_keeps_on_server(s, server, sid)
             || extra_keep(sid)
             || other_shown.iter().any(|r| r == sid)
