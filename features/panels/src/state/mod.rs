@@ -1,11 +1,13 @@
 //! Side region per-session state, resolved strip projection, and query helpers.
 
 mod actions;
+mod close_guard;
 pub mod flight;
 mod focus;
 mod resolve;
 pub mod width_hold;
 
+pub use close_guard::{CLOSE_TAB_GUARD_QUIET_SECS, CloseTabGuard, CloseTabGuardEffect, CloseTabGuardEvent};
 pub use focus::{FocusMode, SideFocus, SideFocusEvent};
 pub use width_hold::{MouseClose, StripScroll, StripWidthHold, WidthHoldEvent, release_pane_width_hold, release_strip_width_holds};
 
@@ -222,68 +224,6 @@ impl EdgeFlight {
                 Self::Idle | Self::Flying { .. } => None,
             },
         }
-    }
-}
-
-/// Guards against a held or repeated `⌘W` closing the session tab right after emptying the side
-/// region (`packages/app/src/session/commands/machine.ts` `CloseTabGuardState`,
-/// `packages/app/src/session/commands/use-session-commands.tsx:161-213,464-482`).
-///
-/// Opening a side/bottom tab or reopening the side region disarms it, matching Desktop's
-/// `layout.synced` (`machine.ts:220-225`) and `file.close` `when` guard (`use-session-commands.tsx:470`),
-/// so a tab opened by pointer or menu is closed normally by the next `⌘W`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum CloseTabGuard {
-    #[default]
-    Disarmed,
-    /// Armed after `⌘W` closed the side region's last tab; swallows repeated `⌘W` until another
-    /// key is pressed or a foreground user action opens/focuses a panel tab or region.
-    Armed,
-}
-
-/// Events driving [`CloseTabGuard`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CloseTabGuardEvent {
-    /// Closing a tab via `⌘W` emptied or shut the side region.
-    Emptied,
-    /// A key event reached the panels key handler (`is_close`: matches `Bind::TabClose`).
-    KeyDown { is_close: bool },
-    /// A foreground action opened/selected a panel tab or reopened/focused the side region.
-    RegionOpened,
-}
-
-/// Effects returned by [`CloseTabGuard::step`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CloseTabGuardEffect {
-    /// Swallow this `⌘W` so it does not fall through and close the session tab.
-    Swallow,
-    /// Let the key continue normally.
-    Pass,
-}
-
-impl CloseTabGuard {
-    pub fn is_armed(self) -> bool {
-        matches!(self, Self::Armed)
-    }
-
-    /// Pure transition: computes `(next_state, effect)` without mutating `self`.
-    pub fn next(self, event: CloseTabGuardEvent) -> (Self, CloseTabGuardEffect) {
-        match (self, event) {
-            (_, CloseTabGuardEvent::Emptied) => (Self::Armed, CloseTabGuardEffect::Pass),
-            (Self::Armed, CloseTabGuardEvent::KeyDown { is_close: true }) => (Self::Armed, CloseTabGuardEffect::Swallow),
-            (Self::Armed, CloseTabGuardEvent::KeyDown { is_close: false } | CloseTabGuardEvent::RegionOpened) => {
-                (Self::Disarmed, CloseTabGuardEffect::Pass)
-            }
-            (Self::Disarmed, CloseTabGuardEvent::KeyDown { .. } | CloseTabGuardEvent::RegionOpened) => {
-                (Self::Disarmed, CloseTabGuardEffect::Pass)
-            }
-        }
-    }
-
-    pub fn step(&mut self, event: CloseTabGuardEvent) -> CloseTabGuardEffect {
-        let (next, effect) = self.next(event);
-        *self = next;
-        effect
     }
 }
 
