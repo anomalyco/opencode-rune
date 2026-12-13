@@ -4,7 +4,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { gitLsFiles } from "./rust-scan.mjs";
+import { gitLsFiles, gitPrefix } from "./rust-scan.mjs";
 
 const root = join(fileURLToPath(new URL("../..", import.meta.url)));
 const WARN = 40;
@@ -135,6 +135,7 @@ if (update) {
 let errors = 0;
 let warns = 0;
 const gh = process.env.GITHUB_ACTIONS === "true";
+const ghPrefix = gh ? gitPrefix(root) : "";
 const rows = [];
 const sorted = [...found.entries()].sort((a, b) => b[1].count - a[1].count || a[0].localeCompare(b[0]));
 
@@ -149,7 +150,10 @@ for (const [k, { count: n, hint }] of sorted) {
       errors++;
       const limStr = limit !== undefined && limit < 1e9 ? `; limit ${limit}` : "";
       rows.push(`${String(n).padStart(6)}  ERROR  ${k} (${hint}${limStr})`);
-      if (gh) console.log(`::error file=${k}::${n} files: ${hint}`);
+      if (gh) {
+        const annFile = ghPrefix ? `${ghPrefix}${k.replace(/^\.\//, "")}` : k;
+        console.log(`::error file=${annFile}::${n} files: ${hint}`);
+      }
     }
   } else {
     warns++;
