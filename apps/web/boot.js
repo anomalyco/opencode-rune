@@ -172,28 +172,72 @@ function clearOfflineReloadGuard() {
 }
 
 // Explicit Wasm load & offline recovery state machine:
-// `idle | retryingOffline | loading | loadingRetry | ready | failed(cause: 'offlinePoisoned' | 'offline' | 'wasmMismatch' | 'fatal') | reloading`.
+// `idle | retryingOffline | loading | loadingRetry | ready | failed(cause) | failedRetry(cause) | reloading`.
 let wasmLoadSeq = 0;
 let wasmState = { kind: 'idle', appModule: null };
 const isLoadingWasm = state => state.kind === 'loading' || state.kind === 'loadingRetry';
+const isFailedWasm = state => state.kind === 'failed' || state.kind === 'failedRetry';
+function classifyWasmFailure({ stage: failStage, failedOnline, online, isMismatch }) {
+  const offline = !online || !failedOnline;
+  if (failStage === 'module' && offline) return 'offlinePoisoned';
+  if (offline) return 'offline';
+  if (isMismatch) return 'wasmMismatch';
+  return 'fatal';
+}
+function unpackWasmFailure(caught) {
+  if (caught && typeof caught === 'object' && 'error' in caught && 'stage' in caught) {
+    return { error: caught.error, stage: caught.stage, failedOnline: !!caught.online };
+  }
+  return { error: caught, stage: 'init', failedOnline: navigator.onLine };
+}
 function stepWasmLoad(state, event) {
   switch (event.type) {
-    case 'ensureLoad': {
+    case 'startEager': {
+      if (state.kind !== 'idle') return { state, effects: [] };
+      const next = {
+        kind: 'loading',
+        attemptId: event.attemptId,
+        appModule: state.appModule ?? null,
+        moduleStatus: 'pending',
+        compiled: null,
+        ready: null,
+      };
+      return { state: next, effects: [{ type: 'startLoad', attemptId: event.attemptId, appModule: next.appModule }] };
+    }
+    case 'ensureBootLoad': {
       if (isLoadingWasm(state) || state.kind === 'ready' || state.kind === 'reloading') {
         return { state, effects: [] };
       }
-      if (state.kind === 'failed') {
+      if (isFailedWasm(state)) {
         if (state.cause === 'offlinePoisoned' && event.online && event.canReloadPoisoned) {
           return { state: { kind: 'reloading' }, effects: [{ type: 'reloadForPoisonedModule' }] };
         }
-        if (state.cause === 'wasmMismatch' && event.online && !event.isPlayground) {
-          return { state, effects: [{ type: 'reuseFailed' }] };
+        if (state.cause === 'wasmMismatch') {
+          return {
+            state,
+            effects: [event.online && !event.isPlayground
+              ? { type: 'recoverWasmMismatch', error: state.error }
+              : { type: 'showFatalError', error: state.error }],
+          };
         }
+        if (event.online) {
+          const next = {
+            kind: 'loadingRetry',
+            attemptId: event.attemptId,
+            appModule: state.appModule ?? null,
+            moduleStatus: 'pending',
+            compiled: null,
+            ready: null,
+          };
+          return { state: next, effects: [{ type: 'startLoad', attemptId: event.attemptId, appModule: next.appModule }] };
+        }
+        return { state, effects: [{ type: 'showOffline', error: state.error }] };
       }
       const next = {
         kind: state.kind === 'retryingOffline' ? 'loadingRetry' : 'loading',
         attemptId: event.attemptId,
         appModule: state.appModule ?? null,
+        moduleStatus: 'pending',
         compiled: null,
         ready: null,
       };
@@ -203,55 +247,72 @@ function stepWasmLoad(state, event) {
       if (!isLoadingWasm(state) || state.attemptId !== event.attemptId) return { state, effects: [] };
       return { state: { ...state, compiled: event.compiled, ready: event.ready }, effects: [] };
     }
-    case 'loadSucceeded': {
+    case 'loadSettledOk': {
       if (!isLoadingWasm(state) || state.attemptId !== event.attemptId) return { state, effects: [] };
       return {
-        state: { kind: 'ready', appModule: event.appModule, compiled: state.compiled, ready: state.ready },
+        state: { kind: 'ready', attemptId: state.attemptId, appModule: event.appModule, compiled: state.compiled, ready: state.ready },
         effects: [{ type: 'clearOfflineReloadGuard' }],
       };
     }
-    case 'loadFailed': {
+    case 'loadSettledErr': {
+      if (!isLoadingWasm(state) || state.attemptId !== event.attemptId) return { state, effects: [] };
+      const effectiveStage = state.moduleStatus === 'offlineFailed' ? 'module' : event.stage;
+      const cause = classifyWasmFailure({ ...event, stage: effectiveStage });
+      const kind = state.kind === 'loadingRetry' ? 'failedRetry' : 'failed';
+      return {
+        state: { kind, attemptId: state.attemptId, appModule: state.appModule ?? null, error: event.error, cause },
+        effects: [],
+      };
+    }
+    case 'moduleImportFailed': {
+      if (isLoadingWasm(state) && state.attemptId === event.attemptId && !event.online) {
+        return { state: { ...state, moduleStatus: 'offlineFailed' }, effects: [] };
+      }
+      if (isFailedWasm(state) && state.attemptId === event.attemptId && state.cause === 'offline' && !event.online) {
+        return { state: { ...state, cause: 'offlinePoisoned' }, effects: [] };
+      }
+      return { state, effects: [] };
+    }
+    case 'bootLoadFailed': {
       if (state.kind === 'reloading') return { state, effects: [] };
-      if (isLoadingWasm(state) && state.attemptId !== event.attemptId) return { state, effects: [] };
-      const offline = !event.online || event.offlineFailure;
-      const cause = event.moduleFailed && offline
-        ? 'offlinePoisoned'
-        : offline
-          ? 'offline'
-          : event.isMismatch
-            ? 'wasmMismatch'
-            : 'fatal';
+      if (event.attemptId !== null && 'attemptId' in state && state.attemptId !== event.attemptId) {
+        return { state, effects: [] };
+      }
+      const isRetry = state.kind === 'loadingRetry' || state.kind === 'failedRetry';
+      const effectiveStage = isLoadingWasm(state) && state.moduleStatus === 'offlineFailed' ? 'module' : event.stage;
+      const cause = isFailedWasm(state)
+        ? (!event.online && state.cause === 'fatal' ? 'offline' : state.cause)
+        : classifyWasmFailure({ ...event, stage: effectiveStage });
       const appModule = state.appModule ?? null;
-      if ((cause === 'offline' || cause === 'offlinePoisoned') && event.online) {
-        if (cause === 'offlinePoisoned' && event.canReloadPoisoned) {
-          return { state: { kind: 'reloading' }, effects: [{ type: 'reloadForPoisonedModule' }] };
-        }
-        if (state.kind !== 'loadingRetry' && state.kind !== 'retryingOffline') {
-          return {
-            state: { kind: 'retryingOffline', appModule },
-            effects: [{ type: 'retryOfflineBoot' }],
-          };
-        }
+      const nextFailedKind = isRetry ? 'failedRetry' : 'failed';
+      if (cause === 'offlinePoisoned' && event.online && event.canReloadPoisoned) {
+        return { state: { kind: 'reloading' }, effects: [{ type: 'reloadForPoisonedModule' }] };
+      }
+      if ((cause === 'offline' || cause === 'offlinePoisoned') && event.online && !isRetry) {
+        return {
+          state: { kind: 'retryingOffline', appModule },
+          effects: [{ type: 'retryOfflineBoot' }],
+        };
       }
       if (cause === 'offline' || cause === 'offlinePoisoned') {
         return {
-          state: { kind: 'failed', appModule, error: event.error, cause, ready: null },
+          state: { kind: nextFailedKind, attemptId: event.attemptId, appModule, error: event.error, cause },
           effects: [{ type: 'showOffline', error: event.error }],
         };
       }
       if (cause === 'wasmMismatch' && event.online && !event.isPlayground) {
         return {
-          state: { kind: 'failed', appModule, error: event.error, cause, ready: null },
+          state: { kind: nextFailedKind, attemptId: event.attemptId, appModule, error: event.error, cause },
           effects: [{ type: 'recoverWasmMismatch', error: event.error }],
         };
       }
       return {
-        state: { kind: 'failed', appModule, error: event.error, cause, ready: null },
+        state: { kind: nextFailedKind, attemptId: event.attemptId, appModule, error: event.error, cause },
         effects: [{ type: 'showFatalError', error: event.error }],
       };
     }
     case 'retryFromOffline': {
-      if (state.kind === 'failed' && state.cause === 'offlinePoisoned' && event.online && event.canReloadPoisoned) {
+      if (isFailedWasm(state) && state.cause === 'offlinePoisoned' && event.online && event.canReloadPoisoned) {
         return { state: { kind: 'reloading' }, effects: [{ type: 'reloadForPoisonedModule' }] };
       }
       return {
@@ -265,32 +326,52 @@ function stepWasmLoad(state, event) {
 }
 
 function startWasmPromises(attemptId, cachedAppModule) {
-  const meta = { moduleFailed: false, offlineFailure: false };
   const fetched = download(wasmUrl);
   const appModule = cachedAppModule
     ? Promise.resolve(cachedAppModule)
-    : import('./app.js').catch(err => {
-        meta.moduleFailed = true;
-        if (!navigator.onLine) meta.offlineFailure = true;
-        throw err;
+    : import('./app.js').catch(error => {
+        throw { stage: 'module', online: navigator.onLine, error };
       });
-  appModule.catch(() => {});
-  const compiled = typeof WebAssembly.compileStreaming === 'function'
-    ? WebAssembly.compileStreaming(fetched).catch(err => {
-        if (!navigator.onLine) { meta.offlineFailure = true; throw err; }
+  appModule.catch(() => {
+    dispatchWasmLoad({ type: 'moduleImportFailed', attemptId, online: navigator.onLine });
+  });
+  const compiled = (typeof WebAssembly.compileStreaming === 'function'
+    ? WebAssembly.compileStreaming(fetched).catch(error => {
+        if (!navigator.onLine) throw { stage: 'wasm', online: false, error };
         return download(wasmUrl);
       })
-    : fetched;
-  compiled.catch(() => { if (!navigator.onLine) meta.offlineFailure = true; });
-  const ready = Promise.all([appModule, compiled]).then(async ([app, mod]) => {
-    const wasm = await app.default({ module_or_path: mod });
-    globalThis.__runeWasm = wasm;
-    return { app, wasm, meta };
-  }, err => {
-    if (!navigator.onLine) meta.offlineFailure = true;
-    throw { error: err, meta };
+    : fetched
+  ).catch(error => {
+    if (error && typeof error === 'object' && 'stage' in error) throw error;
+    throw { stage: 'wasm', online: navigator.onLine, error };
   });
-  ready.catch(() => {});
+  const ready = Promise.all([appModule, compiled])
+    .then(async ([app, mod]) => {
+      const wasm = await app.default({ module_or_path: mod });
+      globalThis.__runeWasm = wasm;
+      return { app, wasm };
+    })
+    .catch(caught => {
+      if (caught && typeof caught === 'object' && 'stage' in caught) throw caught;
+      throw { stage: 'init', online: navigator.onLine, error: caught };
+    });
+  ready.then(
+    ({ app }) => {
+      dispatchWasmLoad({ type: 'loadSettledOk', attemptId, appModule: app });
+    },
+    (caught) => {
+      const failure = unpackWasmFailure(caught);
+      dispatchWasmLoad({
+        type: 'loadSettledErr',
+        attemptId,
+        error: failure.error,
+        stage: failure.stage,
+        failedOnline: failure.failedOnline,
+        online: navigator.onLine,
+        isMismatch: isWasmMismatchError(failure.error),
+      });
+    },
+  );
   return { attemptId, compiled, ready };
 }
 
@@ -300,8 +381,7 @@ function dispatchWasmLoad(event) {
   for (const effect of effects) {
     if (effect.type === 'startLoad') {
       const { compiled, ready } = startWasmPromises(effect.attemptId, effect.appModule);
-      const attached = stepWasmLoad(wasmState, { type: 'attachPromises', attemptId: effect.attemptId, compiled, ready });
-      wasmState = attached.state;
+      dispatchWasmLoad({ type: 'attachPromises', attemptId: effect.attemptId, compiled, ready });
     } else if (effect.type === 'clearOfflineReloadGuard') {
       clearOfflineReloadGuard();
     } else if (effect.type === 'reloadForPoisonedModule') {
@@ -311,7 +391,7 @@ function dispatchWasmLoad(event) {
   return effects;
 }
 if (!needsSlash && hasJspi) {
-  dispatchWasmLoad({ type: 'ensureLoad', attemptId: ++wasmLoadSeq, online: navigator.onLine, canReloadPoisoned: canReloadForPoisonedModule(), isPlayground });
+  dispatchWasmLoad({ type: 'startEager', attemptId: ++wasmLoadSeq });
 }
 
 const cores = navigator.hardwareConcurrency ?? 2;
@@ -582,6 +662,7 @@ const auth = createAuthRuntime({
   stage,
   postDiag,
   getServer: () => server,
+  setServer: v => { server = v; },
   getPassword: () => password,
   setHostedByServer: v => { hostedByServer = v; },
   isHostedByServer: () => hostedByServer,
@@ -631,22 +712,57 @@ async function boot() {
     else if (bootPhase.kind === 'readyVerified') { try { auth.startFirstReads(); } catch {} }
     else auth.clearFirstReads();
   }
+  const failBootWithError = (error) => {
+    abortPendingBoot();
+    stopWarming();
+    auth.clearFirstReads();
+    const text = error instanceof Error ? error.message : String(error);
+    offline.dispatch({ type: 'clear' });
+    setStatus({ kind: 'error', text });
+    if (!isPlayground) { sw.ensureServiceWorkerWatched({ update: true }); unstarted('start-error', text); }
+    stage('error', text);
+    console.error(error);
+  };
+  const applyWasmBootEffects = async (effects) => {
+    for (const effect of effects) {
+      if (effect.type === 'reloadForPoisonedModule') { abortPendingBoot(); return true; }
+      if (effect.type === 'retryOfflineBoot') { abortPendingBoot(); retryLocaleIfNeeded(); boot(); return true; }
+      if (effect.type === 'showOffline') {
+        abortPendingBoot();
+        stopWarming();
+        auth.clearFirstReads();
+        offline.dispatch({ type: 'fail', onOnline: () => offline.dispatch({ type: 'retry' }) });
+        stage('offline', effect.error instanceof Error ? effect.error.message : String(effect.error));
+        return true;
+      }
+      if (effect.type === 'recoverWasmMismatch') {
+        if (await sw.recoverFromWasmMismatch(effect.error)) { abortPendingBoot(); return true; }
+        if (seq !== bootSeq || bootPhase.kind === 'rejected' || bootPhase.kind === 'signedOut') { abortPendingBoot(); return true; }
+        failBootWithError(effect.error);
+        return true;
+      }
+      if (effect.type === 'showFatalError') {
+        failBootWithError(effect.error);
+        return true;
+      }
+    }
+    return false;
+  };
   try {
     if (!hasJspi) { await messagesReady; throw new Error(say('rune.web.needsJspi')); }
     const loadEffects = dispatchWasmLoad({
-      type: 'ensureLoad',
+      type: 'ensureBootLoad',
       attemptId: ++wasmLoadSeq,
       online: navigator.onLine,
       canReloadPoisoned: canReloadForPoisonedModule(),
       isPlayground,
     });
-    if (loadEffects.some(e => e.type === 'reloadForPoisonedModule')) { abortPendingBoot(); return; }
-    if (loadEffects.some(e => e.type === 'reuseFailed')) throw wasmState.error;
-    if (isLoadingWasm(wasmState)) loadAttemptId = wasmState.attemptId;
+    if (wasmState.kind === 'reloading') { abortPendingBoot(); return; }
+    if (await applyWasmBootEffects(loadEffects)) return;
+    if (isLoadingWasm(wasmState) || wasmState.kind === 'ready') loadAttemptId = wasmState.attemptId;
     const readyPromise = wasmState.ready;
     const { app } = await readyPromise;
     if (seq !== bootSeq || bootPhase.kind === 'rejected' || bootPhase.kind === 'signedOut') { abortPendingBoot(); return; }
-    if (loadAttemptId !== null) dispatchWasmLoad({ type: 'loadSucceeded', attemptId: loadAttemptId, appModule: app });
     compiled = true;
     stage('compiled');
     await localeLoadPromise;
@@ -714,41 +830,22 @@ async function boot() {
   } catch (caught) {
     abortPendingBoot();
     if (seq !== bootSeq || bootPhase.kind === 'rejected' || bootPhase.kind === 'signedOut') return;
-    stopWarming();
-    auth.clearFirstReads();
-    const error = caught && typeof caught === 'object' && 'error' in caught && 'meta' in caught ? caught.error : caught;
-    const meta = caught && typeof caught === 'object' && 'meta' in caught ? caught.meta : { moduleFailed: false, offlineFailure: false };
-    const text = error instanceof Error ? error.message : String(error);
+    const failure = unpackWasmFailure(caught);
     if (!compiled && hasJspi) {
       const effects = dispatchWasmLoad({
-        type: 'loadFailed',
+        type: 'bootLoadFailed',
         attemptId: loadAttemptId,
-        error,
-        moduleFailed: !!meta.moduleFailed,
-        offlineFailure: !!meta.offlineFailure,
+        error: failure.error,
+        stage: failure.stage,
+        failedOnline: failure.failedOnline,
         online: navigator.onLine,
-        isMismatch: isWasmMismatchError(error),
+        isMismatch: isWasmMismatchError(failure.error),
         canReloadPoisoned: canReloadForPoisonedModule(),
         isPlayground,
       });
-      for (const effect of effects) {
-        if (effect.type === 'reloadForPoisonedModule') return;
-        if (effect.type === 'retryOfflineBoot') { retryLocaleIfNeeded(); boot(); return; }
-        if (effect.type === 'showOffline') {
-          offline.dispatch({ type: 'fail', onOnline: () => offline.dispatch({ type: 'retry' }) });
-          stage('offline', text);
-          return;
-        }
-        if (effect.type === 'recoverWasmMismatch') {
-          if (await sw.recoverFromWasmMismatch(effect.error)) return;
-        }
-      }
+      if (await applyWasmBootEffects(effects)) return;
     }
-    offline.dispatch({ type: 'clear' });
-    setStatus({ kind: 'error', text });
-    if (!isPlayground) { sw.ensureServiceWorkerWatched({ update: true }); unstarted('start-error', text); }
-    stage('error', text);
-    console.error(error);
+    failBootWithError(failure.error);
   }
 }
 

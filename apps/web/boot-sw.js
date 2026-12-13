@@ -22,47 +22,53 @@ export function stepSwUpdate(state, event) {
   switch (event.type) {
     case 'waiting':
       if (!event.worker || state.kind === 'reloading' || state.kind === 'applying' || state.kind === 'superseded') {
-        return { state, effect: 'none' };
+        return { state, effects: [] };
       }
       if ((state.kind === 'ready' || state.kind === 'dismissed') && state.worker === event.worker) {
-        return { state, effect: 'none' };
+        return { state, effects: [] };
       }
-      return { state: { kind: 'ready', worker: event.worker }, effect: 'show' };
+      return { state: { kind: 'ready', worker: event.worker }, effects: [{ type: 'show' }] };
     case 'dismiss':
       if (state.kind === 'ready') {
-        return { state: { kind: 'dismissed', worker: state.worker }, effect: 'hide' };
+        return { state: { kind: 'dismissed', worker: state.worker }, effects: [{ type: 'hide' }] };
       }
       if (state.kind === 'superseded') {
-        return { state: { kind: 'supersededDismissed' }, effect: 'hide' };
+        return { state: { kind: 'supersededDismissed' }, effects: [{ type: 'hide' }] };
       }
-      return { state, effect: 'none' };
+      return { state, effects: [] };
     case 'reload':
       if (state.kind === 'superseded') {
-        return { state: { kind: 'reloading' }, effect: 'reload' };
+        return { state: { kind: 'reloading' }, effects: [{ type: 'reload' }] };
       }
-      if (state.kind !== 'ready') return { state, effect: 'none' };
+      if (state.kind !== 'ready') return { state, effects: [] };
       if (state.worker.state === 'activated' || event.controller === state.worker) {
-        return { state: { kind: 'reloading' }, effect: 'reload' };
+        return { state: { kind: 'reloading' }, effects: [{ type: 'reload' }] };
       }
-      return { state: { kind: 'applying', worker: state.worker }, effect: 'skipWaiting', worker: state.worker };
+      return { state: { kind: 'applying', worker: state.worker }, effects: [{ type: 'skipWaiting', worker: state.worker }] };
+    case 'skipWaitingFailed':
+      if (state.kind !== 'applying') return { state, effects: [] };
+      return { state: { kind: 'reloading' }, effects: [{ type: 'reload' }] };
+    case 'forceReload':
+      if (state.kind === 'reloading') return { state, effects: [] };
+      return { state: { kind: 'reloading' }, effects: [{ type: 'reload' }] };
     case 'controllerchange':
-      if (state.kind === 'reloading') return { state, effect: 'none' };
+      if (state.kind === 'reloading') return { state, effects: [] };
       if (state.kind === 'applying') {
-        return { state: { kind: 'reloading' }, effect: 'reload' };
+        return { state: { kind: 'reloading' }, effects: [{ type: 'reload' }] };
       }
       // Only treat `controllerchange` as a sibling-tab upgrade when an existing active controller
       // was replaced by a genuinely different ServiceWorker instance.
       if (event.replaced) {
-        return { state: { kind: 'superseded' }, effect: 'show' };
+        return { state: { kind: 'superseded' }, effects: [{ type: 'show' }] };
       }
-      return { state, effect: 'none' };
+      return { state, effects: [] };
     case 'redundant':
       if ((state.kind === 'ready' || state.kind === 'dismissed' || state.kind === 'applying') && state.worker === event.worker) {
-        return { state: { kind: 'idle' }, effect: 'hide' };
+        return { state: { kind: 'idle' }, effects: [{ type: 'hide' }] };
       }
-      return { state, effect: 'none' };
+      return { state, effects: [] };
     default:
-      return { state, effect: 'none' };
+      return { state, effects: [] };
   }
 }
 
@@ -122,8 +128,84 @@ export function stepActivateWorker(state, event) {
   }
 }
 
+// Explicit one-shot Wasm mismatch recovery state machine:
+// `idle | checkingRegistration | waitingForUpdate | activatingWorker | clearingCaches | reloading`.
+export function stepWasmMismatchRecovery(state, event) {
+  switch (event.type) {
+    case 'start':
+      if (state.kind !== 'idle' || !event.eligible) {
+        return { state, effects: [{ type: 'finish', recovered: false }] };
+      }
+      return {
+        state: { kind: 'checkingRegistration' },
+        effects: [{ type: 'lookupRegistration' }],
+      };
+    case 'registrationResolved':
+      if (state.kind !== 'checkingRegistration') return { state, effects: [] };
+      if (!event.reg) {
+        return { state: { kind: 'idle' }, effects: [{ type: 'finish', recovered: false }] };
+      }
+      if (!event.canAttempt || !event.recorded) {
+        return {
+          state: { kind: 'idle' },
+          effects: [{ type: 'watchRegistration', reg: event.reg }, { type: 'finish', recovered: false }],
+        };
+      }
+      return {
+        state: { kind: 'waitingForUpdate', reg: event.reg },
+        effects: [
+          { type: 'watchRegistration', reg: event.reg },
+          { type: 'stageRecover' },
+          { type: 'waitForUpdate', reg: event.reg },
+        ],
+      };
+    case 'updateSettled':
+      if (state.kind !== 'waitingForUpdate') return { state, effects: [] };
+      if (event.update?.kind === 'controllerchange') {
+        return {
+          state: { kind: 'reloading' },
+          effects: [{ type: 'forceReload' }, { type: 'finish', recovered: true }],
+        };
+      }
+      if (event.update?.kind === 'waiting' && event.update.worker) {
+        return {
+          state: { kind: 'activatingWorker', reg: state.reg, worker: event.update.worker },
+          effects: [{ type: 'activateWorker', worker: event.update.worker }],
+        };
+      }
+      return {
+        state: { kind: 'clearingCaches' },
+        effects: [{ type: 'clearCaches' }],
+      };
+    case 'activationSettled':
+      if (state.kind !== 'activatingWorker') return { state, effects: [] };
+      if (event.activated) {
+        return {
+          state: { kind: 'reloading' },
+          effects: [{ type: 'forceReload' }, { type: 'finish', recovered: true }],
+        };
+      }
+      return {
+        state: { kind: 'clearingCaches' },
+        effects: [{ type: 'clearCaches' }],
+      };
+    case 'cachesCleared':
+      if (state.kind !== 'clearingCaches') return { state, effects: [] };
+      return {
+        state: { kind: 'reloading' },
+        effects: [{ type: 'forceReload' }, { type: 'finish', recovered: true }],
+      };
+    case 'failed':
+      if (state.kind === 'idle' || state.kind === 'reloading') return { state, effects: [] };
+      return { state: { kind: 'idle' }, effects: [{ type: 'finish', recovered: false }] };
+    default:
+      return { state, effects: [] };
+  }
+}
+
 export function createSwController({ needsSlash, isPlayground, build, stage }) {
   let swUpdate = { kind: 'idle' };
+  let mismatchRecovery = { kind: 'idle' };
   let swControlWired = false;
   let activeSwController = navigator.serviceWorker?.controller ?? null;
   let activeSwScriptUrl = activeSwController?.scriptURL ?? null;
@@ -133,7 +215,6 @@ export function createSwController({ needsSlash, isPlayground, build, stage }) {
   const updateBar = document.querySelector('#update');
   const updateReloadBtn = document.querySelector('#update-reload');
   const updateDismissBtn = document.querySelector('#update-dismiss');
-  let wasmMismatchRecovering = false;
 
   function reportClientBuildToSw(controller) {
     if (!controller || !build) return;
@@ -143,24 +224,25 @@ export function createSwController({ needsSlash, isPlayground, build, stage }) {
   }
 
   function dispatchSwUpdate(event) {
-    const { state, effect, worker } = stepSwUpdate(swUpdate, event);
+    const { state, effects } = stepSwUpdate(swUpdate, event);
     swUpdate = state;
-    if (effect === 'show') {
-      if (updateReloadBtn) updateReloadBtn.disabled = false;
-      if (updateBar) updateBar.hidden = false;
-    } else if (effect === 'hide') {
-      if (updateBar) updateBar.hidden = true;
-      if (updateReloadBtn) updateReloadBtn.disabled = false;
-    } else if (effect === 'skipWaiting') {
-      if (updateReloadBtn) updateReloadBtn.disabled = true;
-      try {
-        worker.postMessage({ type: 'SKIP_WAITING' });
-      } catch {
-        swUpdate = { kind: 'reloading' };
+    for (const effect of effects) {
+      if (effect.type === 'show') {
+        if (updateReloadBtn) updateReloadBtn.disabled = false;
+        if (updateBar) updateBar.hidden = false;
+      } else if (effect.type === 'hide') {
+        if (updateBar) updateBar.hidden = true;
+        if (updateReloadBtn) updateReloadBtn.disabled = false;
+      } else if (effect.type === 'skipWaiting') {
+        if (updateReloadBtn) updateReloadBtn.disabled = true;
+        try {
+          effect.worker.postMessage({ type: 'SKIP_WAITING' });
+        } catch {
+          dispatchSwUpdate({ type: 'skipWaitingFailed' });
+        }
+      } else if (effect.type === 'reload') {
         location.reload();
       }
-    } else if (effect === 'reload') {
-      location.reload();
     }
   }
 
@@ -368,34 +450,51 @@ export function createSwController({ needsSlash, isPlayground, build, stage }) {
 
   // One-shot self-healing recovery when an active Service Worker serves a stale `app.js` paired
   // with a newer `app_bg.wasm` (throwing `WebAssembly.LinkError`).
-  async function recoverFromWasmMismatch(error) {
-    if (needsSlash || isPlayground || wasmMismatchRecovering) return false;
-    if (!navigator.onLine || !isWasmMismatchError(error)) return false;
+  function recoverFromWasmMismatch(error) {
     const sw = navigator.serviceWorker;
-    if (!sw?.controller) return false;
-    const reg = await getScopedSwRegistration();
-    if (!reg) return false;
-    watchServiceWorkerRegistration(reg);
-    if (!canAttemptWasmMismatchReload()) return false;
-    if (!recordWasmMismatchReload()) return false;
-    wasmMismatchRecovering = true;
-    stage('recover', 'wasm-mismatch');
-    try {
-      const update = await waitForWaitingWorker(reg, sw, WASM_MISMATCH_UPDATE_TIMEOUT_MS);
-      let tookOver = update.kind === 'controllerchange';
-      if (!tookOver && update.kind === 'waiting' && update.worker) {
-        tookOver = await activateWaitingWorker(update.worker, sw, WASM_MISMATCH_ACTIVATE_TIMEOUT_MS);
-      }
-      if (!tookOver) await clearScopedSwCaches(expectedSwScope);
-      if (swUpdate.kind !== 'reloading') {
-        swUpdate = { kind: 'reloading' };
-        location.reload();
-      }
-      return true;
-    } catch {
-      wasmMismatchRecovering = false;
-      return false;
-    }
+    const eligible = !needsSlash && !isPlayground && navigator.onLine && isWasmMismatchError(error) && !!sw?.controller;
+    return new Promise(resolve => {
+      const dispatch = (event) => {
+        const { state, effects } = stepWasmMismatchRecovery(mismatchRecovery, event);
+        mismatchRecovery = state;
+        for (const effect of effects) {
+          if (effect.type === 'lookupRegistration') {
+            getScopedSwRegistration()
+              .then(reg => {
+                if (!reg) {
+                  dispatch({ type: 'registrationResolved', reg: null, canAttempt: false, recorded: false });
+                  return;
+                }
+                const canAttempt = canAttemptWasmMismatchReload();
+                const recorded = canAttempt ? recordWasmMismatchReload() : false;
+                dispatch({ type: 'registrationResolved', reg, canAttempt, recorded });
+              })
+              .catch(() => dispatch({ type: 'failed' }));
+          } else if (effect.type === 'watchRegistration') {
+            watchServiceWorkerRegistration(effect.reg);
+          } else if (effect.type === 'stageRecover') {
+            stage('recover', 'wasm-mismatch');
+          } else if (effect.type === 'waitForUpdate') {
+            waitForWaitingWorker(effect.reg, sw, WASM_MISMATCH_UPDATE_TIMEOUT_MS)
+              .then(update => dispatch({ type: 'updateSettled', update }))
+              .catch(() => dispatch({ type: 'failed' }));
+          } else if (effect.type === 'activateWorker') {
+            activateWaitingWorker(effect.worker, sw, WASM_MISMATCH_ACTIVATE_TIMEOUT_MS)
+              .then(activated => dispatch({ type: 'activationSettled', activated }))
+              .catch(() => dispatch({ type: 'failed' }));
+          } else if (effect.type === 'clearCaches') {
+            clearScopedSwCaches(expectedSwScope)
+              .then(() => dispatch({ type: 'cachesCleared' }))
+              .catch(() => dispatch({ type: 'failed' }));
+          } else if (effect.type === 'forceReload') {
+            dispatchSwUpdate({ type: 'forceReload' });
+          } else if (effect.type === 'finish') {
+            resolve(effect.recovered);
+          }
+        }
+      };
+      dispatch({ type: 'start', eligible });
+    });
   }
 
   if (!needsSlash && !isPlayground) {

@@ -330,7 +330,7 @@ export function forgetRememberedServer(at) {
   clearLegacyCookies();
 }
 
-export function createAuthRuntime({ params, say, messagesReady, setStatus, stage, postDiag, getServer, getPassword, setHostedByServer, isHostedByServer, onConnect, onAuthRejected, onSignOut }) {
+export function createAuthRuntime({ params, say, messagesReady, setStatus, stage, postDiag, getServer, setServer, getPassword, setHostedByServer, isHostedByServer, onConnect, onAuthRejected, onSignOut }) {
   let firstReads = { kind: 'idle' };
   let lastKnockInfo = null;
   let lastKnock = null;
@@ -624,9 +624,10 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
     }
   }
 
-  function syncServerQueryParam(target) {
+  function syncServerTarget(target) {
     const canonical = serverKey(target);
     if (!canonical) return;
+    setServer?.(canonical);
     if (params && typeof params.set === 'function') params.set('server', canonical);
     if (typeof location === 'undefined' || typeof history === 'undefined' || typeof history.replaceState !== 'function') return;
     const nextParams = params && typeof params.set === 'function' ? params : new URLSearchParams(location.search);
@@ -638,6 +639,18 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
     }
   }
 
+  function resolveSignOutTarget() {
+    const inFlight = connectState.kind === 'verifyingCandidate'
+      || connectState.kind === 'retryableCandidate'
+      || connectState.kind === 'verifyingPassword'
+      || connectState.kind === 'connected'
+      ? connectState.server
+      : connectState.kind === 'redeeming'
+        ? connectState.targetBase
+        : null;
+    return serverKey(inFlight ?? activeSession?.server ?? getServer() ?? params.get('server')) || null;
+  }
+
   function dispatchConnect(event) {
     const { state, effects } = stepConnect(connectState, event);
     connectState = state;
@@ -646,7 +659,7 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
     for (const effect of effects) {
       if (effect.type === 'storeCandidate') {
         storePendingCandidate(effect.server, effect.token, effect.code, effect.candidateKind);
-        syncServerQueryParam(effect.server);
+        syncServerTarget(effect.server);
       } else if (effect.type === 'promoteToken') {
         promoteVerifiedToken(effect.server, effect.token);
       } else if (effect.type === 'retireCandidate') {
@@ -675,6 +688,7 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
           }
         });
       } else if (effect.type === 'verifyCandidate') {
+        syncServerTarget(effect.server);
         abortConnectProbe();
         const controller = new AbortController();
         connectAbort = controller;
@@ -839,7 +853,7 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
   };
 
   window.opencodeSignOut = async () => {
-    const srv = getServer();
+    const srv = resolveSignOutTarget();
     // Synchronously transition connect + boot state machines to signedOut and abort any active
     // verification BEFORE awaiting storage/credential cleanup so a late /api/info completion can
     // never re-write a signed-out token or restart boot.
@@ -848,7 +862,7 @@ export function createAuthRuntime({ params, say, messagesReady, setStatus, stage
     clearFirstReads();
     onSignOut?.();
     if (srv) await forget(srv);
-    else { writeSessionTokens({}); writePendingStore({ active: null, byServer: {} }); clearLegacyCookies(); }
+    else clearLegacyCookies();
     const target = new URL(folder, window.location.origin);
     const next = new URLSearchParams(window.location.search);
     next.delete('password');

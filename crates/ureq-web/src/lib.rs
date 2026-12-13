@@ -754,5 +754,3 @@ fn fetch(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>,
         Err(_) => Some(Err(Error::Io(CONN_FAILED.to_owned()))),
     }
 }
-
-
