@@ -5,6 +5,10 @@
 //! Opening grows the row down on the fold's spring (`Timeline disclosures`), with its top held
 //! where it is, so a timeline pinned to its end doesn't scroll the prompt's start away. Closing a
 //! prompt whose top is scrolled above the timeline holds the toggle where it was pressed instead.
+//!
+//! Opened, Show less never scrolls out under the composer: while the prompt runs on below the
+//! timeline its toggle holds just above the composer's fade (`pin_inset`), on a band of the
+//! bubble's colour, and lands back on the bubble's own bottom edge as that scrolls up to it.
 
 use rune::{Color, El, Tx, col, el, icon, row, text};
 use rune_theme_opencode::icons as ic;
@@ -21,6 +25,11 @@ pub const OVER: usize = 12;
 pub const SHOW: usize = 8;
 /// The fade at the folded edge (Desktop's mask: the last 40 px).
 pub const FADE: f32 = 40.0;
+/// The soft edge over an opened prompt's pinned Show less, so words slide under it.
+const VEIL: f32 = 16.0;
+/// How far a pinned band holds before its veil and skirt show whole: they come and go with the
+/// scroll over these last points, never in a step.
+const SETTLE: f32 = 8.0;
 
 thread_local! {
     static VIEWPORT_W: std::cell::Cell<f32> = const { std::cell::Cell::new(CONTENT_W + 48.0) };
@@ -415,6 +424,14 @@ pub fn lines(text: &str, width: f32) -> usize {
     lines_with(text, width, false)
 }
 
+/// `surface` fading in top to bottom on a smoothstep (`linear_gradient(PI, …)`).
+fn smooth_down(surface: Color) -> [(f32, Color); 9] {
+    std::array::from_fn(|i| {
+        let t = i as f32 / 8.0;
+        (t, surface.alpha(t * t * (3.0 - 2.0 * t)))
+    })
+}
+
 /// Bottom-anchored 40 pt smoothstep fade scrim tied to `mask` (`0.0` expanded, `1.0` collapsed)
 /// riding the presented clip bottom on the disclosure fold spring
 /// (`instant` under Reduce Motion or `Instant` disclosures).
@@ -423,11 +440,6 @@ fn fade_scrim<S: TimelineHost>(
     mask: &rune::Live<f32>,
     surface: Color,
 ) -> El {
-    let stops: [(f32, Color); 9] = std::array::from_fn(|i| {
-        let t = i as f32 / 8.0;
-        let a = t * t * (3.0 - 2.0 * t);
-        (t, surface.alpha(a))
-    });
     let scrim = el()
         .key("fold-fade")
         .inert()
@@ -436,7 +448,7 @@ fn fade_scrim<S: TimelineHost>(
         .ride_bottom(0.0)
         .h(FADE)
         .origin(0.5, 1.0)
-        .linear_gradient(std::f32::consts::PI, stops);
+        .linear_gradient(std::f32::consts::PI, smooth_down(surface));
     if crate::disclosure::springing(s) {
         let spring = crate::disclosure::fold(s.knobs());
         scrim
@@ -490,7 +502,46 @@ pub fn view<S: TimelineHost>(s: &S, p: &Pal, id: &str, shown: &str, words: El, f
         .fill(surface)
         .ride_bottom(0.0)
         .child(toggle::<S>(p, id, open, fold.past));
-    vec![clip, band]
+    // Opened, and through the spring shut so it never drops out from under the pointer.
+    if !open && !shutting {
+        return vec![clip, band];
+    }
+    let inset = pin_inset(s);
+    vec![clip, skirt(inset, surface), band.sticky_bottom(inset).child(veil(surface))]
+}
+
+/// How far above the timeline's bottom edge an opened prompt's Show less holds: over the pills'
+/// lane and the fade into the composer, the line the timeline's last row rests on at its end
+/// (`timeline`'s bottom pad), so neither the fade nor Jump to latest covers it.
+pub fn pin_inset<S: TimelineHost>(s: &S) -> f32 {
+    crate::jump::fade(s, crate::jump::lane(true))
+}
+
+/// The bubble's colour under a pinned Show less, from it down to the timeline's bottom edge, so
+/// words still to come don't show through the composer's fade. Pinned to the bubble's bottom, it
+/// sticks only once that edge passes the timeline's, so it never draws outside the bubble, and
+/// shows with the scroll over its first [`SETTLE`] points.
+fn skirt(inset: f32, surface: Color) -> El {
+    el().key("fold-skirt")
+        .inert()
+        .a11y_hidden()
+        .pin(Some(0.0), None, Some(0.0), Some(0.0))
+        .h(inset)
+        .ride_bottom(0.0)
+        .sticky_bottom(0.0)
+        .child(el().w_full().h_full().corners([0.0, 0.0, 10.0, 10.0]).fill(surface).stuck_reveal(SETTLE))
+}
+
+/// A soft edge over a pinned Show less, so words slide under it rather than cut off at it. Shows
+/// only while the band holds, gone again before it lands on the bubble's bottom.
+fn veil(surface: Color) -> El {
+    el().key("fold-veil")
+        .inert()
+        .a11y_hidden()
+        .pin(Some(0.0), Some(-VEIL), Some(0.0), None)
+        .h(VEIL)
+        .linear_gradient(std::f32::consts::PI, smooth_down(surface))
+        .stuck_reveal(SETTLE)
 }
 
 fn toggle<S: TimelineHost>(p: &Pal, id: &str, open: bool, past: bool) -> El {
@@ -517,7 +568,8 @@ fn toggle<S: TimelineHost>(p: &Pal, id: &str, open: bool, past: bool) -> El {
 }
 
 /// Opens or closes prompt `id`'s fold on the fold's spring (`Timeline disclosures`); what holds
-/// still is its top, or, closing one whose top is above the timeline, the toggle. The timeline's
+/// still is its top, or, closing one whose top is above the timeline, the toggle where it's drawn
+/// (pinned over the composer or not), so the folded prompt lands just above it. The timeline's
 /// follow state goes through `disclosure::anchor` (and `disclosure::anchor_grow` when opening at
 /// the pinned end so the prompt's first line stays put).
 pub fn flip<S: TimelineHost>(s: &mut S, id: &str, past: bool, tx: &mut Tx) {
