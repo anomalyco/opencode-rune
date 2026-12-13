@@ -293,6 +293,14 @@ fn alloc_window_id() -> u32 {
     }
 }
 
+/// Drawn window-point bounds (`El::on_drawn_layout_tx`) of open panel regions and menus.
+#[derive(Default)]
+pub struct PanelDrawnRects {
+    pub side: Cell<Option<[f32; 4]>>,
+    pub bottom: Cell<Option<[f32; 4]>>,
+    pub menu: Cell<Option<[f32; 4]>>,
+}
+
 pub struct SideState {
     /// Stable non-zero per-window slot identity used by retained presentation layers.
     pub(crate) window_id: u32,
@@ -310,6 +318,9 @@ pub struct SideState {
     pub empty_span: EmptySpan,
     /// The window's width at the last layout, for sizes estimated outside the view.
     pub laid_w: Cell<f32>,
+    /// Drawn window-point bounds (`El::on_drawn_layout_tx`) of the side panel, bottom dock, and
+    /// active side menu, read synchronously by input handlers (`on_any_press`).
+    pub drawn_rects: PanelDrawnRects,
     /// Whether the left sidebar's flight is moving the side region's edge, so its contents glide
     /// with the edge rather than land at once.
     pub edge_flight: EdgeFlight,
@@ -493,6 +504,7 @@ impl Default for SideState {
             bottom_resize: Default::default(), resize_only: Default::default(), live_drag: Default::default(), live_size: Default::default(),
             empty_span: EmptySpan::Outside,
             laid_w: Cell::new(1280.0),
+            drawn_rects: PanelDrawnRects::default(),
             edge_flight: EdgeFlight::Idle,
             pane_flight: Cell::new(flight::PaneFlight::Idle),
             pane_drag: Default::default(),

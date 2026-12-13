@@ -35,16 +35,13 @@ fn point_in_rect(r: [f32; 4], [x, y]: [f32; 2]) -> bool {
 
 fn point_in_panel_regions(s: &App, at: [f32; 2]) -> bool {
     let side = s.kernel.slots.untracked(&SIDE);
-    if side.menu.is_open()
-        && (rune::memo::layout("side-add-menu").is_some_and(|r| point_in_rect(r, at))
-            || rune::memo::layout("side-tab-menu").is_some_and(|r| point_in_rect(r, at)))
-    {
+    if side.menu.is_open() && side.drawn_rects.menu.get().is_some_and(|r| point_in_rect(r, at)) {
         return true;
     }
-    if s.side_open() && rune::memo::layout("side-panel").is_some_and(|r| point_in_rect(r, at)) {
+    if s.side_open() && side.drawn_rects.side.get().is_some_and(|r| point_in_rect(r, at)) {
         return true;
     }
-    if s.bottom_open() && rune::memo::layout("bottom-panel").is_some_and(|r| point_in_rect(r, at)) {
+    if s.bottom_open() && side.drawn_rects.bottom.get().is_some_and(|r| point_in_rect(r, at)) {
         return true;
     }
     false

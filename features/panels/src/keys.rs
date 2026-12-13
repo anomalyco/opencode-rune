@@ -282,30 +282,39 @@ pub fn try_close_side_tab(host: &mut dyn PanelsHost, tx: &mut Tx) -> bool {
 
     if side_open(host) {
         let reg = resolve_side_region(host);
-        let pane = active_side_close_pane(host, &sid, reg.as_deref());
-        if close_pane_active_tab(host, &sid, pane, reg.as_deref(), now, tx) {
-            return true;
+        for pane in side_close_panes(host, &sid, reg.as_deref()).into_iter().flatten() {
+            if close_pane_active_tab(host, &sid, pane, reg.as_deref(), now, tx) {
+                return true;
+            }
         }
     }
 
     false
 }
 
-fn active_side_close_pane(host: &dyn PanelsHost, sid: &str, reg: Option<&ResolvedRegion>) -> SessionPane {
+fn side_close_panes(host: &dyn PanelsHost, sid: &str, reg: Option<&ResolvedRegion>) -> [Option<SessionPane>; 2] {
     let has_split = reg.is_some_and(|r| !r.pane_entries(SessionPane::Split).is_empty())
         || host.side().adding.iter().any(|n| n.session_id == sid && n.pane == SessionPane::Split);
     let has_side = reg.is_some_and(|r| !r.pane_entries(SessionPane::Side).is_empty())
         || host.side().adding.iter().any(|n| n.session_id == sid && n.pane == SessionPane::Side);
     match (has_side, has_split) {
-        (false, true) => SessionPane::Split,
-        (true, true) => match host.side().active_pane_focus {
-            SessionPane::Split => SessionPane::Split,
-            SessionPane::Side => SessionPane::Side,
-            SessionPane::Bottom => reg
-                .filter(|r| r.active_pane == SessionPane::Split)
-                .map_or(SessionPane::Side, |_| SessionPane::Split),
-        },
-        (_, false) => SessionPane::Side,
+        (false, true) => [Some(SessionPane::Split), None],
+        (true, false) => [Some(SessionPane::Side), None],
+        (false, false) => [None, None],
+        (true, true) => {
+            let side = host.side();
+            let preferred = if side.focus.is_focused()
+                && matches!(side.active_pane_focus, SessionPane::Side | SessionPane::Split)
+            {
+                side.active_pane_focus
+            } else if reg.is_some_and(|r| r.active_pane == SessionPane::Split) {
+                SessionPane::Split
+            } else {
+                SessionPane::Side
+            };
+            let other = if preferred == SessionPane::Split { SessionPane::Side } else { SessionPane::Split };
+            [Some(preferred), Some(other)]
+        }
     }
 }
 
