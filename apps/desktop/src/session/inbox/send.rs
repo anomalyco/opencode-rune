@@ -302,7 +302,7 @@ impl App {
                     if admitted && let Some(file) = queue_card {
                         // The empty editor has no outgoing text. Carry the file surface
                         // out of its scroll clip into the localized queue summary instead.
-                        self.kernel.slots.get_mut(&crate::queue::QUEUE_OPS).enqueue_card(local, &file);
+                        crate::queue::transfer::enqueue_card(self, local, &file, tx);
                         tx.unclipped_flights();
                     } else {
                         tx.launch(from.as_str(), format!("queued-{local}"));
