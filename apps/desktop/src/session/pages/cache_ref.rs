@@ -20,10 +20,8 @@ impl CacheRef {
         }
     }
 
-    pub(crate) fn user_message_ids(&self) -> Vec<String> {
-        let mut ids = Vec::new();
-        self.visit_user_message_ids(&mut |id| ids.push(id.to_owned()));
-        ids
+    pub(crate) fn has_in_flight_work(&self) -> bool {
+        self.0.upgrade().is_some_and(|shared| shared.has_in_flight_pages())
     }
 }
 

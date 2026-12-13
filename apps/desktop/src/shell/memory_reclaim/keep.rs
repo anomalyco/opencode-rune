@@ -37,9 +37,10 @@ impl<'a> ServerKeep<'a> {
         sessions_tracked: &'a Tracked<Vec<SessionInfo>>, catalog: Option<&'a crate::session_catalog::Catalog>,
         lineage: (u64, u64),
     ) -> Self {
-        let route_id = match route { Route::Session { server, id } if server == srv => Some(id.as_str()), _ => None };
-        let open_id = opening.and_then(|o| match &o.from { Route::Session { server, id } if server == srv => Some(id.as_str()), _ => None });
-        let shown = tabs.iter().filter(|t| !t.is_draft() && t.server == *srv).map(|t| t.id.as_str())
+        let same = |k: &ServerKey| crate::servers::runtime::same_peer_key(k, srv);
+        let route_id = match route { Route::Session { server, id } if same(server) => Some(id.as_str()), _ => None };
+        let open_id = opening.and_then(|o| match &o.from { Route::Session { server, id } if same(server) => Some(id.as_str()), _ => None });
+        let shown = tabs.iter().filter(|t| !t.is_draft() && same(&t.server)).map(|t| t.id.as_str())
             .chain(route_id).chain(open_id)
             .chain(running.iter().map(String::as_str))
             .chain(other_shown.iter().map(String::as_str))
@@ -230,9 +231,7 @@ fn collect_live_user_messages(s: &App) -> LiveUserIdSet {
     Tracked::untracked(&s.pages).visit_user_message_ids(&mut |id| live.insert(id));
     crate::servers::runtime::visit_parked_user_message_ids(s, &mut |id| live.insert(id));
     crate::servers::runtime::visit_other_peer_user_message_ids(&active_server, &mut |id| live.insert(id));
-    for id in windows::other_windows_cached_user_messages(&Tracked::untracked(&s.window).id) {
-        live.insert(&id);
-    }
+    windows::visit_other_windows_cached_user_messages(&Tracked::untracked(&s.window).id, &mut |id| live.insert(id));
     live
 }
 
@@ -317,14 +316,16 @@ pub(super) enum UserRetainState {
     Pending,
 }
 
-/// Whether any early, active, or parked `session_pages` fetch or unmerged channel result is in flight.
-fn any_page_work_in_flight(s: &App) -> bool {
+/// Whether any early, active, parked, or sibling-window `session_pages` fetch or unmerged
+/// channel result is in flight.
+pub(super) fn any_page_work_in_flight(s: &App) -> bool {
     Tracked::untracked(&s.launch)
         .early_page
         .as_ref()
         .is_some_and(crate::session_pages::Early::is_in_flight)
         || Tracked::untracked(&s.pages).has_in_flight_work()
         || s.checkout.has_parked_page_work_in_flight()
+        || windows::any_other_window_page_work_in_flight(&Tracked::untracked(&s.window).id)
 }
 
 /// Explicit safety and intensity classification for one `UserRetainEvent::Sweep`.
@@ -356,6 +357,8 @@ pub(super) enum UserRetainEvent {
     GraceDone { has_graced: bool, now: f64 },
     /// `on_tab_closed` already ran immediate `retain_global_user_messages` after dropping `dropped`.
     ExternalRetained { dropped: Vec<u64> },
+    /// `on_tab_closed` deferred global user-message retention while a page worker was in flight.
+    ExternalDeferred,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -413,6 +416,10 @@ pub(super) fn step_user_retain(state: &mut UserRetainState, event: UserRetainEve
             };
             seen.retain(|h| !dropped.contains(h));
             *state = UserRetainState::Clean { seen, quiet_sweeps: 0 };
+            UserRetainAction::None
+        }
+        UserRetainEvent::ExternalDeferred => {
+            *state = UserRetainState::Pending;
             UserRetainAction::None
         }
         UserRetainEvent::GraceDone { has_graced, now } => {

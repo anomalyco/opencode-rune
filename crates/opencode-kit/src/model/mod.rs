@@ -301,10 +301,10 @@ pub fn has_user_message_entries() -> bool {
         || USER_CREATED_STORE
             .get()
             .is_some_and(|l| !l.lock().unwrap_or_else(PoisonError::into_inner).is_empty())
-        || crate::mention::estimated_bytes() > 0
-        || crate::quote::estimated_bytes() > 0
-        || secret::store_bytes() > 0
-        || inbox::store_bytes() > 0
+        || crate::mention::has_entries()
+        || crate::quote::has_entries()
+        || secret::has_entries()
+        || inbox::has_payloads()
 }
 
 /// Like [`retain_user_messages`], returning evicted `USER_FILES` attachment slices so callers can

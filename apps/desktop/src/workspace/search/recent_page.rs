@@ -18,7 +18,7 @@ use crate::{App, Source};
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CleanReclaimStamp {
     sessions_structural: (u64, u64),
-    tabs_version: u64,
+    tabs_version: (u64, u64),
     kept_set_digest: u64,
 }
 
@@ -368,46 +368,47 @@ impl App {
     /// 100% of open tabs, their subagent trees, pins, running sessions, and archived-peek rows.
     fn clean_reclaim_stamp(&self, here: &opencode_kit::servers::ServerKey, win_id: &str, parked_zero_tab: bool) -> CleanReclaimStamp {
         let mut h = rustc_hash::FxHasher::default();
+        let cv = |id: u64, ver: u64| (id, ver);
         (
-            here.as_str(),
-            parked_zero_tab,
-            self.live(),
-            rune::Tracked::version(&self.route),
-            rune::Tracked::version(&self.opening),
-            (rune::Tracked::id(&self.running), rune::Tracked::version(&self.running)),
-            (rune::Tracked::id(&self.pending), rune::Tracked::version(&self.pending)),
-            (rune::Tracked::id(&self.requests), rune::Tracked::version(&self.requests)),
-        )
-            .hash(&mut h);
+            here.as_str(), parked_zero_tab, self.live(),
+            cv(rune::Tracked::id(&self.route), rune::Tracked::version(&self.route)),
+            cv(rune::Tracked::id(&self.opening), rune::Tracked::version(&self.opening)),
+            cv(rune::Tracked::id(&self.running), rune::Tracked::version(&self.running)),
+            cv(rune::Tracked::id(&self.pending), rune::Tracked::version(&self.pending)),
+            cv(rune::Tracked::id(&self.requests), rune::Tracked::version(&self.requests)),
+        ).hash(&mut h);
         (
-            (rune::Tracked::id(&self.inboxes), rune::Tracked::version(&self.inboxes)),
-            (rune::Tracked::id(&self.unsent), rune::Tracked::version(&self.unsent)),
-            (rune::Tracked::id(&self.stops), rune::Tracked::version(&self.stops)),
-            (rune::Tracked::id(&self.queue.starts), rune::Tracked::version(&self.queue.starts)),
-            (rune::Tracked::id(&self.recent_page), rune::Tracked::version(&self.recent_page)),
-            self.project_state.recent.revealed,
-            self.project_state.recent.pins.len(),
-        )
-            .hash(&mut h);
+            cv(rune::Tracked::id(&self.inboxes), rune::Tracked::version(&self.inboxes)),
+            cv(rune::Tracked::id(&self.unsent), rune::Tracked::version(&self.unsent)),
+            cv(rune::Tracked::id(&self.stops), rune::Tracked::version(&self.stops)),
+            cv(rune::Tracked::id(&self.queue.starts), rune::Tracked::version(&self.queue.starts)),
+            cv(rune::Tracked::id(&self.recent_page), rune::Tracked::version(&self.recent_page)),
+            self.project_state.recent.revealed, self.project_state.recent.pins.len(),
+        ).hash(&mut h);
         (
-            self.kernel.slots.version(&crate::tabs::pins::PINS),
-            self.kernel.slots.version(&crate::shell::navigation::NEW_NAV),
-            self.kernel.slots.version(&crate::subagents::SHELLS),
-            self.kernel.slots.try_untracked(&crate::session_menu::MENUS).map_or(0, |m| m.unread_generation()),
-        )
-            .hash(&mut h);
-        let fx_str = |s: &str| { let mut x = rustc_hash::FxHasher::default(); x.write(s.as_bytes()); x.finish() };
-        let pins_xor = self.project_state.recent.pins.iter().fold(0u64, |a, k| a ^ fx_str(k));
+            (self.kernel.slots.cell_id(&crate::tabs::pins::PINS), self.kernel.slots.version(&crate::tabs::pins::PINS)),
+            (self.kernel.slots.cell_id(&crate::shell::navigation::NEW_NAV), self.kernel.slots.version(&crate::shell::navigation::NEW_NAV)),
+            (self.kernel.slots.cell_id(&crate::subagents::SHELLS), self.kernel.slots.version(&crate::subagents::SHELLS)),
+            (self.kernel.slots.cell_id(&crate::session_menu::MENUS), self.kernel.slots.try_untracked(&crate::session_menu::MENUS).map_or(0, |m| m.unread_generation())),
+            crate::session_menu::unread::current_generation(),
+        ).hash(&mut h);
+        let mix = |acc: (u64, u64), s: &str| {
+            let mut x = rustc_hash::FxHasher::default();
+            x.write(s.as_bytes());
+            let v = x.finish();
+            (acc.0 ^ v, acc.1.wrapping_add(v))
+        };
+        let pins_sig = self.project_state.recent.pins.iter().fold((0u64, 0u64), |a, k| mix(a, k));
         let transcripts = rune::Tracked::untracked(&self.transcripts);
-        let tr_xor = transcripts.keys().fold(0u64, |a, k| a ^ fx_str(k));
+        let tr_sig = transcripts.keys().fold((0u64, 0u64), |a, k| mix(a, k));
         let arch = self.inbox_archived();
-        let arch_xor = arch.iter().take(crate::inbox_model::ARCHIVED_LIMIT).fold(0u64, |a, s| a ^ fx_str(&s.id));
+        let arch_sig = arch.iter().take(crate::inbox_model::ARCHIVED_LIMIT).fold((0u64, 0u64), |a, s| mix(a, &s.id));
         let other_shown = crate::windows::other_windows_shown(win_id, here);
-        (pins_xor, transcripts.len(), tr_xor, arch.len(), arch_xor, other_shown.len()).hash(&mut h);
-        for id in &other_shown { id.hash(&mut h); }
+        let other_sig = other_shown.iter().fold((0u64, 0u64), |a, id| mix(a, id));
+        (pins_sig, transcripts.len(), tr_sig, arch.len(), arch_sig, other_shown.len(), other_sig).hash(&mut h);
         CleanReclaimStamp {
             sessions_structural: crate::session_cost::sessions_structural_version(self),
-            tabs_version: rune::Tracked::version(&self.tabs),
+            tabs_version: cv(rune::Tracked::id(&self.tabs), rune::Tracked::version(&self.tabs)),
             kept_set_digest: h.finish(),
         }
     }

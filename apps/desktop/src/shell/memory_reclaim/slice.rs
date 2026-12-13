@@ -3,10 +3,12 @@
 //! and PsychoScript GC never stack into one multi-millisecond UI frame.
 //!
 //! `App::on_rest` (`FullRest` / `HiddenRest`) cancels any in-progress incremental pass cleanly
-//! before running its synchronous full-rest sweep. Between slices, live open tabs, routed/opening
-//! sessions, sibling windows, and active-server holds are re-seeded so 100% of open tabs across
-//! active and parked servers stay protected even if tabs or servers change mid-sweep.
+//! before running its synchronous full-rest sweep. Immediately before each destructive phase
+//! (`PruningTables` and `RetainingUsersAndMaps`), complete holds are refreshed across every active
+//! and parked server (`collect_server_ancestor_holds` + `ServerKeep::extend_all`), and destructive
+//! pruning defers whenever a sibling window is unreported (`other_unreported`).
 
+use std::cell::Cell;
 use std::collections::HashSet;
 
 use opencode_kit::servers::ServerKey;
@@ -50,18 +52,69 @@ pub(super) struct SweepAccum {
     pub(super) transcript_hashes: Vec<u64>,
     pub(super) removed_any: bool,
     pub(super) rest_search: bool,
-    pub(super) tabs_ver: u64,
-    pub(super) route_ver: u64,
+}
+
+/// Process-wide (UI-thread) RAII ownership lease for the single `MaintenanceSweep` perf bracket so
+/// concurrent multi-window incremental maintenance sweeps never double-begin or prematurely end
+/// another window's bracket, and cancelling or closing the owning window always releases it.
+struct MaintenanceBracket(u64);
+
+thread_local! {
+    static NEXT_BRACKET_TOKEN: Cell<u64> = const { Cell::new(1) };
+    static ACTIVE_BRACKET_OWNER: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+impl MaintenanceBracket {
+    fn try_acquire() -> Option<Self> {
+        ACTIVE_BRACKET_OWNER.with(|owner| {
+            if owner.get().is_some() {
+                return None;
+            }
+            let token = NEXT_BRACKET_TOKEN.with(|next| {
+                let id = next.get();
+                next.set(id.wrapping_add(1).max(1));
+                id
+            });
+            owner.set(Some(token));
+            begin_maintenance_reclaim();
+            Some(Self(token))
+        })
+    }
+}
+
+impl Drop for MaintenanceBracket {
+    fn drop(&mut self) {
+        ACTIVE_BRACKET_OWNER.with(|owner| {
+            if owner.get() == Some(self.0) {
+                owner.set(None);
+                end_maintenance_reclaim();
+            }
+        });
+    }
+}
+
+/// Per-window incremental slice state paired with its optional process-global perf bracket lease
+/// (dropped automatically on completion, `App::on_rest` cancel, or window close).
+#[derive(Default)]
+pub(super) struct SliceRunner {
+    state: MaintenanceSlice,
+    bracket: Option<MaintenanceBracket>,
 }
 
 /// Explicit pacing sub-state for an active [`MaintenanceSlice`] (no encoded `Option`/bool flags).
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum SlicePace {
+pub(super) enum SlicePace {
     /// Ready to advance on the next quiet poll at or after `due`.
     Scheduled { due: f64, wake_armed: f64 },
-    /// Deferred by `is_persist_frame_busy()` or `tx.input_waiting()`; retries at `wake_armed` and
-    /// forces one bounded slice (while `!input_waiting`) once `MAX_DEFER_SECS` elapses.
-    Paused { first_paused: f64, wake_armed: f64 },
+    /// Deferred by `is_persist_frame_busy()` or `tx.input_waiting()`; preserves `earliest_due` so
+    /// the 50 ms inter-slice gap is never bypassed if the window settles early, retries at
+    /// `wake_armed`, and forces one bounded slice (while `!input_waiting`) once `MAX_DEFER_SECS`
+    /// elapses past `first_paused`.
+    Paused {
+        earliest_due: f64,
+        first_paused: f64,
+        wake_armed: f64,
+    },
 }
 
 /// Explicit state machine stepping a 5-minute `SweepMode::Maintenance` sweep one bounded slice per
@@ -93,7 +146,7 @@ pub(super) enum MaintenanceSlice {
 }
 
 impl MaintenanceSlice {
-    pub(super) fn is_active(&self) -> bool {
+    fn is_active(&self) -> bool {
         !matches!(self, Self::Idle)
     }
 
@@ -141,27 +194,32 @@ fn pause_pace(pace: &mut SlicePace, now: f64, allow_cap: bool) -> SliceEffect {
         return if allow_cap { SliceEffect::RunStep } else { SliceEffect::None };
     }
     match *pace {
-        SlicePace::Scheduled { .. } => {
-            let due = now + PAUSE_RETRY_SECS;
-            *pace = SlicePace::Paused { first_paused: now, wake_armed: due };
-            SliceEffect::WakeAt(due)
+        SlicePace::Scheduled { due, wake_armed } => {
+            let next_due = (now + PAUSE_RETRY_SECS).max(due);
+            if wake_armed > now + DUE_EPS_SECS && wake_armed <= next_due + DUE_EPS_SECS {
+                *pace = SlicePace::Paused { earliest_due: due, first_paused: now, wake_armed };
+                SliceEffect::None
+            } else {
+                *pace = SlicePace::Paused { earliest_due: due, first_paused: now, wake_armed: next_due };
+                SliceEffect::WakeAt(next_due)
+            }
         }
-        SlicePace::Paused { first_paused, wake_armed } => {
+        SlicePace::Paused { earliest_due, first_paused, wake_armed } => {
             let origin = first_paused.min(now);
-            let hard_cap = origin + MAX_DEFER_SECS;
+            let hard_cap = (origin + MAX_DEFER_SECS).max(earliest_due);
             if allow_cap && now + DUE_EPS_SECS >= hard_cap {
                 return SliceEffect::RunStep;
             }
             let next_due = if allow_cap {
-                (now + PAUSE_RETRY_SECS).min(hard_cap)
+                (now + PAUSE_RETRY_SECS).max(earliest_due).min(hard_cap)
             } else {
-                now + PAUSE_RETRY_SECS
+                (now + PAUSE_RETRY_SECS).max(earliest_due)
             };
             if wake_armed > now + DUE_EPS_SECS && wake_armed <= next_due + DUE_EPS_SECS {
-                *pace = SlicePace::Paused { first_paused: origin, wake_armed };
+                *pace = SlicePace::Paused { earliest_due, first_paused: origin, wake_armed };
                 SliceEffect::None
             } else {
-                *pace = SlicePace::Paused { first_paused: origin, wake_armed: next_due };
+                *pace = SlicePace::Paused { earliest_due, first_paused: origin, wake_armed: next_due };
                 SliceEffect::WakeAt(next_due)
             }
         }
@@ -192,11 +250,22 @@ fn step_slice(state: &mut MaintenanceSlice, event: SliceEvent) -> SliceEffect {
             if busy {
                 return pause_pace(pace, now, true);
             }
-            if matches!(*pace, SlicePace::Scheduled { due, .. } if now.is_finite() && now + DUE_EPS_SECS < due)
-            {
-                return SliceEffect::None;
+            match *pace {
+                SlicePace::Scheduled { due, .. } if now.is_finite() && now + DUE_EPS_SECS < due => {
+                    SliceEffect::None
+                }
+                SlicePace::Paused { earliest_due, wake_armed, .. }
+                    if now.is_finite() && now + DUE_EPS_SECS < earliest_due =>
+                {
+                    *pace = SlicePace::Scheduled { due: earliest_due, wake_armed: earliest_due };
+                    if wake_armed > earliest_due + DUE_EPS_SECS || wake_armed <= now + DUE_EPS_SECS {
+                        SliceEffect::WakeAt(earliest_due)
+                    } else {
+                        SliceEffect::None
+                    }
+                }
+                _ => SliceEffect::RunStep,
             }
-            SliceEffect::RunStep
         }
         SliceEvent::Cancel => {
             if !state.is_active() {
@@ -210,7 +279,7 @@ fn step_slice(state: &mut MaintenanceSlice, event: SliceEvent) -> SliceEffect {
 
 /// Fast untracked probe so steady-state `poll` skips slice work in O(1) when `Idle`.
 pub(super) fn is_active(s: &App) -> bool {
-    s.kernel.slots.try_untracked(&SWEEP).is_some_and(|sl| sl.maint_slice.borrow().is_active())
+    s.kernel.slots.try_untracked(&SWEEP).is_some_and(|sl| sl.maint_slice.borrow().state.is_active())
 }
 
 /// Cancels any in-progress incremental maintenance pass before synchronous `App::on_rest`.
@@ -218,9 +287,10 @@ pub(super) fn cancel_on_rest(s: &App, tx: &mut rune::Tx) {
     let Some(sl) = s.kernel.slots.try_untracked(&SWEEP) else {
         return;
     };
-    if step_slice(&mut sl.maint_slice.borrow_mut(), SliceEvent::Cancel) == SliceEffect::Cancelled {
+    let mut runner = sl.maint_slice.borrow_mut();
+    if step_slice(&mut runner.state, SliceEvent::Cancel) == SliceEffect::Cancelled {
+        runner.bracket = None;
         tx.cancel_wake(MAINTENANCE_SLICE_WAKE_KEY);
-        end_maintenance_reclaim();
     }
 }
 
@@ -235,19 +305,21 @@ pub(super) fn start_maintenance(s: &mut App, tx: &mut rune::Tx, now: f64, input_
     let mut acc = Box::new(SweepAccum {
         keep_servers: keys.clone(),
         rest_search: !crate::switcher::is_search_open(s),
-        tabs_ver: Tracked::version(&s.tabs),
-        route_ver: Tracked::version(&s.route),
         ..Default::default()
     });
     soak::seed_window_kept(s, &win_id, &mut acc.keep_servers, &mut acc.kept_ids, &mut acc.live_flag_dirs);
     soak::seed_tab_review_dirs(s, &mut acc.keep_dirs);
     let started = {
         let slot = s.kernel.slots.get_or_default(&SWEEP);
-        let mut slice = slot.maint_slice.borrow_mut();
-        step_slice(&mut slice, SliceEvent::Start { now, keys, acc }) == SliceEffect::RunStep
+        let mut runner = slot.maint_slice.borrow_mut();
+        if step_slice(&mut runner.state, SliceEvent::Start { now, keys, acc }) == SliceEffect::RunStep {
+            runner.bracket = MaintenanceBracket::try_acquire();
+            true
+        } else {
+            false
+        }
     };
     if started {
-        begin_maintenance_reclaim();
         poll_maintenance(s, tx, now, input_waiting);
     }
 }
@@ -260,7 +332,8 @@ pub(super) fn poll_maintenance(s: &mut App, tx: &mut rune::Tx, now: f64, input_w
         let Some(sl) = s.kernel.slots.try_untracked(&SWEEP) else {
             return;
         };
-        step_slice(&mut sl.maint_slice.borrow_mut(), SliceEvent::Poll { now, busy, input_waiting })
+        let mut runner = sl.maint_slice.borrow_mut();
+        step_slice(&mut runner.state, SliceEvent::Poll { now, busy, input_waiting })
     };
     match effect {
         SliceEffect::None | SliceEffect::Cancelled => {}
@@ -270,11 +343,16 @@ pub(super) fn poll_maintenance(s: &mut App, tx: &mut rune::Tx, now: f64, input_w
                 let Some(sl) = s.kernel.slots.try_untracked(&SWEEP) else {
                     return;
                 };
-                std::mem::take(&mut *sl.maint_slice.borrow_mut())
+                std::mem::take(&mut sl.maint_slice.borrow_mut().state)
             };
             let (next, wake) = execute_slice(s, current, now);
+            let done = !next.is_active();
             if let Some(sl) = s.kernel.slots.try_untracked(&SWEEP) {
-                *sl.maint_slice.borrow_mut() = next;
+                let mut runner = sl.maint_slice.borrow_mut();
+                runner.state = next;
+                if done {
+                    runner.bracket = None;
+                }
             }
             match wake {
                 Some(due) => tx.wake_at_key(MAINTENANCE_SLICE_WAKE_KEY, due),
@@ -284,15 +362,17 @@ pub(super) fn poll_maintenance(s: &mut App, tx: &mut rune::Tx, now: f64, input_w
     }
 }
 
-/// Re-seeds live open tabs, routes, opening holds, sibling windows, and active-server sessions
-/// into `acc` before destructive table/map pruning so sessions opened between slices are 100%
-/// protected across both active and parked servers.
-fn refresh_live_holds(
+/// Refreshes complete liveness holds across EVERY current active and parked server (open tabs,
+/// routes, opening holds, sibling windows, `collect_server_ancestor_holds` for running/pending/
+/// request/inbox/unsent/subagent chains, `ServerKeep::extend_all`, and all resident transcripts)
+/// immediately before each destructive pruning phase so sessions or events arriving on parked
+/// servers between slices are never evicted.
+fn refresh_complete_holds(
     s: &mut App,
     win_id: &str,
     acc: &mut SweepAccum,
     need_review_dirs: bool,
-    push_active_hashes: bool,
+    push_hashes: bool,
 ) {
     let current_keys = s.checkout.keys();
     for key in &current_keys {
@@ -304,48 +384,42 @@ fn refresh_live_holds(
     if need_review_dirs {
         soak::seed_tab_review_dirs(s, &mut acc.keep_dirs);
     }
-    let tabs_ver = Tracked::version(&s.tabs);
-    let route_ver = Tracked::version(&s.route);
-    if tabs_ver != acc.tabs_ver || route_ver != acc.route_ver {
-        acc.tabs_ver = tabs_ver;
-        acc.route_ver = route_ver;
-        let (extra_ids, extra_dirs) = collect_all_kept(s, &current_keys, need_review_dirs);
-        acc.kept_ids.extend(extra_ids);
-        if need_review_dirs {
-            acc.keep_dirs.extend(extra_dirs);
-        }
-    } else {
-        let active_server = crate::servers::runtime::active(s).clone();
-        let other_shown = windows::other_windows_shown(win_id, &active_server);
-        let _ = soak::collect_server_ancestor_holds(
-            s,
-            &active_server,
-            &other_shown,
-            &mut acc.kept_ids,
-            &mut acc.live_flag_dirs,
-        );
-        let keep = ServerKeep::new(
-            &active_server,
-            Tracked::untracked(&s.tabs),
-            Tracked::untracked(&s.route),
-            Tracked::untracked(&s.opening).as_ref(),
-            Tracked::untracked(&s.running),
-            &other_shown,
-            Tracked::untracked(&s.queue.starts),
-            &s.sessions,
-            s.kernel.slots.try_untracked(&crate::session_catalog::CATALOG),
-            crate::session_cost::sessions_lineage_version(s),
-        );
-        keep.extend_all(&mut acc.kept_ids, need_review_dirs.then_some(&mut acc.keep_dirs));
+    if push_hashes {
+        acc.transcript_hashes.clear();
     }
-    let active_server = crate::servers::runtime::active(s).clone();
-    for sid in Tracked::untracked(&s.transcripts).keys() {
-        if !acc.kept_ids.contains(sid) {
-            acc.kept_ids.insert(sid.clone());
-        }
-        if push_active_hashes {
-            acc.transcript_hashes.push(hash_transcript_key(&active_server, sid));
-        }
+    for key in &current_keys {
+        let _ = crate::servers::runtime::with_server_no_snap(s, key, |s| {
+            let srv = crate::servers::runtime::active(s).clone();
+            let other_shown = windows::other_windows_shown(win_id, &srv);
+            let _ = soak::collect_server_ancestor_holds(
+                s,
+                &srv,
+                &other_shown,
+                &mut acc.kept_ids,
+                &mut acc.live_flag_dirs,
+            );
+            let keep = ServerKeep::new(
+                &srv,
+                Tracked::untracked(&s.tabs),
+                Tracked::untracked(&s.route),
+                Tracked::untracked(&s.opening).as_ref(),
+                Tracked::untracked(&s.running),
+                &other_shown,
+                Tracked::untracked(&s.queue.starts),
+                &s.sessions,
+                s.kernel.slots.try_untracked(&crate::session_catalog::CATALOG),
+                crate::session_cost::sessions_lineage_version(s),
+            );
+            keep.extend_all(&mut acc.kept_ids, need_review_dirs.then_some(&mut acc.keep_dirs));
+            for sid in Tracked::untracked(&s.transcripts).keys() {
+                if !acc.kept_ids.contains(sid) {
+                    acc.kept_ids.insert(sid.clone());
+                }
+                if push_hashes {
+                    acc.transcript_hashes.push(hash_transcript_key(&srv, sid));
+                }
+            }
+        });
     }
 }
 
@@ -382,16 +456,21 @@ fn execute_slice(s: &mut App, current: MaintenanceSlice, now: f64) -> (Maintenan
         }
         MaintenanceSlice::PruningTables { mut acc, .. } => {
             let win_id = Tracked::untracked(&s.window).id.clone();
-            refresh_live_holds(s, &win_id, &mut acc, true, false);
-            prune_window_tables(s, SweepMode::Maintenance, &mut acc);
+            let other_unreported = windows::any_other_window_unreported(&win_id);
+            if !other_unreported {
+                refresh_complete_holds(s, &win_id, &mut acc, true, false);
+            }
+            prune_window_tables(s, SweepMode::Maintenance, &mut acc, other_unreported);
             let due = now + SLICE_GAP_SECS;
             (MaintenanceSlice::RetainingUsersAndMaps { acc, pace: next_pace(now) }, Some(due))
         }
         MaintenanceSlice::RetainingUsersAndMaps { mut acc, .. } => {
             let win_id = Tracked::untracked(&s.window).id.clone();
-            refresh_live_holds(s, &win_id, &mut acc, false, true);
             let other_unreported = windows::any_other_window_unreported(&win_id);
             let single_window = !other_unreported && !windows::any_other_live_window(&win_id);
+            if !other_unreported {
+                refresh_complete_holds(s, &win_id, &mut acc, false, true);
+            }
             let active_now = crate::servers::runtime::active(s).clone();
             let ran_user_retain = run_user_retain(
                 s,
@@ -401,27 +480,28 @@ fn execute_slice(s: &mut App, current: MaintenanceSlice, now: f64) -> (Maintenan
                 other_unreported,
                 false,
             );
-            let _ = crate::plugin_host::PluginHostFeature::prune_caches_maintenance(
-                s,
-                &|id| acc.kept_ids.contains(id),
-            );
-            if !other_unreported
-                && Tracked::untracked(&s.timeline_fx.expanded)
+            if !other_unreported {
+                let _ = crate::plugin_host::PluginHostFeature::prune_caches_maintenance(
+                    s,
+                    &|id| acc.kept_ids.contains(id),
+                );
+                if Tracked::untracked(&s.timeline_fx.expanded)
                     .has_prunable_maintenance(&|id| acc.kept_ids.contains(id))
-            {
-                let _ = s
-                    .timeline_fx
-                    .expanded
-                    .prune_maintenance(&|id| acc.kept_ids.contains(id));
+                {
+                    let _ = s
+                        .timeline_fx
+                        .expanded
+                        .prune_maintenance(&|id| acc.kept_ids.contains(id));
+                }
+                soak::prune_maintenance_maps(
+                    s,
+                    &active_now,
+                    single_window,
+                    &acc.keep_servers,
+                    &acc.kept_ids,
+                    &mut acc.live_flag_dirs,
+                );
             }
-            soak::prune_maintenance_maps(
-                s,
-                &active_now,
-                single_window,
-                &acc.keep_servers,
-                &acc.kept_ids,
-                &mut acc.live_flag_dirs,
-            );
             if !ran_user_retain {
                 opencode_kit::model::prune_interners();
             }
@@ -441,30 +521,39 @@ fn execute_slice(s: &mut App, current: MaintenanceSlice, now: f64) -> (Maintenan
                 not(any(target_os = "windows", target_os = "macos"))
             ))]
             super::linux_purge::run_active_purge(super::linux_purge::SweepKind::Periodic);
-            end_maintenance_reclaim();
             (MaintenanceSlice::Idle, None)
         }
     }
 }
 
-pub(super) fn prune_window_tables(s: &mut App, mode: SweepMode, acc: &mut SweepAccum) {
+pub(super) fn prune_window_tables(
+    s: &mut App,
+    mode: SweepMode,
+    acc: &mut SweepAccum,
+    other_unreported: bool,
+) {
     let (full_rest, full_keep) = (mode.is_full_rest(), mode.is_rest_or_maintenance());
-    let (review_gone, files_gone) = stale_slot_keys(s, &acc.kept_ids);
-    let review_plan = trim::review_sweep_plan(s, mode);
-    if !full_keep && (acc.removed_any || !review_gone.is_empty() || !files_gone.is_empty() || review_plan.check) {
-        let win_id = Tracked::untracked(&s.window).id.clone();
-        (acc.kept_ids, acc.keep_dirs) = collect_all_kept(s, &acc.keep_servers, !review_gone.is_empty() || review_plan.check);
-        soak::seed_window_kept(s, &win_id, &mut acc.keep_servers, &mut acc.kept_ids, &mut acc.live_flag_dirs);
-    }
-    if full_rest || !review_gone.is_empty() || review_plan.check {
-        trim::prune_review(s, &review_gone, &acc.kept_ids, &acc.keep_dirs, mode, review_plan);
-    }
-    if full_rest || !files_gone.is_empty() {
-        s.kernel.slots.get_mut(&files::FILES).retain_reply_links(|id| acc.kept_ids.contains(id));
-        for id in &files_gone { forget_files_session_all(s, id); }
+    if !other_unreported {
+        let (review_gone, files_gone) = stale_slot_keys(s, &acc.kept_ids);
+        let review_plan = trim::review_sweep_plan(s, mode);
+        if !full_keep
+            && (acc.removed_any || !review_gone.is_empty() || !files_gone.is_empty() || review_plan.check)
+        {
+            let win_id = Tracked::untracked(&s.window).id.clone();
+            (acc.kept_ids, acc.keep_dirs) =
+                collect_all_kept(s, &acc.keep_servers, !review_gone.is_empty() || review_plan.check);
+            soak::seed_window_kept(s, &win_id, &mut acc.keep_servers, &mut acc.kept_ids, &mut acc.live_flag_dirs);
+        }
+        if full_rest || !review_gone.is_empty() || review_plan.check {
+            trim::prune_review(s, &review_gone, &acc.kept_ids, &acc.keep_dirs, mode, review_plan);
+        }
+        if full_rest || !files_gone.is_empty() {
+            s.kernel.slots.get_mut(&files::FILES).retain_reply_links(|id| acc.kept_ids.contains(id));
+            for id in &files_gone { forget_files_session_all(s, id); }
+        }
+        if full_keep || acc.removed_any { soak::prune_side_tables(s, &acc.kept_ids); }
     }
     trim::prune_files(s, mode);
-    if full_keep || acc.removed_any { soak::prune_side_tables(s, &acc.kept_ids); }
     trim::trim_turn_diffs(s, mode);
     opencode_code_view::sweep_syntax_pool(full_rest);
 }
@@ -484,13 +573,14 @@ pub(super) fn sweep_current_server(
     } else {
         HashSet::new()
     };
+    let same_srv = |srv: &ServerKey| crate::servers::runtime::same_peer_key(srv, &active_server);
     let (any_tab_here, route_here, draft_route_here, opening_here, gone) = {
         let (tabs, route) = (Tracked::untracked(&s.tabs), Tracked::untracked(&s.route));
-        let any_tab_here = tabs.iter().any(|t| t.server == active_server);
-        let route_here = matches!(route, Route::Session { server, .. } if *server == active_server);
+        let any_tab_here = tabs.iter().any(|t| same_srv(&t.server));
+        let route_here = matches!(route, Route::Session { server, .. } if same_srv(server));
         let draft_route_here = is_initial && matches!(route, Route::Draft(_));
         let opening_here = Tracked::untracked(&s.opening).as_ref().is_some_and(|o| {
-            matches!(&o.from, Route::Session { server, .. } if *server == active_server)
+            matches!(&o.from, Route::Session { server, .. } if same_srv(server))
         });
         let transcripts = Tracked::untracked(&s.transcripts);
         let keep = ServerKeep::new(
@@ -531,7 +621,7 @@ pub(super) fn sweep_current_server(
         if !is_initial || mode.is_rest_or_maintenance() {
             let mut keep_dirs: Vec<&str> = Vec::new();
             for t in tabs {
-                if t.server == active_server && !t.directory.is_empty() && !keep_dirs.contains(&t.directory.as_str()) {
+                if same_srv(&t.server) && !t.directory.is_empty() && !keep_dirs.contains(&t.directory.as_str()) {
                     keep_dirs.push(t.directory.as_str());
                 }
             }
@@ -540,7 +630,7 @@ pub(super) fn sweep_current_server(
             if !default_dir.is_empty() && !keep_dirs.contains(&default_dir) { keep_dirs.push(default_dir); }
             if is_initial
                 && let Route::Session { server, id } = route
-                && *server == active_server
+                && same_srv(server)
                 && let Some(dir) = Tracked::untracked(&s.sessions)
                     .iter()
                     .find(|sess| sess.id.as_str() == id.as_str())

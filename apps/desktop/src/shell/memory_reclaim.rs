@@ -22,7 +22,7 @@ use self::maintenance::{
     MaintenanceState, SweepMode, commit_phase, drop_transcripts_off_ui as offload_transcripts,
     reset_on_rest, run_tail_hooks, take_periodic_mode, take_rested_due, trim_media_after_tab_close,
 };
-use self::slice::{MaintenanceSlice, SweepAccum, prune_window_tables, sweep_current_server};
+use self::slice::{SliceRunner, SweepAccum, prune_window_tables, sweep_current_server};
 use self::sweep::{
     InputActivity, InputEvent, MemorySweep, SweepEffect, SweepEvent, step_input_activity,
     step_sweep,
@@ -51,7 +51,7 @@ pub(crate) struct SweepSlot {
     phase: MemorySweep,
     user_retain: UserRetainState,
     maintenance: MaintenanceState,
-    maint_slice: std::cell::RefCell<MaintenanceSlice>,
+    maint_slice: std::cell::RefCell<SliceRunner>,
     closed_review: std::cell::Cell<trim::ClosedReviewState>,
     last_input: std::cell::Cell<InputActivity>,
     #[cfg(target_os = "windows")]
@@ -433,13 +433,14 @@ pub(crate) fn on_tab_closed(
         let mut dropped_transcripts = Vec::new();
         let active_server = crate::servers::runtime::active(s).clone();
         let other_shown = windows::other_windows_shown(&s.window.id, &active_server);
+        let same_srv = |srv: &ServerKey| crate::servers::runtime::same_peer_key(srv, &active_server);
         let held_opening = s.opening.as_ref().and_then(|o| match &o.from {
-            Route::Session { server: srv, id: rid } if *srv == active_server => Some(rid.as_str()),
+            Route::Session { server: srv, id: rid } if same_srv(srv) => Some(rid.as_str()),
             _ => None,
         });
         let kept_here = |sid: &str| {
-            s.tabs.iter().any(|t| !t.is_draft() && t.server == active_server && t.id == sid)
-                || matches!(&*s.route, Route::Session { server: srv, id: rid } if *srv == active_server && rid == sid)
+            s.tabs.iter().any(|t| !t.is_draft() && same_srv(&t.server) && t.id == sid)
+                || matches!(&*s.route, Route::Session { server: srv, id: rid } if same_srv(srv) && rid == sid)
                 || held_opening == Some(sid)
                 || s.running.iter().any(|r| r == sid)
                 || s.queue.starts.has(sid)
@@ -472,11 +473,11 @@ pub(crate) fn on_tab_closed(
         offload_transcripts(dropped_transcripts);
         trim_media_after_tab_close(s, was_shown, !dropped_ids.is_empty());
         if !other_unreported && !dropped_ids.is_empty() {
-            let any_tab_here = Tracked::untracked(&s.tabs).iter().any(|t| t.server == active_server);
+            let any_tab_here = Tracked::untracked(&s.tabs).iter().any(|t| same_srv(&t.server));
             let route_here =
-                matches!(Tracked::untracked(&s.route), Route::Session { server, .. } if *server == active_server);
+                matches!(Tracked::untracked(&s.route), Route::Session { server, .. } if same_srv(server));
             let opening_here = Tracked::untracked(&s.opening).as_ref().is_some_and(|o| {
-                matches!(&o.from, Route::Session { server, .. } if *server == active_server)
+                matches!(&o.from, Route::Session { server, .. } if same_srv(server))
             });
             let parked_zero_tab = !is_active_srv
                 && !any_tab_here
@@ -486,8 +487,8 @@ pub(crate) fn on_tab_closed(
             let _ = s.prune_sessions_on_reclaim(parked_zero_tab);
         }
     }).is_none()
-        && !s.tabs.iter().any(|t| !t.is_draft() && t.server == *server && t.id == id)
-        && !matches!(&*s.route, Route::Session { server: srv, id: rid } if srv == server && *rid == id)
+        && !s.tabs.iter().any(|t| !t.is_draft() && crate::servers::runtime::same_peer_key(&t.server, server) && t.id == id)
+        && !matches!(&*s.route, Route::Session { server: srv, id: rid } if crate::servers::runtime::same_peer_key(srv, server) && *rid == id)
     {
         crate::restore::clear_boot_preview(s, server, &id);
         if Tracked::untracked(&s.services.session_states).get(server.as_str(), &id).is_some() {
@@ -551,10 +552,17 @@ pub(crate) fn on_tab_closed(
         session_view::trim_diff_caches();
     }
     if !other_unreported && !dropped_ids.is_empty() {
-        retain_global_user_messages(s);
-        if s.kernel.slots.try_untracked(&SWEEP).is_some() {
-            let dropped = dropped_ids.iter().map(|sid| hash_transcript_key(server, sid)).collect();
-            let _ = step_user_retain(&mut s.kernel.slots.get_or_default(&SWEEP).user_retain, UserRetainEvent::ExternalRetained { dropped });
+        if keep::any_page_work_in_flight(s) {
+            let _ = step_user_retain(
+                &mut s.kernel.slots.get_or_default(&SWEEP).user_retain,
+                UserRetainEvent::ExternalDeferred,
+            );
+        } else {
+            retain_global_user_messages(s);
+            if s.kernel.slots.try_untracked(&SWEEP).is_some() {
+                let dropped = dropped_ids.iter().map(|sid| hash_transcript_key(server, sid)).collect();
+                let _ = step_user_retain(&mut s.kernel.slots.get_or_default(&SWEEP).user_retain, UserRetainEvent::ExternalRetained { dropped });
+            }
         }
     }
     tx.request_cold_trim();
@@ -595,7 +603,7 @@ fn sweep_all(s: &mut App, mode: SweepMode, now: f64, input_waiting: bool) {
             sweep_current_server(s, other_unreported, mode, is_initial, candidates.as_ref(), &mut acc);
         });
     }
-    prune_window_tables(s, mode, &mut acc);
+    prune_window_tables(s, mode, &mut acc, other_unreported);
     let ran_user_retain = run_user_retain(s, acc.transcript_hashes, acc.removed_any, mode, other_unreported, input_waiting);
     // Keep `diagram.rest()` / `MATH.rest()` gated on empty tabs until Files markdown preview,
     // question dock, and plugin `ui.markdown` surfaces participate in `MATH.hold()`.

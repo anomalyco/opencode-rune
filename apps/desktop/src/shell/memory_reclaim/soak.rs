@@ -86,20 +86,21 @@ pub(super) fn collect_server_ancestor_holds(
             }
         }
     };
+    let same_srv = |srv: &ServerKey| crate::servers::runtime::same_peer_key(srv, active_server);
     for tab in Tracked::untracked(&s.tabs) {
-        if !tab.is_draft() && tab.server == *active_server {
+        if !tab.is_draft() && same_srv(&tab.server) {
             chain(&tab.id);
         }
     }
     if let Route::Session { server, id } = Tracked::untracked(&s.route)
-        && *server == *active_server
+        && same_srv(server)
     {
         chain(id);
     }
     if let Some(o) = Tracked::untracked(&s.opening) {
         chain(&o.id);
         if let Route::Session { server, id } = &o.from
-            && *server == *active_server
+            && same_srv(server)
         {
             chain(id);
         }
