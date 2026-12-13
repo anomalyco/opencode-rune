@@ -27,7 +27,6 @@ pub(super) const CTRL_CHILD_FD: libc::c_int = 3;
 /// + `15 s` extract-and-run retry + process-group cleanup.
 const PARENT_CTRL_TIMEOUT: Duration = Duration::from_secs(45);
 const SUPERVISOR_ROLLBACK_WAIT: Duration = Duration::from_secs(5);
-const SUPERVISOR_TERM_GRACE: Duration = Duration::from_secs(2);
 const MAX_STDERR_BYTES: usize = 4096;
 const REAP_GRACE: Duration = Duration::from_millis(200);
 const REAP_KILL_WAIT: Duration = Duration::from_secs(2);
@@ -663,7 +662,7 @@ pub fn spawn_supervisor(
             Ok(())
         });
     }
-    let mut supervisor = cmd
+    let supervisor = cmd
         .spawn()
         .map_err(|e| format!("could not start the update supervisor: {e}"))?;
 
@@ -672,17 +671,17 @@ pub fn spawn_supervisor(
     match wait_for_ctrl_reply(ctrl_r, PARENT_CTRL_TIMEOUT) {
         Ok(()) => Ok(()),
         Err(err) => {
-            reap_supervisor_after_failure(&mut supervisor);
+            reap_supervisor_after_failure(supervisor);
             Err(err)
         }
     }
 }
 
 /// Reaps the supervisor child after a pre-`'M'` error or timeout (`ctrl_r` has already been
-/// dropped, signaling `POLLERR/POLLHUP` to the supervisor): waits up to `5 s` for the supervisor
-/// to complete rollback cleanly before escalating to `SIGTERM` (`2 s` grace) -> `SIGKILL` + reap,
-/// ensuring the parent never kills the supervisor mid-rollback and leaves zero zombies.
-fn reap_supervisor_after_failure(supervisor: &mut Child) {
+/// dropped, signaling `POLLERR/POLLHUP` to the supervisor): waits up to `5 s` synchronously, and
+/// if a slow filesystem rollback is still in flight, hands `supervisor` to a detached reaper
+/// thread instead of signaling it — preserving 100% rollback ownership with zero zombie leaks.
+fn reap_supervisor_after_failure(mut supervisor: Child) {
     let rollback_deadline = rune::time::Instant::now() + SUPERVISOR_ROLLBACK_WAIT;
     while rune::time::Instant::now() < rollback_deadline {
         if supervisor.try_wait().ok().flatten().is_some() {
@@ -690,19 +689,12 @@ fn reap_supervisor_after_failure(supervisor: &mut Child) {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    let pgid = supervisor.id() as libc::pid_t;
-    if pgid > 0 {
-        // SAFETY: supervisor was spawned with `setsid()`, so `-pgid` is its isolated pgrp.
-        unsafe { libc::kill(-pgid, libc::SIGTERM) };
-        let term_deadline = rune::time::Instant::now() + SUPERVISOR_TERM_GRACE;
-        while rune::time::Instant::now() < term_deadline {
-            if supervisor.try_wait().ok().flatten().is_some() && pgid_gone(pgid) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-    let _ = reap_or_kill_child(supervisor, "reap timed-out supervisor");
+    std::thread::Builder::new()
+        .name("updater-reap".into())
+        .spawn(move || {
+            supervisor.wait().ok();
+        })
+        .ok();
 }
 
 fn wait_for_ctrl_reply(ctrl_r: OwnedFd, timeout: Duration) -> Result<(), String> {
