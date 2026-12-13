@@ -430,6 +430,12 @@ impl App {
             // Read scrolled up, it comes back where it was read; otherwise on its end.
             self.timeline_fx.ends.reopen(id);
             *self.route = target_route;
+            let side = self.kernel.slots.untracked(&crate::panels::SIDE);
+            if side.focus.is_focused() || side.active_pane_focus != crate::panels::SessionPane::Side {
+                let side = self.kernel.slots.get_mut(&crate::panels::SIDE);
+                side.focus.blur();
+                side.active_pane_focus = crate::panels::SessionPane::Side;
+            }
         }
         self.pages.set_active(Some(id));
         crate::narrow::follow_route(self, tx);
@@ -457,12 +463,15 @@ impl App {
             if self.kernel.slots.untracked(&crate::find::FIND).input.focused {
                 self.kernel.slots.get_mut(&crate::find::FIND).input.focused = false;
             }
-            if self.kernel.slots.untracked(&crate::panels::SIDE).focus.is_focused() {
-                self.kernel.slots.get_mut(&crate::panels::SIDE).focus.blur();
+            let side = self.kernel.slots.untracked(&crate::panels::SIDE);
+            if side.focus.is_focused() || side.active_pane_focus != crate::panels::SessionPane::Side {
+                let side = self.kernel.slots.get_mut(&crate::panels::SIDE);
+                side.focus.blur();
+                side.active_pane_focus = crate::panels::SessionPane::Side;
             }
             crate::plugin_host::blur_fields(self);
             if !rune::Tracked::untracked(&self.composer).focused { self.composer.focused = true; }
-            tx.focus("prompt", tx.focus_visible());
+            if tx.focused() != Some("prompt") { tx.focus("prompt", tx.focus_visible()); }
         }
         // Reading it, and reporting it read, waits for a focused window (`session_viewed::poll`).
         if mode == OpenMode::Immediate {
@@ -554,11 +563,13 @@ impl App {
         if diff == DiffPrefetch::Deferred {
             crate::plugin_host::native::diff::prepare_route(self, id);
         }
+        if !self.queue.starts.has(id) {
+            self.send_inbox_request(id);
+        }
         match &*self.source {
             // A session still starting has nothing to read yet (`new_session.rs`).
             Source::Live { .. } if self.queue.starts.has(id) => {}
-            Source::Live { requests: Some(r), .. } => {
-                r.send(Request::Inbox(id.to_owned())).ok();
+            Source::Live { requests: Some(_), .. } => {
                 if crate::plugin_host::dormant::goal_needs_wake(self, id) {
                     crate::plugin_host::dormant::wake(self, "goal", crate::plugin_host::dormant::Why::Use);
                 }
@@ -609,9 +620,7 @@ impl App {
         }
         if let Some(id) = &open_id {
             crate::subagents::jobs::list(self, id);
-            if let Source::Live { requests: Some(r), .. } = &*self.source {
-                r.send(Request::Inbox(id.clone())).ok();
-            }
+            self.send_inbox_request(id);
             self.list_children(id);
             self.read_open_requests(id);
             self.ensure_session_worktrees(id, false);

@@ -125,13 +125,14 @@ const TABLE: &[Entry] = &[
         true
     }),
     direct(Bind::TabCloseSession, Phase::AfterPlugins, true, |s, tx| {
-        s.close_tab_key(tx);
+        s.close_session_tab_key(tx);
         true
     }),
     // Archive session, which toggles (`use-session-commands.tsx:609-614`, `keybind: "mod+shift+s"`).
-    // Beyond Desktop, a press right after one archives nothing: that one opened the next session
-    // (`archive_trail`).
-    direct(Bind::ArchiveSession, Phase::AfterPlugins, true, |s, tx| crate::undo::shortcut(s, tx)),
+    // A held key's repeats archive nothing: each would archive the session the last one opened.
+    direct(Bind::ArchiveSession, Phase::AfterPlugins, true, |s, tx| {
+        tx.key_repeat() || crate::commands::run_bind(s, Bind::ArchiveSession, tx)
+    }),
     // Desktop numbers the first nine it shows (`titlebar-tab-numbers`).
     direct(Bind::Tab1, Phase::AfterPlugins, true, |s, tx| {
         s.select_nth(0, tx);

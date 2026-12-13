@@ -1,6 +1,7 @@
 //! Sidecar connection and multi-tab state, including the Rune frame handle for each tab.
 
 mod bytes;
+mod ids;
 mod input;
 mod navigation;
 mod poll;
@@ -257,15 +258,10 @@ pub struct CdpEvent {
 /// Bounded queue capacity for unconsumed CDP events so diagnostics never grow unboundedly.
 const MAX_QUEUED_CDP_EVENTS: usize = 2_048;
 
-/// Process-wide tab and request ID allocators so sibling `BrowserHost`s sharing one CEF sidecar
-/// never collide on `tab_id` or `request_id`.
-static NEXT_TAB_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-static NEXT_REQ_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
 #[cfg(feature = "engine")]
-pub(crate) fn bump_global_tab_id(min_next: u64) {
-    NEXT_TAB_ID.fetch_max(min_next, std::sync::atomic::Ordering::Relaxed);
-}
+pub(crate) use ids::bump_global_tab_id;
+pub(crate) use ids::{claim_preferred_tab_id, note_claimed_tab_id, release_claimed_tab_id};
+pub use residency::RestoredTab;
 
 pub struct BrowserHost {
     pub(crate) tabs: Vec<BrowserTab>,
@@ -693,28 +689,53 @@ impl BrowserHost {
         }
     }
 
-    pub(crate) fn alloc_tab_id(&mut self) -> u64 {
-        use std::sync::atomic::Ordering;
-        if self.next_tab_id > 1 {
-            NEXT_TAB_ID.fetch_max(self.next_tab_id, Ordering::Relaxed);
+    /// Closes this host's tabs and detaches from the running sidecar without shutting it down,
+    /// unlinking its socket, or signaling its process so an update relaunch can reuse the warm
+    /// engine during `RECONNECT_GRACE`.
+    pub fn preserve_sidecar_for_relaunch(&mut self) {
+        #[cfg(feature = "engine")]
+        let binding = {
+            let binding = self.mux_binding.lock().unwrap_or_else(PoisonError::into_inner).preserve_and_take();
+            if let Some(binding) = &binding {
+                binding.mark_preserved();
+            } else if let Ok(sock) = self.engine_socket() {
+                let profile = crate::profile::for_spawn(self.profile_dir.as_deref());
+                crate::transport::mark_sock_preserved(&sock, profile.as_deref());
+            }
+            binding
+        };
+        let effect = self.lock_shared().step(EngineEvent::PreserveForRelaunch);
+        self.close_extension_popup_inner(false, false);
+        self.preview_chunk_budget.reset_all();
+        #[cfg(feature = "engine")]
+        crate::transport::preserve_host_for_relaunch(binding, effect);
+        #[cfg(not(feature = "engine"))]
+        if let EngineEffect::PreserveForRelaunch { outbox } = effect {
+            drop(outbox);
         }
-        let id = NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed);
-        self.next_tab_id = self.next_tab_id.max(id + 1);
-        id
     }
 
-    pub(crate) fn alloc_tab_surface(&mut self, mut surface: TabSurface) -> (u64, TabSurface) {
-        let id = self.alloc_tab_id();
+    pub(crate) fn alloc_tab_id(&mut self) -> u64 {
+        ids::alloc_next_tab_id(&mut self.next_tab_id)
+    }
+
+    pub(crate) fn alloc_tab_surface_with_id(&mut self, id: u64, mut surface: TabSurface) -> TabSurface {
         surface.bind_cpu_pixels_mode(self.cpu_pixels_mode.clone());
         if let Some(w) = &self.waker {
             frame::wake_window(&surface, w);
         }
         self.surfaces.lock().unwrap_or_else(PoisonError::into_inner).insert(id, surface.clone());
+        surface
+    }
+
+    pub(crate) fn alloc_tab_surface(&mut self, surface: TabSurface) -> (u64, TabSurface) {
+        let id = self.alloc_tab_id();
+        let surface = self.alloc_tab_surface_with_id(id, surface);
         (id, surface)
     }
 
     pub(crate) fn alloc_request_id(&mut self) -> u64 {
-        NEXT_REQ_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ids::alloc_next_request_id()
     }
 
     #[inline]
@@ -735,16 +756,24 @@ impl BrowserHost {
     }
 }
 
-#[cfg(feature = "engine")]
 impl Drop for BrowserHost {
     fn drop(&mut self) {
-        // Always advance the connection generation before closing the mux slot so any concurrent
-        // connect worker either fails `EngineEvent::Attach` or rejects binding publication.
-        self.lock_shared().step(EngineEvent::Shutdown);
-        self.preview_chunk_budget.reset_all();
-        let binding = self.mux_binding.lock().unwrap_or_else(PoisonError::into_inner).close_and_take();
-        if let Some(binding) = binding {
-            binding.detach_shutdown();
+        if !self.tabs.is_empty() {
+            ids::release_claimed_tab_ids(self.tabs.iter().map(|t| t.id));
+        }
+        if let crate::extensions::PopupState::Open { tab_id, .. } = &self.extensions.popup {
+            ids::release_claimed_tab_id(*tab_id);
+        }
+        #[cfg(feature = "engine")]
+        {
+            // Always advance the connection generation before closing the mux slot so any concurrent
+            // connect worker either fails `EngineEvent::Attach` or rejects binding publication.
+            self.lock_shared().step(EngineEvent::Shutdown);
+            self.preview_chunk_budget.reset_all();
+            let binding = self.mux_binding.lock().unwrap_or_else(PoisonError::into_inner).close_and_take();
+            if let Some(binding) = binding {
+                binding.detach_shutdown();
+            }
         }
     }
 }
