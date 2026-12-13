@@ -1,16 +1,17 @@
 //! Band-coalesced rendering for contiguous unwrapped inline diff lines (`tools::diff`).
 //!
 //! Coalesces runs of up to [`BAND_LINES`] (`16`) contiguous pure-ASCII diff/context lines proven
-//! to fit within the measured timeline card width into:
-//! - ONE multi-line right-aligned gutter `El::text` (`1` `parley::Layout<Ink>` instead of `16`),
+//! to fit within the measured diff card width under a verified fixed-pitch monospace font into:
+//! - ONE multi-line right-aligned gutter `El::text` (`1` `parley::Layout<Ink>` instead of up to `16`),
 //! - ONE multi-line syntax/word-highlighted code `El::text` (`1` `parley::Layout<Ink>` instead of
-//!   `16`),
-//! - Coalesced add/del background and 2 px left-bar rects per contiguous same-tone sub-run.
+//!   up to `16`),
+//! - Merged add/del background and 2 px left-bar rects per contiguous run, plus per-row hover
+//!   strips for neutral rows (`hover_passes_below` on the selectable code text).
 //!
-//! Any long line (exceeding the conservative unwrapped column budget) or non-ASCII line stays on
-//! its own per-row `.wrap_anywhere()` layout so soft-wrapped lines never misalign with gutter
-//! numbers.
+//! Unmeasured cards, proportional custom code fonts, lines with font-weight overrides, long lines,
+//! non-ASCII lines, and all-empty runs stay on the existing per-row `.wrap_anywhere()` path.
 
+use std::cell::Cell;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
@@ -23,16 +24,11 @@ use rustc_hash::FxHasher;
 use super::super::diff_cache::{Item, PreparedDiff};
 use super::keys::fmt_line_no;
 use super::{Look, ROW, TAB, TabStops, expand_tabs};
-use crate::TimelineHost;
-use crate::style::readable;
+use crate::style::{INSTANT, readable};
 
 /// Maximum logical lines coalesced into one unwrapped inline diff band (matches
 /// `tools/console.rs` and `opencode-code-view/src/prepared.rs`).
 pub(super) const BAND_LINES: usize = 16;
-
-/// Conservative horizontal inset inside `"timeline"` covering card borders and nested
-/// tool-group/subagent indentation so coalesced bands never wrap at the actual card width.
-const CARD_INSET: f32 = 48.0;
 
 #[derive(Clone, Copy)]
 pub(super) enum DiffEntry {
@@ -47,42 +43,73 @@ enum RowTone {
     Removed,
 }
 
-/// Conservative ASCII column budget guaranteed to fit on a single visual line inside `"timeline"`
-/// without wrapping. Reads `"timeline"` width in 32-pt floored buckets via `memo::layout_with` so
-/// window resizes crossing a bucket boundary cleanly re-plan bands.
-pub(super) fn max_unwrapped_cols<S: TimelineHost>(s: &S, look: &Look) -> usize {
-    if look.ch <= 0.0 || !look.ch.is_finite() {
+thread_local! {
+    /// Cached `(font_epoch, verified_cell_advance)` for `CODE.lh(ROW)` so fixed-pitch monospace
+    /// verification runs once per font-epoch change rather than per diff card.
+    static MONO_ADVANCE: Cell<(u64, Option<f32>)> = const { Cell::new((u64::MAX, None)) };
+}
+
+/// Verified fixed-pitch cell advance (`widest` across all 95 printable ASCII glyphs) for `font`,
+/// or `None` when fonts are unmeasured or the active code font is proportional (`!fixed_pitch`).
+fn verified_mono_advance(font: rune::TextStyle) -> Option<f32> {
+    let ep = rune::text::font_epoch();
+    MONO_ADVANCE.with(|cell| {
+        let (cached_ep, cached_adv) = cell.get();
+        if cached_ep == ep {
+            return cached_adv;
+        }
+        let (advances, widest, fixed_pitch) = rune::text::ascii_metrics(font)?;
+        let verified = if fixed_pitch && widest.is_finite() && widest > 0.0 {
+            let max_adv = advances.iter().copied().fold(0.0f32, f32::max);
+            (max_adv.is_finite() && max_adv > 0.0).then(|| widest.max(max_adv))
+        } else {
+            None
+        };
+        cell.set((ep, verified));
+        verified
+    })
+}
+
+/// Conservative ASCII column budget guaranteed to fit on a single visual line inside this mounted
+/// diff card (`card_key`) without wrapping.
+///
+/// Requires both:
+/// 1. A verified fixed-pitch monospace code font via [`rune::text::ascii_metrics`] (falling back
+///    to `0` for proportional custom code fonts), and
+/// 2. A real laid-out width for `card_key` via `rune::memo::layout_with` (floored in 16-pt
+///    buckets; returns `0` when unmeasured so lines never clip on cold frame 0).
+pub(super) fn max_unwrapped_cols(card_key: &str, look: &Look) -> usize {
+    let Some(mono_adv) = verified_mono_advance(look.font) else {
+        return 0;
+    };
+    if !look.ch.is_finite() || look.ch <= 0.0 {
         return 0;
     }
-    let max_w = crate::style::content_w().min(s.content_width());
-    let sides = crate::style::sides();
-    if !max_w.is_finite() || max_w <= 0.0 || !sides.is_finite() {
+    let cell_adv = mono_adv.max(look.ch);
+    // Ensure gutter digits also fit strictly inside `look.numbers` without wrapping.
+    if look.numbers < (look.digits as f32 + 1.0) * cell_adv {
         return 0;
     }
-    let bucket = move |r: [f32; 4]| -> u32 {
-        if !r[2].is_finite() {
+    let bucket = |r: [f32; 4]| -> u32 {
+        if !r[2].is_finite() || r[2] <= 0.0 {
             return 0;
         }
-        let raw = (r[2] - sides).max(0.0).min(max_w);
-        (raw / 32.0).floor().max(0.0) as u32
+        (r[2] / 16.0).floor().max(0.0) as u32
     };
-    let measured = rune::memo::layout_with("timeline", bucket)
-        .or_else(|| s.timeline_frame().and_then(|f| rune::memo::layout_with(f, bucket)));
-    let avail_w = match measured {
-        Some(0) => 0.0,
-        Some(b) => (b as f32) * 32.0,
-        None => max_w,
+    let Some(b) = rune::memo::layout_with(card_key, bucket).filter(|&b| b > 0) else {
+        return 0;
     };
-    let code_w = (avail_w - CARD_INSET - look.numbers - 3.0 * look.ch).max(0.0);
-    if code_w <= 2.0 * look.ch {
+    let card_w = (b as f32) * 16.0;
+    let code_w = (card_w - look.numbers - 3.0 * look.ch).max(0.0);
+    if code_w <= 2.0 * cell_adv {
         0
     } else {
-        ((code_w / look.ch).floor() as usize).saturating_sub(2)
+        ((code_w / cell_adv).floor() as usize).saturating_sub(2)
     }
 }
 
 /// True iff `raw` is pure printable ASCII (plus `'\t'`) whose tab-expanded width fits strictly
-/// within `max_cols`, guaranteeing fixed `1 * ROW` height in fixed-pitch monospace.
+/// within `max_cols`, guaranteeing fixed `1 * ROW` height in a verified fixed-pitch monospace font.
 #[inline]
 fn line_fits_unwrapped(raw: &str, max_cols: usize) -> bool {
     if max_cols == 0 {
@@ -105,27 +132,46 @@ fn line_fits_unwrapped(raw: &str, max_cols: usize) -> bool {
 }
 
 #[inline]
-fn item_text<'a>(item: Item, fd: &'a FileDiff, prepared: &PreparedDiff) -> Option<&'a str> {
+fn has_weight_override(theme: &SyntaxTheme, highlights: &[Highlight]) -> bool {
+    theme.has_weights()
+        && highlights
+            .iter()
+            .any(|(_, paint)| matches!(*paint, Paint::Kind(k) if theme.weight(k).is_some()))
+}
+
+#[inline]
+fn item_text_and_highlights<'a>(
+    item: Item,
+    fd: &'a FileDiff,
+    prepared: &'a PreparedDiff,
+) -> Option<(&'a str, &'a [Highlight])> {
     match item {
-        Item::Line(hi, li) => Some(fd.hunks[hi].lines[li].text.as_str()),
+        Item::Line(hi, li) => {
+            let h = &fd.hunks[hi];
+            Some((h.lines[li].text.as_str(), prepared.hunk_line_highlights(hi, h, li)))
+        }
         Item::GapLine(gi, off) => {
             let gap = prepared.gaps()[gi];
             let (old_no, new_no) = (
                 gap.old_start.saturating_add(off as u32),
                 gap.new_start.saturating_add(off as u32),
             );
-            Some(fd.context_line(old_no, new_no).unwrap_or(""))
+            Some((
+                fd.context_line(old_no, new_no).unwrap_or(""),
+                prepared.gap_line_highlights(gi, fd, off),
+            ))
         }
         Item::Separator(_) | Item::Gap(_) | Item::GapCollapse(_) => None,
     }
 }
 
 /// Partitions `items` into coalesced unwrapped bands (`2..=BAND_LINES`) and single-row items
-/// (gaps, separators, wrapped/non-ASCII lines, and isolated 1-line runs).
+/// (gaps, separators, wrapped/non-ASCII/weighted lines, all-empty runs, and isolated 1-line runs).
 pub(super) fn plan_entries(
     items: &[Item],
     fd: &FileDiff,
     prepared: &PreparedDiff,
+    theme: &SyntaxTheme,
     max_cols: usize,
 ) -> Vec<DiffEntry> {
     if max_cols == 0 {
@@ -134,18 +180,48 @@ pub(super) fn plan_entries(
     let mut out = Vec::with_capacity(items.len().div_ceil(4).max(1));
     let mut i = 0;
     while i < items.len() {
-        let fits = |idx: usize| {
-            item_text(items[idx], fd, prepared).is_some_and(|raw| line_fits_unwrapped(raw, max_cols))
+        let eligible = |idx: usize| -> Option<bool> {
+            let (raw, hl) = item_text_and_highlights(items[idx], fd, prepared)?;
+            if !line_fits_unwrapped(raw, max_cols) || has_weight_override(theme, hl) {
+                return None;
+            }
+            Some(!raw.is_empty())
         };
-        if !fits(i) {
+        let Some(first_non_empty) = eligible(i) else {
             out.push(DiffEntry::Single(i));
             i += 1;
             continue;
-        }
+        };
         let limit = (i + BAND_LINES).min(items.len());
         let mut end = i + 1;
-        while end < limit && fits(end) {
+        let mut has_non_empty = first_non_empty;
+        let mut last_non_empty = first_non_empty.then_some(i);
+        while end < limit {
+            let Some(ne) = eligible(end) else { break };
+            if ne {
+                has_non_empty = true;
+                last_non_empty = Some(end);
+            }
             end += 1;
+        }
+        // Never coalesce an all-empty run (every line `""`), and when hitting the `BAND_LINES` cap
+        // with more eligible lines following, back off trailing empty lines so they start the next
+        // band instead of ending this one with trailing newlines.
+        if !has_non_empty {
+            for idx in i..end {
+                out.push(DiffEntry::Single(idx));
+            }
+            i = end;
+            continue;
+        }
+        if end == limit
+            && end < items.len()
+            && eligible(end).is_some()
+            && let Some(lne) = last_non_empty
+            && lne + 1 < end
+            && lne + 1 - i >= 2
+        {
+            end = lne + 1;
         }
         let len = end - i;
         if len >= 2 {
@@ -231,11 +307,7 @@ pub(super) fn push_expanded_color_spans(
 }
 
 /// Hashes all content inputs of a virtualized band for `rune::memo` invalidation.
-pub(super) fn band_memo_hash(
-    items: &[Item],
-    fd: &FileDiff,
-    prepared: &PreparedDiff,
-) -> u64 {
+pub(super) fn band_memo_hash(items: &[Item], fd: &FileDiff, prepared: &PreparedDiff) -> u64 {
     let mut h = FxHasher::default();
     let gaps = prepared.gaps();
     for &item in items {
@@ -255,8 +327,8 @@ pub(super) fn band_memo_hash(
 }
 
 /// Renders a contiguous band of `2..=BAND_LINES` unwrapped `Item::Line` / `Item::GapLine` rows
-/// using ONE coalesced gutter `Layout<Ink>`, ONE coalesced code `Layout<Ink>`, and merged
-/// per-run add/del backgrounds and left bars.
+/// using ONE coalesced gutter `Layout<Ink>`, ONE coalesced code `Layout<Ink>`, merged add/del
+/// backgrounds & left bars, and per-row hover highlights for neutral lines.
 pub(super) fn band_el(
     look: &Look,
     fd: &FileDiff,
@@ -354,38 +426,22 @@ pub(super) fn band_el(
     }
 
     let mut code_buf = String::with_capacity(code_cap);
-    let code_txt = if use_color_spans {
+    let mut code_txt = if use_color_spans {
         let mut cspans: Vec<ColorSpan> = Vec::new();
         for (j, &item) in slice.iter().enumerate() {
             if j > 0 {
                 code_buf.push('\n');
             }
-            let (raw, highlights) = match item {
-                Item::Line(hi, li) => {
-                    let h = &fd.hunks[hi];
-                    (h.lines[li].text.as_str(), prepared.hunk_line_highlights(hi, h, li))
-                }
-                Item::GapLine(gi, off) => {
-                    let gap = prepared.gaps()[gi];
-                    let (old_no, new_no) = (
-                        gap.old_start.saturating_add(off as u32),
-                        gap.new_start.saturating_add(off as u32),
-                    );
-                    (
-                        fd.context_line(old_no, new_no).unwrap_or(""),
-                        prepared.gap_line_highlights(gi, fd, off),
-                    )
-                }
-                _ => ("", &[][..]),
-            };
+            let (raw, highlights) = item_text_and_highlights(item, fd, prepared).unwrap_or(("", &[]));
             push_expanded_color_spans(raw, highlights, &look.theme, &mut code_buf, &mut cspans);
         }
+        let trailing_nl = code_buf.bytes().rev().take_while(|&b| b == b'\n').count();
         let t = if cspans.is_empty() {
             text(code_buf)
         } else {
             text(code_buf).color_spans_shared(Rc::from(cspans))
         };
-        t.font(look.font).color(p.syntax.parameter)
+        apply_copy_breaks(t.font(look.font).color(p.syntax.parameter), trailing_nl)
     } else {
         let mut spans: Vec<Span> = Vec::new();
         for (j, &item) in slice.iter().enumerate() {
@@ -437,12 +493,25 @@ pub(super) fn band_el(
                 sp
             }));
         }
-        text(code_buf)
-            .font(look.font)
-            .color(p.syntax.parameter)
-            .spans(spans)
-            .span_radius(3.0)
+        let trailing_nl = code_buf.bytes().rev().take_while(|&b| b == b'\n').count();
+        apply_copy_breaks(
+            text(code_buf)
+                .font(look.font)
+                .color(p.syntax.parameter)
+                .spans(spans)
+                .span_radius(3.0),
+            trailing_nl,
+        )
     };
+    // Let hover fall through the selectable text to the neutral-row hover strips underneath while
+    // keeping pointer press/drag text selection and I-beam cursor intact.
+    code_txt = readable(p, code_txt)
+        .key("c")
+        .hover_passes_below()
+        .grow(1.0)
+        .min_w(0.0)
+        .pl(2.0 * look.ch)
+        .pr(look.ch);
 
     let mut gutter_txt = text(num_buf)
         .font(look.font)
@@ -461,44 +530,70 @@ pub(super) fn band_el(
         .child(gutter_txt);
 
     let mut band = row().w_full().h(band_h).items_start();
-    // Coalesced per-run add/del fills and 2 px left bars painted strictly behind gutter & code.
+    // Background layer painted strictly behind gutter & code:
+    // - Added / Removed sub-runs coalesce into one fill + one 2 px bar rect.
+    // - Neutral rows keep individual hover strips (`lineHoverHighlight: "both"`).
     let mut run_start = 0usize;
     while run_start < len {
         let tone = tones[run_start];
+        if tone == RowTone::Neutral {
+            let mut hov = el()
+                .absolute(0.0, run_start as f32 * ROW)
+                .w_full()
+                .h(ROW)
+                .hover(p.diff.hover)
+                .hover_motion(INSTANT, INSTANT);
+            if run_start + 1 == len && bottom_r > 0.0 {
+                hov = hov.corners([0.0, 0.0, bottom_r, bottom_r]);
+            }
+            band = band.child(hov);
+            run_start += 1;
+            continue;
+        }
         let mut run_end = run_start + 1;
         while run_end < len && tones[run_end] == tone {
             run_end += 1;
         }
-        if let Some((fill, bar)) = match tone {
-            RowTone::Added => Some((p.diff.add_line, p.diff.add_bar)),
-            RowTone::Removed => Some((p.diff.del_line, p.diff.del_bar)),
-            RowTone::Neutral => None,
-        } {
-            let run_y = run_start as f32 * ROW;
-            let run_h = (run_end - run_start) as f32 * ROW;
-            let round_here = run_end == len && bottom_r > 0.0;
-            let mut bg = el().absolute(0.0, run_y).w_full().h(run_h).fill(fill).inert();
-            if round_here {
-                bg = bg.corners([0.0, 0.0, bottom_r, bottom_r]);
-            }
-            let bar_h = if round_here {
-                (run_h - bottom_r * 0.5).max(0.0)
-            } else {
-                run_h
-            };
-            band = band
-                .child(bg)
-                .child(el().absolute(0.0, run_y).w(2.0).h(bar_h).fill(bar).inert());
+        let (fill, bar) = match tone {
+            RowTone::Added => (p.diff.add_line, p.diff.add_bar),
+            RowTone::Removed => (p.diff.del_line, p.diff.del_bar),
+            RowTone::Neutral => unreachable!(),
+        };
+        let run_y = run_start as f32 * ROW;
+        let run_h = (run_end - run_start) as f32 * ROW;
+        let round_here = run_end == len && bottom_r > 0.0;
+        let mut bg = el().absolute(0.0, run_y).w_full().h(run_h).fill(fill).inert();
+        if round_here {
+            bg = bg.corners([0.0, 0.0, bottom_r, bottom_r]);
         }
+        let bar_h = if round_here {
+            (run_h - bottom_r * 0.5).max(0.0)
+        } else {
+            run_h
+        };
+        band = band
+            .child(bg)
+            .child(el().absolute(0.0, run_y).w(2.0).h(bar_h).fill(bar).inert());
         run_start = run_end;
     }
 
-    band = band
-        .child(gutter_col)
-        .child(readable(p, code_txt).key("c").grow(1.0).min_w(0.0).pl(2.0 * look.ch).pr(look.ch));
+    band = band.child(gutter_col).child(code_txt);
     if bottom_r > 0.0 {
         band.corners([0.0, 0.0, bottom_r, bottom_r])
     } else {
         band
+    }
+}
+
+/// Preserves trailing blank lines at a band boundary when Rune's `CopyJoin` joins this band with a
+/// following selectable text: because every band contains at least one non-empty line, the buffer
+/// ends with `<non-newline>` + `trailing_nl` `'\n'` bytes, so asking for `trailing_nl + 1` breaks
+/// after guarantees `CopyJoin` emits the one inter-band separator newline instead of eating it.
+#[inline]
+fn apply_copy_breaks(el: El, trailing_nl: usize) -> El {
+    if trailing_nl > 0 {
+        el.copy_breaks(1, (trailing_nl + 1).min(u8::MAX as usize) as u8)
+    } else {
+        el
     }
 }

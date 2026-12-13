@@ -132,6 +132,7 @@ struct Look {
     theme: SyntaxTheme,
     font: rune::TextStyle,
     ch: f32,
+    digits: usize,
     numbers: f32,
     pal_stamp: u64,
     /// Newly created file (`[data-slot="accordion-item"][data-type="add"]`, `timeline-next.css:89-96`):
@@ -166,6 +167,7 @@ impl Look {
             theme,
             font,
             ch,
+            digits,
             numbers,
             pal_stamp,
             plain_add,
@@ -392,17 +394,18 @@ pub(super) fn view<S: TimelineHost>(s: &S, p: &Pal, fd: Rc<FileDiff>, plain_add:
     let prepared = super::diff_cache::prepare(&fd, language(&fd));
     let (expanded, expand_stamp) = resolve_items(s, &prepared, gap_prefix);
     let items: &[Item] = expanded.as_deref().unwrap_or_else(|| prepared.items());
-    let max_cols = max_unwrapped_cols(s, &look);
+    let card_key = StackRowKey::card_root(scope);
+    let max_cols = max_unwrapped_cols(card_key.as_str(), &look);
     // Code reads left to right in any window: numbers and bars at the left.
-    let mut out = col().key("diff").dir(rune::Direction::Ltr).w_full().fill(p.code_bg);
+    let mut out = col().key(card_key.as_str()).dir(rune::Direction::Ltr).w_full().fill(p.code_bg);
     if bottom_r > 0.0 { out = out.corners([0.0, 0.0, bottom_r, bottom_r]); }
     if items.len() > VIRTUAL {
-        let entries: Rc<[DiffEntry]> = plan_entries(items, &fd, &prepared, max_cols).into();
+        let entries: Rc<[DiffEntry]> = plan_entries(items, &fd, &prepared, &look.theme, max_cols).into();
         let rows = VirtualItems { prepared, expanded, expand_stamp };
         return virtual_view::<S>(look, fd, rows, entries, max_cols, Rc::from(gap_prefix), scope, bottom_r, out);
     }
     let build_inline = || {
-        let entries = plan_entries(items, &fd, &prepared, max_cols);
+        let entries = plan_entries(items, &fd, &prepared, &look.theme, max_cols);
         let (patch_hash, last_idx) = (prepared.rows_version(), entries.len().saturating_sub(1));
         let mut inner = col().w_full();
         for (idx, entry) in entries.into_iter().enumerate() {
@@ -462,8 +465,6 @@ pub(super) fn view<S: TimelineHost>(s: &S, p: &Pal, fd: Rc<FileDiff>, plain_add:
 #[allow(clippy::too_many_arguments)]
 fn virtual_view<S: TimelineHost>(look: Look, fd: Rc<FileDiff>, rows: VirtualItems, entries: Rc<[DiffEntry]>, max_cols: usize, gap_prefix: Rc<str>, scope: u64, bottom_r: f32, out: El) -> El {
     let count = entries.len();
-    let total_lines = rows.slice().len();
-    let est_h = if count == 0 { ROW } else { (total_lines as f32 * ROW / count as f32).max(ROW) };
     let last_idx = count.saturating_sub(1);
     let patch_hash = rows.prepared.rows_version();
     let version = (patch_hash, scope, rows.expand_stamp, max_cols, bottom_r.to_bits());
@@ -472,10 +473,11 @@ fn virtual_view<S: TimelineHost>(look: Look, fd: Rc<FileDiff>, rows: VirtualItem
     let keys_prepared = Arc::clone(&rows.prepared);
     let keys_expanded = rows.expanded.clone();
     let keys_entries = Rc::clone(&entries);
+    let heights_entries = Rc::clone(&entries);
     out.growth(rune::GrowthSpec::default())
         .virtual_rows(
             count,
-            est_h,
+            ROW,
             move |_: &S, i| {
                 let items = keys_expanded.as_deref().unwrap_or_else(|| keys_prepared.items());
                 match keys_entries[i] {
@@ -557,6 +559,11 @@ fn virtual_view<S: TimelineHost>(look: Look, fd: Rc<FileDiff>, rows: VirtualItem
             },
         )
         .virtual_rows_version(version)
+        .virtual_row_heights(move |_: &S, i| match heights_entries[i] {
+            DiffEntry::Band { len, .. } => Some(len as f32 * ROW),
+            DiffEntry::Single(_) => None,
+        })
+        .virtual_row_heights_version(version)
         .virtual_overscan(0.25, 0.125)
 }
 

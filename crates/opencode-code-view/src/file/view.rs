@@ -12,7 +12,7 @@ use opencode_ui::palette::Pal;
 
 mod gutter;
 
-use gutter::{StackKey, band_gutter_overlay, gutter_base, gutter_hitbox};
+use gutter::{StackKey, band_gutter_overlay, gutter_base, gutter_hitbox, line_may_break_vertically};
 use super::pose::PoseRoute;
 use super::state::{CodeDocState, Content, FileLineSelection};
 use crate::notes::{Handoff, LineNotes, LineRange};
@@ -536,21 +536,27 @@ impl<S: 'static> Inner<S> {
         if band_len == 0 {
             return col().w_full();
         }
-        let mut has_annotations = false;
-        if !st.wrap()
-            && band_len > 1
-            && band_len <= 32
+        let mut can_coalesce = !st.wrap() && band_len > 1 && band_len <= 32;
+        if can_coalesce {
+            for i in first..last {
+                if line_may_break_vertically(st.line((i + 1) as u32).unwrap_or(""), MAX_SHAPED_LINE_BYTES) {
+                    can_coalesce = false;
+                    break;
+                }
+            }
+        }
+        if can_coalesce
             && let Some(notes) = &self.v.notes
             && !notes.pose_quiet(s, &self.path)
         {
             for i in first..last {
                 if !notes.annotations(s, &self.pal, &self.path, Side::New, (i + 1) as u32).is_empty() {
-                    has_annotations = true;
+                    can_coalesce = false;
                     break;
                 }
             }
         }
-        let coalesce_gutter = !st.wrap() && band_len > 1 && band_len <= 32 && !has_annotations;
+        let coalesce_gutter = can_coalesce;
         let mut sel_mask = 0u32;
         let mut out = col().w_full();
         for i in first..last {

@@ -151,6 +151,14 @@ impl StackRowKey {
     }
 
     #[inline]
+    pub(super) fn card_root(scope: u64) -> Self {
+        let mut k = Self::new();
+        k.push_bytes(b"diff-");
+        k.push_hex(scope);
+        k
+    }
+
+    #[inline]
     pub(super) fn unscoped_band(first: Item, len: usize) -> Self {
         let mut k = Self::new();
         match first {

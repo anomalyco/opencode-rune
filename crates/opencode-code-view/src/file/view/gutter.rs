@@ -63,6 +63,18 @@ impl std::fmt::Write for StackKey {
     }
 }
 
+/// True when `line` exceeds `max_bytes` (avoiding full scans on multi-megabyte minified lines) or
+/// contains an embedded mandatory line-break character (`\r`, `\n`, VT, FF, NEL, U+2028, U+2029)
+/// that forces Parley onto extra visual lines even when soft-wrap is off.
+#[inline]
+pub(super) fn line_may_break_vertically(line: &str, max_bytes: usize) -> bool {
+    if line.len() > max_bytes {
+        return true;
+    }
+    line.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0x0B | 0x0C))
+        || (!line.is_ascii() && line.chars().any(|c| matches!(c, '\u{0085}' | '\u{2028}' | '\u{2029}')))
+}
+
 /// Per-row gutter cell with its own decimal line-number text node (used when soft-wrap is on or
 /// when a band carries line annotations taller than [`LINE_H`]).
 pub(super) fn gutter_base(
