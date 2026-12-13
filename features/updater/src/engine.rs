@@ -2,9 +2,11 @@
 //! decide (`protocol::decide`), and stream the chosen archive or delta patch while hashing and
 //! reporting progress. Runs on the updater's worker thread.
 //!
-//! Every request names itself `User-Agent: opencode/<channel>/<version>/desktop` and nothing else
-//! about the install (no query string, no install id), and the manifest is revalidated with
-//! `If-None-Match` and the last `ETag` (`release:docs/protocol.md`, "URLs").
+//! Every request names itself `User-Agent: opencode/<channel>/<version>/desktop` with no install
+//! id (legacy `anoma.ly/release` requests carry no query string per `release:docs/protocol.md`,
+//! "URLs"; unified `opencode.ai/update` manifest and direct download URLs append
+//! `?current=<version>` so the live Worker honors `minimum` stepping without altering the desktop
+//! `User-Agent`), and the manifest is revalidated with `If-None-Match` and the last `ETag`.
 
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -181,8 +183,9 @@ impl Engine {
 
     /// `<app>/<channel>/<version>/desktop`: the app, the wire channel (`latest` for stable on
     /// `opencode.ai/update`, otherwise `self.facts.channel`), its version, and the desktop client
-    /// tag (e.g. `opencode/dev/0.0.0-dev-171/desktop` or `opencode/latest/1.2.3/desktop`) so
-    /// `opencode.ai/update`'s User-Agent lookup matches the requested channel and semver parser.
+    /// tag (e.g. `opencode/dev/0.0.0-dev-171/desktop` or `opencode/latest/1.2.3/desktop`), kept
+    /// verbatim for Electron/release-analytics compatibility while unified `opencode.ai/update`
+    /// requests also pass `?current=<version>` for `minimum`-version stepping.
     fn user_agent(&self) -> String {
         let channel = protocol::wire_channel(&self.facts.service, &self.facts.channel);
         format!("{}/{}/{}/{}", protocol::APP_NAME, channel, self.facts.version, protocol::UPDATE_NAME)
@@ -329,7 +332,7 @@ impl Engine {
 
     /// [`Engine::check`] selecting the first present target in `target_names`.
     pub fn check_targets(&self, target_names: &[&str]) -> Result<Option<Found>, String> {
-        let url = protocol::manifest_url(&self.facts.service, &self.facts.channel);
+        let url = protocol::manifest_url(&self.facts.service, &self.facts.channel, Some(&self.facts.version));
         let fail = |why: &str| -> String {
             eprintln!("updater: check failed ({url}): {why}");
             opencode_i18n::t!("rune.updater.checkFailed").into()

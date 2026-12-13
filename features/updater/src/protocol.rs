@@ -163,12 +163,34 @@ fn opencode_update_endpoint(service_base: &str, channel: &str) -> String {
     }
 }
 
-pub fn manifest_url(service_base: &str, channel: &str) -> String {
+fn append_current_query(endpoint: String, current_version: Option<&str>) -> String {
+    if let Some(version) = current_version
+        .filter(|v| !v.chars().any(char::is_control))
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        && let Ok(mut parsed) = url::Url::parse(&endpoint)
+    {
+        parsed.query_pairs_mut().append_pair("current", version);
+        return parsed.into();
+    }
+    endpoint
+}
+
+/// Manifest URL for `service_base` and `channel`.
+///
+/// For unified `opencode.ai/update` feeds, appends URL-encoded `?current=<version>` when
+/// `current_version` is provided so the live `opencode.ai/update` Worker receives the running
+/// version for `minimum`-version stepping while desktop keeps `User-Agent:
+/// opencode/<channel>/<version>/desktop` verbatim. Legacy `anoma.ly/release` manifest URLs
+/// carry no query string.
+pub fn manifest_url(service_base: &str, channel: &str, current_version: Option<&str>) -> String {
     match feed_protocol(service_base) {
         FeedProtocol::AnomalyRelease => {
             format!("{}/{APP_NAME}/{ARTIFACT_NAME}/{channel}.json", service_base.trim_end_matches('/'))
         }
-        FeedProtocol::OpenCodeUpdate => opencode_update_endpoint(service_base, channel),
+        FeedProtocol::OpenCodeUpdate => {
+            append_current_query(opencode_update_endpoint(service_base, channel), current_version)
+        }
     }
 }
 
@@ -190,16 +212,7 @@ pub fn artifact_url(
         }
         FeedProtocol::OpenCodeUpdate => {
             let endpoint = format!("{}/{target_slug}", opencode_update_endpoint(service_base, channel));
-            if let Some(version) = current_version
-                .filter(|v| !v.chars().any(char::is_control))
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                && let Ok(mut parsed) = url::Url::parse(&endpoint)
-            {
-                parsed.query_pairs_mut().append_pair("current", version);
-                return parsed.into();
-            }
-            endpoint
+            append_current_query(endpoint, current_version)
         }
     }
 }
