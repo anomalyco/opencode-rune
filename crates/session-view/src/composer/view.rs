@@ -162,9 +162,13 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
     let edit = s.composer_edit();
     // Gate offscreen clip-fade mask layers off for 1-line non-overflowing prompts: a single
     // line (`20 pt`) sits cleanly inside `16 pt` top / `8 pt` bottom padding without reaching
-    // either feathered edge. Enable only while height is held for history previews or when
-    // multiline/wrapped text can scroll against the edges.
-    let fade = held.is_some() || edit.text.contains('\n') || edit.text.len() > 80;
+    // either feathered edge. Enable while height is held for history previews or once the
+    // prompt contains a newline or measures taller than a single line (`EDITOR_MIN_H`).
+    let multiline = edit.text.contains('\n')
+        || (scope.is_empty()
+            && !edit.text.is_empty()
+            && rune::memo::layout_with("prompt", |r| r[3] > EDITOR_MIN_H + 0.5).unwrap_or(false));
+    let fade = held.is_some() || multiline;
     match face {
         Some(face) => box_el.children(face),
         None => {

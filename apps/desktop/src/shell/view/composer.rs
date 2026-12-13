@@ -432,6 +432,7 @@ impl ComposerHost for App {
             && let Some(token) = slot.region.mount_token()
         {
             tx.retained_only(token);
+            tx.request_poll();
         }
     }
     fn composer_set_hovered(&mut self, hovered: bool) {

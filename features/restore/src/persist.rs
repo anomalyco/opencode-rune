@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 pub use self::drafts::{
     draft_document_of, draft_documents, draft_tab_key, flush_pending_active_draft,
-    take_pending_shown_draft_for_handoff,
+    prepare_shown_draft_for_handoff,
 };
 use self::drafts::{drafts_now, sync_active_draft, sync_all_drafts, sync_all_drafts_stamped};
 pub use self::side::{RestoreSideHost, SIDE_REST_MAX_SESSIONS};

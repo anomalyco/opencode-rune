@@ -158,6 +158,7 @@ struct SidePersistCache {
     rest: SideWriteTrack,
     preview_liveness: Cell<Option<[u64; 9]>>,
     clean_tick: Cell<Option<CleanPersistTick>>,
+    prev_focused: Cell<bool>,
     async_in_flight: Arc<AtomicUsize>,
     async_outcome_gen: Arc<AtomicU64>,
 }
@@ -686,10 +687,11 @@ impl App {
     }
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn draft_documents(&self) -> HashMap<String, String> { draft_documents(self) }
+    pub(crate) fn flush_pending_draft(&mut self) {
+        if self.persists() && self.kernel.slots.untracked(&RESTORE).has_pending_draft_debounce() { persist::flush_pending_active_draft(self); }
+    }
     pub(crate) fn draft_document_of(&self, k: &str) -> Option<String> {
-        if self.persists() && self.kernel.slots.untracked(&RESTORE).has_pending_draft_debounce()
-            && let Some((doc, draft)) = persist::take_pending_shown_draft_for_handoff(self)
-        { crate::storage::set_doc(&doc, Some(draft)); }
+        if self.persists() && let Some((doc, draft)) = persist::prepare_shown_draft_for_handoff(self) { crate::storage::set_doc(&doc, Some(draft)); }
         draft_document_of(self, k)
     }
     pub fn poll_restore(&mut self, now: bool) {
@@ -761,7 +763,8 @@ impl Feature<App> for RestoreFeature {
             changed |= crate::crash_notice::poll(s);
             let cache = s.kernel.slots.untracked(&SIDE_PERSIST);
             let r = s.kernel.slots.untracked(&RESTORE);
-            let blur_flush = !is_settings && !rune::Tracked::untracked(&s.window).focused && r.has_pending_draft_debounce();
+            let focused = rune::Tracked::untracked(&s.window).focused;
+            let blur_flush = !is_settings && cache.prev_focused.replace(focused) && !focused && r.has_pending_draft_debounce();
             if !changed && !blur_flush
                 && let Some(c) = cache.clean_tick.get()
                 && c.is_settings == is_settings && now.is_finite() && now < c.next_due_clock

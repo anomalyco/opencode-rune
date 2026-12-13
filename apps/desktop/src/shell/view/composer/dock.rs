@@ -183,9 +183,9 @@ pub(in crate::shell::view) fn composer_launch_token(s: &App) -> Option<&str> {
 }
 
 /// Structural chrome stamp for `s.composer`: tracks only flags that affect outer dock/toolbar
-/// chrome (`empty`, `blank`, `composing`, `focused`, `has_pills`, and 1-line vs multiline fade
-/// gating) rather than every raw character edit, so `"composer-dock-{id}"` hits cache across
-/// plain typing while `"composer-body"`'s [`rune::RetainedRegion`] refreshes the editor.
+/// chrome (`empty`, `blank`, `composing`, `focused`, `has_pills`, `has_newline`) rather than
+/// every raw character edit, so `"composer-dock-{id}"` hits cache across plain typing while
+/// `"composer-body"`'s [`rune::RetainedRegion`] refreshes the editor.
 pub(super) fn composer_chrome_stamp_hash(s: &App) -> u64 {
     let id = rune::Tracked::id(&s.composer);
     let e = rune::Tracked::untracked(&s.composer);
@@ -194,9 +194,9 @@ pub(super) fn composer_chrome_stamp_hash(s: &App) -> u64 {
     let composing = e.is_composing();
     let focused = e.focused;
     let has_pills = e.pills().next().is_some();
-    let multiline_fade = e.text.contains('\n') || e.text.len() > 80;
+    let has_newline = e.text.contains('\n');
     let mut h = DefaultHasher::new();
-    (id, empty, blank, composing, focused, has_pills, multiline_fade).hash(&mut h);
+    (id, empty, blank, composing, focused, has_pills, has_newline).hash(&mut h);
     h.finish()
 }
 
