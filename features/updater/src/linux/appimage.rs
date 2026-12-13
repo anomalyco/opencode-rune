@@ -195,21 +195,29 @@ enum VerifyOutcome {
     ExecFailed(String),
 }
 
-fn set_nonblock(fd: RawFd) {
+fn set_nonblock(fd: RawFd) -> io::Result<()> {
     // SAFETY: `fd` is an open pipe read end owned by `run_version_probe`.
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFL);
-        if flags >= 0 {
-            let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(io::Error::last_os_error());
         }
     }
+    Ok(())
 }
 
-/// Drains `fd` non-blockingly into `out` up to `MAX_VERIFY_OUTPUT` bytes (discarding excess bytes
-/// so a noisy child can never block on a full pipe). Returns `true` on EOF or fatal error.
-fn drain_pipe_bounded(fd: RawFd, out: &mut Vec<u8>) -> bool {
+/// Drains `fd` non-blockingly into `out` up to `MAX_VERIFY_OUTPUT` bytes while respecting
+/// `deadline` on every read iteration (bounding both memory and wall-clock time). Returns `true`
+/// on EOF or fatal error.
+fn drain_pipe_bounded(fd: RawFd, out: &mut Vec<u8>, deadline: rune::time::Instant) -> bool {
     let mut buf = [0u8; 4096];
     loop {
+        if rune::time::Instant::now() >= deadline {
+            return false;
+        }
         // SAFETY: `fd` is an open non-blocking pipe read descriptor.
         let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
         if n > 0 {
@@ -237,17 +245,23 @@ fn pgid_gone(pgid: libc::pid_t) -> bool {
     rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
-/// Forcefully terminates the child's entire process group (`-pgid`), reaps the leader, and waits
-/// (bounded) until `kill(-pgid, 0)` confirms `ESRCH` so no lingering grandchild can hold pipes or
-/// race `extract-tmp` cleanup.
+/// Forcefully terminates the child's entire process group (`-pgid`) and waits (strictly bounded)
+/// for both leader `try_wait` reap and `kill(-pgid, 0) == ESRCH` so a stuck process can never
+/// block verification or race `extract-tmp` cleanup.
 fn kill_and_drain_pgrp(child: &mut Child, pgid: libc::pid_t) {
     if pgid > 0 {
         // SAFETY: `child` was spawned with `.process_group(0)`, so `-pgid` is its isolated pgrp.
         unsafe { libc::kill(-pgid, libc::SIGKILL) };
     }
-    child.wait().ok();
     let deadline = rune::time::Instant::now() + PGID_WAIT_BUDGET;
-    while !pgid_gone(pgid) && rune::time::Instant::now() < deadline {
+    let mut leader_reaped = child.try_wait().ok().flatten().is_some();
+    while (!leader_reaped || !pgid_gone(pgid)) && rune::time::Instant::now() < deadline {
+        if !leader_reaped && child.try_wait().ok().flatten().is_some() {
+            leader_reaped = true;
+        }
+        if leader_reaped && pgid_gone(pgid) {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(5));
     }
 }
@@ -284,11 +298,17 @@ fn run_version_probe(
     let pgid = child.id() as libc::pid_t;
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
-    if let Some(ref f) = stdout_pipe {
-        set_nonblock(f.as_raw_fd());
+    if let Some(ref f) = stdout_pipe
+        && let Err(e) = set_nonblock(f.as_raw_fd())
+    {
+        kill_and_drain_pgrp(&mut child, pgid);
+        return VerifyOutcome::ExecFailed(format!("could not set non-blocking stdout pipe: {e}"));
     }
-    if let Some(ref f) = stderr_pipe {
-        set_nonblock(f.as_raw_fd());
+    if let Some(ref f) = stderr_pipe
+        && let Err(e) = set_nonblock(f.as_raw_fd())
+    {
+        kill_and_drain_pgrp(&mut child, pgid);
+        return VerifyOutcome::ExecFailed(format!("could not set non-blocking stderr pipe: {e}"));
     }
 
     let mut stdout_buf = Vec::new();
@@ -298,13 +318,14 @@ fn run_version_probe(
     let mut post_exit_deadline: Option<rune::time::Instant> = None;
 
     loop {
+        let drain_deadline = post_exit_deadline.map_or(deadline, |d| d.min(deadline));
         if let Some(ref f) = stdout_pipe
-            && drain_pipe_bounded(f.as_raw_fd(), &mut stdout_buf)
+            && drain_pipe_bounded(f.as_raw_fd(), &mut stdout_buf, drain_deadline)
         {
             stdout_pipe = None;
         }
         if let Some(ref f) = stderr_pipe
-            && drain_pipe_bounded(f.as_raw_fd(), &mut stderr_buf)
+            && drain_pipe_bounded(f.as_raw_fd(), &mut stderr_buf, drain_deadline)
         {
             stderr_pipe = None;
         }

@@ -38,6 +38,7 @@ use std::os::fd::{OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use super::dirfd::{self, VerifiedDir};
 use super::receipt::{self, StagedMeta};
 
 pub mod spawn;
@@ -366,9 +367,40 @@ fn step(state: &mut HandoffState, event: HandoffEvent) -> HandoffEffect {
     }
 }
 
-/// Clears `staged-linux.json` and deletes `ready_dir` strictly after any displaced previous binary
-/// has been restored (or if no swap occurred), preventing stranded receipts/directories on rollback.
+/// Verifies that `ready_dir` is strictly a user-owned `0700` non-symlink `ready-*` child inside
+/// `updates` (or the verified target-volume `0700` `.opencode-rune.updates-<uid>` root beside
+/// `dest`) before any recursive cleanup is allowed.
+fn verified_owned_ready_dir(a: &Args) -> bool {
+    let uid = dirfd::effective_uid();
+    let Some(name) = a.ready_dir.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !name.starts_with("ready-") || name.contains(['/', '\\', '\0']) || name.contains("..") {
+        return false;
+    }
+    let Some(parent) = a.ready_dir.parent() else {
+        return false;
+    };
+    let in_updates = parent == a.updates.as_path();
+    let in_target_vol = a
+        .dest
+        .parent()
+        .map(|dp| dp.join(receipt::target_volume_root_name(uid)))
+        .as_deref()
+        == Some(parent);
+    if !in_updates && !in_target_vol {
+        return false;
+    }
+    VerifiedDir::open_private_0700(parent, uid).is_ok()
+        && VerifiedDir::open_private_0700(&a.ready_dir, uid).is_ok()
+}
+
+/// Clears `staged-linux.json` and deletes `ready_dir` strictly when `ready_dir` passes ownership
+/// verification (never blindly deleting an unverified directory on pre-swap verification failures).
 fn retire_failed_stage(a: &Args) {
+    if !verified_owned_ready_dir(a) {
+        return;
+    }
     receipt::clear_staged_receipt(&a.updates);
     std::fs::remove_dir_all(&a.ready_dir).ok();
 }
@@ -469,7 +501,7 @@ fn run(data_dir: Option<PathBuf>) -> i32 {
             HandoffEffect::WaitChildMain { tried_extract } => {
                 let HandoffState::WaitingChildMain { child, .. } = &mut state else { return 1 };
                 let timeout = if tried_extract { MAIN_TIMEOUT_EXTRACT } else { MAIN_TIMEOUT_FUSE };
-                match spawn::wait_for_ready_byte(child, b'M', timeout, &mut stderr_buf) {
+                match spawn::wait_for_ready_byte(child, b'M', timeout, Some(a.ctrl_fd), &mut stderr_buf) {
                     Ok(()) => {
                         timing.mark("helper.ready_main");
                         timing.log("replacement entered main ('M') and parked on wait gate");
@@ -510,7 +542,7 @@ fn run(data_dir: Option<PathBuf>) -> i32 {
             }
             HandoffEffect::WaitChildFirstFrame => {
                 let HandoffState::WaitingFirstFrame { child, .. } = &mut state else { return 1 };
-                match spawn::wait_for_ready_byte(child, b'R', FIRST_FRAME_TIMEOUT, &mut stderr_buf) {
+                match spawn::wait_for_ready_byte(child, b'R', FIRST_FRAME_TIMEOUT, None, &mut stderr_buf) {
                     Ok(()) => {
                         timing.launched_via = Some("direct_overlapped");
                         timing.mark("helper.ready_frame");
@@ -539,7 +571,7 @@ fn run(data_dir: Option<PathBuf>) -> i32 {
                     drop(wait_w);
                     spawn::reap_or_kill_child(&mut c.child, "pre-'M' abort");
                 }
-                let restored = match swap {
+                let safe_to_retire = match swap {
                     Some(swap) => match swap.rollback() {
                         Ok(()) => {
                             timing.mark("helper.rolled_back");
@@ -551,9 +583,9 @@ fn run(data_dir: Option<PathBuf>) -> i32 {
                             false
                         }
                     },
-                    None => true,
+                    None => verified_owned_ready_dir(&a),
                 };
-                if restored {
+                if safe_to_retire {
                     retire_failed_stage(&a);
                 }
                 receipt::record_apply_failure(&a.updates, &a.version, &reason);

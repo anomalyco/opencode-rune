@@ -23,9 +23,11 @@ pub(super) const READY_CHILD_FD: libc::c_int = 3;
 pub(super) const WAIT_CHILD_FD: libc::c_int = 4;
 pub(super) const CTRL_CHILD_FD: libc::c_int = 3;
 
-/// Parent control-pipe timeout: strictly exceeds supervisor worst-case pre-`'M'` budget
-/// (`8 s` FUSE + `15 s` extract-and-run retry = `23 s`).
-const PARENT_CTRL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Parent control-pipe timeout: comfortably exceeds worst-case `copy_dest_backup` + `8 s` FUSE
+/// + `15 s` extract-and-run retry + process-group cleanup.
+const PARENT_CTRL_TIMEOUT: Duration = Duration::from_secs(45);
+const SUPERVISOR_ROLLBACK_WAIT: Duration = Duration::from_secs(5);
+const SUPERVISOR_TERM_GRACE: Duration = Duration::from_secs(2);
 const MAX_STDERR_BYTES: usize = 4096;
 const REAP_GRACE: Duration = Duration::from_millis(200);
 const REAP_KILL_WAIT: Duration = Duration::from_secs(2);
@@ -275,11 +277,13 @@ fn drain_nonblocking(fd: RawFd, out: &mut Vec<u8>, cap: usize) -> bool {
 }
 
 /// Waits for `target_byte` (`b'M'` or `b'R'`) on `child.ready_r`, capturing pre-`'M'` stderr into
-/// `stderr_buf` and detecting immediate exit via `pidfd` / `try_wait`.
+/// `stderr_buf`, detecting immediate exit via `pidfd` / `try_wait`, and (when `ctrl_fd` is
+/// provided) aborting immediately if the parent closes `ctrl_r` (`POLLERR | POLLHUP`).
 pub(super) fn wait_for_ready_byte(
     child: &mut SpawnedChild,
     target_byte: u8,
     timeout: Duration,
+    ctrl_fd: Option<RawFd>,
     stderr_buf: &mut Vec<u8>,
 ) -> Result<(), String> {
     let deadline = rune::time::Instant::now() + timeout;
@@ -341,11 +345,19 @@ pub(super) fn wait_for_ready_byte(
             libc::pollfd { fd: child.ready_r.as_raw_fd(), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: child.pidfd.as_ref().map_or(-1, |f| f.as_raw_fd()), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: child.stderr_r.as_ref().map_or(-1, |f| f.as_raw_fd()), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: ctrl_fd.filter(|&f| f >= 3).unwrap_or(-1), events: 0, revents: 0 },
         ];
         let max_wait = if child.pidfd.is_some() { rem.as_millis() } else { rem.as_millis().min(5) };
         let ms = max_wait.min(i32::MAX as u128).max(1) as libc::c_int;
-        // SAFETY: `pfds` is a valid 3-element pollfd array.
-        let _ = unsafe { libc::poll(pfds.as_mut_ptr(), 3, ms) };
+        // SAFETY: `pfds` is a valid 4-element pollfd array.
+        let n = unsafe { libc::poll(pfds.as_mut_ptr(), 4, ms) };
+        if n > 0 && (pfds[3].revents & (libc::POLLERR | libc::POLLHUP)) != 0 {
+            let detail = reap_or_kill_child(
+                &mut child.child,
+                &format!("parent closed control pipe before {label}"),
+            );
+            return Err(format_with_stderr(detail, stderr_buf));
+        }
     }
 }
 
@@ -666,15 +678,29 @@ pub fn spawn_supervisor(
     }
 }
 
-/// Reaps the supervisor child after a pre-`'M'` error or timeout so the running app never leaks a
-/// zombie supervisor process.
+/// Reaps the supervisor child after a pre-`'M'` error or timeout (`ctrl_r` has already been
+/// dropped, signaling `POLLERR/POLLHUP` to the supervisor): waits up to `5 s` for the supervisor
+/// to complete rollback cleanly before escalating to `SIGTERM` (`2 s` grace) -> `SIGKILL` + reap,
+/// ensuring the parent never kills the supervisor mid-rollback and leaves zero zombies.
 fn reap_supervisor_after_failure(supervisor: &mut Child) {
-    let deadline = rune::time::Instant::now() + REAP_KILL_WAIT;
-    while rune::time::Instant::now() < deadline {
+    let rollback_deadline = rune::time::Instant::now() + SUPERVISOR_ROLLBACK_WAIT;
+    while rune::time::Instant::now() < rollback_deadline {
         if supervisor.try_wait().ok().flatten().is_some() {
             return;
         }
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let pgid = supervisor.id() as libc::pid_t;
+    if pgid > 0 {
+        // SAFETY: supervisor was spawned with `setsid()`, so `-pgid` is its isolated pgrp.
+        unsafe { libc::kill(-pgid, libc::SIGTERM) };
+        let term_deadline = rune::time::Instant::now() + SUPERVISOR_TERM_GRACE;
+        while rune::time::Instant::now() < term_deadline {
+            if supervisor.try_wait().ok().flatten().is_some() && pgid_gone(pgid) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
     let _ = reap_or_kill_child(supervisor, "reap timed-out supervisor");
 }
