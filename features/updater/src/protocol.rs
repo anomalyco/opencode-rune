@@ -174,35 +174,47 @@ pub fn artifact_url(service_base: &str, channel: &str, target_slug: &str) -> Str
     }
 }
 
-/// Resolves a manifest target or patch URL (either an absolute `https://` URL or a root-relative
-/// path such as `/release/<app>/files/<sha256>/<name>` or `/files/...`) against the origin of
-/// `manifest_url`, refusing non-HTTPS URLs (except loopback `http://` in debug builds).
+/// Resolves a manifest target or patch URL (absolute `https://`, root-relative `/...`, or
+/// path-relative such as `./files/build.tar.zst` or `patches/from-prev.ocpatch`) against
+/// `manifest_url`, rejecting network-path references, disallowed schemes, and non-HTTPS URLs
+/// (except loopback `http://` in debug builds).
 pub fn resolve_target_url(manifest_url: &str, target_url: &str) -> Result<String, String> {
     if !super::feed::allowed_update_url(manifest_url) {
         return Err(fail(format_args!("refusing insecure manifest URL: {manifest_url}")));
     }
-    if target_url.starts_with("https://") || target_url.starts_with("http://") {
-        if !super::feed::allowed_update_url(target_url) {
-            return Err(fail(format_args!("refusing insecure target URL: {target_url}")));
-        }
-        return Ok(target_url.to_owned());
+    let target = target_url.trim();
+    if target.is_empty() || target.chars().any(char::is_control) {
+        return Err(fail(format_args!("invalid target URL: {target_url}")));
     }
-    if !target_url.starts_with('/') || target_url.starts_with("//") {
-        return Err(fail(format_args!("unexpected relative target URL: {target_url}")));
+    let starts_network_path = target
+        .as_bytes()
+        .get(..2)
+        .is_some_and(|pair| matches!(pair[0], b'/' | b'\\') && matches!(pair[1], b'/' | b'\\'));
+    if starts_network_path || target.starts_with('\\') {
+        return Err(fail(format_args!("refusing network-path target URL: {target_url}")));
     }
-    let (scheme, rest) = manifest_url
-        .split_once("://")
-        .ok_or_else(|| fail(format_args!("invalid manifest URL: {manifest_url}")))?;
-    let host = rest
-        .split(['/', '?', '#'])
-        .next()
-        .filter(|h| !h.is_empty())
-        .ok_or_else(|| fail(format_args!("missing host in manifest URL: {manifest_url}")))?;
-    let resolved = format!("{scheme}://{host}{target_url}");
-    if !super::feed::allowed_update_url(&resolved) {
+    if let Some((scheme, _)) = target.split_once(':')
+        && !scheme.contains('/')
+        && !scheme.contains('\\')
+        && !scheme.contains('?')
+        && !scheme.contains('#')
+        && !scheme.eq_ignore_ascii_case("https")
+        && !scheme.eq_ignore_ascii_case("http")
+    {
+        return Err(fail(format_args!("refusing disallowed scheme in target URL: {target_url}")));
+    }
+    let base = url::Url::parse(manifest_url)
+        .map_err(|e| fail(format_args!("invalid manifest URL {manifest_url}: {e}")))?;
+    let resolved = base
+        .join(target)
+        .map_err(|e| fail(format_args!("invalid target URL {target_url}: {e}")))?;
+    if !matches!(resolved.scheme(), "https" | "http") {
+        return Err(fail(format_args!("refusing disallowed scheme in target URL: {resolved}")));
+    }
+    if !super::feed::allowed_update_url(resolved.as_str()) {
         return Err(fail(format_args!("refusing insecure target URL: {resolved}")));
     }
-    Ok(resolved)
+    Ok(resolved.into())
 }
 
 fn archive_format(target_name: &str, url: &str) -> ArchiveFormat {

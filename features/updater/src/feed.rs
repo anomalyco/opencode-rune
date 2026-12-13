@@ -71,11 +71,48 @@ pub(crate) const STABLE: bool = match option_env!("OPENCODE_RUNE_BUILD_CHANNEL")
     Some(channel) => matches!(channel.as_bytes(), b"stable"),
     None => false,
 };
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) const CHANNEL: &str = if STABLE { "stable" } else { "dev" };
 
-/// The feed channel this build follows.
+/// The service base URL this build follows (honoring debug feed overrides).
+pub(crate) fn active_service_url() -> String {
+    #[cfg(windows)]
+    {
+        debug_feed().unwrap_or_else(|| WINDOWS_SERVICE_URL.to_owned())
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        debug_release_url().unwrap_or_else(|| DEFAULT_SERVICE_URL.to_owned())
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        DEFAULT_SERVICE_URL.to_owned()
+    }
+}
+
+/// Resolves the feed channel from the build channel and target service URL.
+///
+/// Legacy `anoma.ly/release` publishes only `stable` and `dev`, so non-stable builds map to
+/// `"dev"`. Unified `opencode.ai/update` feeds also serve `"beta"`, so `"beta"` is preserved
+/// end-to-end across manifest requests, external download links, User-Agent, and validation.
+pub fn feed_channel_for(service_base: &str, build_channel: &str) -> String {
+    match (super::protocol::feed_protocol(service_base), build_channel) {
+        (_, "stable") => "stable".to_owned(),
+        (super::protocol::FeedProtocol::OpenCodeUpdate, "beta") => "beta".to_owned(),
+        _ => "dev".to_owned(),
+    }
+}
+
+/// The feed channel this build follows for its active service URL.
 pub fn feed_channel() -> String {
-    CHANNEL.to_owned()
+    let service = active_service_url();
+    let build_ch = super::build_channel();
+    let effective = if build_ch == "local" {
+        option_env!("OPENCODE_RUNE_BUILD_CHANNEL").filter(|s| !s.is_empty()).unwrap_or(build_ch)
+    } else {
+        build_ch
+    };
+    feed_channel_for(&service, effective)
 }
 
 pub fn initial_delay() -> Duration {
