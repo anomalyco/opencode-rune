@@ -232,25 +232,27 @@ pub(crate) fn same_cache_refs(s: &App, refs: &[crate::session_pages::CacheRef]) 
     refs.iter().all(|r| pools.next().is_some_and(|p| p.same_pool(r))) && pools.next().is_none()
 }
 
-/// User message ids held by every parked server half's `Pages` cache and local transcripts.
-pub(crate) fn parked_user_message_ids(s: &App) -> Vec<String> {
+/// Visits user message ids held by every parked server half's `Pages` cache and local transcripts.
+pub(crate) fn visit_parked_user_message_ids(s: &App, visit: &mut impl FnMut(&str)) {
     let _ = &*s.checkout.state;
-    s.checkout
-        .slot
-        .parked
-        .iter()
-        .flat_map(|(_, _, h)| Tracked::untracked(&h.pages).user_message_ids().into_iter().chain(Tracked::untracked(&h.store).local_user_message_ids()))
-        .collect()
+    for (_, _, h) in &s.checkout.slot.parked {
+        Tracked::untracked(&h.pages).visit_user_message_ids(visit);
+        Tracked::untracked(&h.store).visit_local_user_message_ids(visit);
+    }
 }
 
-/// User message ids held by every other server's shared peer (outside `active`), so `App::rest`
-/// never prunes process-global user-message metadata belonging to another server's transcripts.
-pub(crate) fn other_peer_user_message_ids(active: &ServerKey) -> Vec<String> {
+/// Visits user message ids held by every other server's shared peer (outside `active`), so
+/// `App::rest` never prunes process-global user-message metadata belonging to another server.
+pub(crate) fn visit_other_peer_user_message_ids(active: &ServerKey, visit: &mut impl FnMut(&str)) {
     RUNTIME.with_borrow(|r| {
         #[cfg(target_arch = "wasm32")]
         let active = r.canonical_peer_key(active);
-        r.peers.iter().filter(|(k, _)| *k != active).flat_map(|(_, peer)| peer.user_message_ids()).collect()
-    })
+        for (k, peer) in &r.peers {
+            if k != active {
+                peer.visit_user_message_ids(visit);
+            }
+        }
+    });
 }
 
 /// A window started `key`'s copy and stream: the runtime holds them while `key` is listed.

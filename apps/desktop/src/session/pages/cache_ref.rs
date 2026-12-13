@@ -8,12 +8,21 @@ use super::{QueueState, SharedQueue, State, ready};
 pub(crate) struct CacheRef(Weak<SharedQueue>);
 
 impl CacheRef {
-    pub(crate) fn user_message_ids(&self) -> Vec<String> {
-        let Some(shared) = self.0.upgrade() else { return Vec::new() };
+    pub(crate) fn visit_user_message_ids(&self, visit: &mut impl FnMut(&str)) {
+        let Some(shared) = self.0.upgrade() else { return };
         let guard = shared.lock();
-        let QueueState::Running(q) = &*guard else { return Vec::new() };
-        let mut ids = ready::user_message_ids(&q.ready);
-        ids.extend(q.bridge_users.values().flat_map(|v| v.iter().cloned()));
+        let QueueState::Running(q) = &*guard else { return };
+        ready::visit_user_message_ids(&q.ready, visit);
+        for ids in q.bridge_users.values() {
+            for id in ids {
+                visit(id);
+            }
+        }
+    }
+
+    pub(crate) fn user_message_ids(&self) -> Vec<String> {
+        let mut ids = Vec::new();
+        self.visit_user_message_ids(&mut |id| ids.push(id.to_owned()));
         ids
     }
 }

@@ -29,7 +29,9 @@ pub(super) fn seed_window_kept(
         if !tab.is_draft() {
             kept_ids.insert(tab.id.clone());
         }
-        if !tab.directory.is_empty() {
+        if !tab.directory.is_empty()
+            && !live_flag_dirs.iter().any(|(srv, dir)| *srv == tab.server && *dir == tab.directory)
+        {
             live_flag_dirs.push((tab.server.clone(), tab.directory.clone()));
         }
     }
@@ -45,6 +47,19 @@ pub(super) fn seed_window_kept(
         }
     }
     kept_ids.extend(windows::other_windows_all_shown(win_id));
+}
+
+/// Seeds normalized review `dir_key` entries for every open tab directory across active and
+/// parked servers so incremental maintenance slices never evict a newly opened tab's review cache.
+pub(super) fn seed_tab_review_dirs(s: &App, keep_dirs: &mut HashSet<String>) {
+    for tab in Tracked::untracked(&s.tabs) {
+        if !tab.directory.is_empty() {
+            let d = crate::review::dir_key(&tab.directory);
+            if !d.is_empty() {
+                keep_dirs.insert(d);
+            }
+        }
+    }
 }
 
 /// Collects ancestor chains (`s.ancestors`) of open tabs, routed/opening/sibling-shown sessions,

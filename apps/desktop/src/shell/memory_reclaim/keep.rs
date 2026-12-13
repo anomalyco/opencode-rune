@@ -2,8 +2,10 @@
 
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
+use std::hash::Hasher;
 
 use opencode_kit::model::SessionInfo;
+use rustc_hash::{FxHashMap, FxHasher};
 use opencode_kit::servers::ServerKey;
 use rune::Tracked;
 
@@ -158,41 +160,104 @@ const PERIODIC_USER_RETAIN_SWEEPS: u8 = 4;
 /// shorten the 30 s in-flight background page-worker grace window).
 const GRACE_MIN_SECS: f64 = 25.0;
 
-fn with_live_user_messages<R>(s: &App, f: impl FnOnce(&HashSet<&str>) -> R) -> R {
+/// Zero-per-ID-allocation exact string set backed by one contiguous byte buffer plus an
+/// `FxHashMap<u64, (usize, usize)>` index (with an exact-byte overflow list for hash collisions).
+/// Eliminates `Vec<String>` cloning across transcripts, page pools, parked halves, and peers while
+/// preserving exact `&str` equality so hash collisions can never drop a live user message.
+#[derive(Default)]
+struct LiveUserIdSet {
+    bytes: Vec<u8>,
+    index: FxHashMap<u64, (usize, usize)>,
+    overflow: Vec<(usize, usize)>,
+}
+
+impl LiveUserIdSet {
+    #[inline]
+    fn hash_str(s: &str) -> u64 {
+        let mut h = FxHasher::default();
+        h.write(s.as_bytes());
+        h.finish()
+    }
+
+    #[inline]
+    fn slice(&self, (start, len): (usize, usize)) -> &[u8] {
+        &self.bytes[start..start + len]
+    }
+
+    fn insert(&mut self, id: &str) {
+        let h = Self::hash_str(id);
+        let raw = id.as_bytes();
+        if let Some(&span) = self.index.get(&h) {
+            if self.slice(span) == raw || self.overflow.iter().any(|&ov| self.slice(ov) == raw) {
+                return;
+            }
+            let start = self.bytes.len();
+            self.bytes.extend_from_slice(raw);
+            self.overflow.push((start, raw.len()));
+            return;
+        }
+        let start = self.bytes.len();
+        self.bytes.extend_from_slice(raw);
+        self.index.insert(h, (start, raw.len()));
+    }
+
+    #[inline]
+    fn contains(&self, id: &str) -> bool {
+        let h = Self::hash_str(id);
+        let Some(&span) = self.index.get(&h) else {
+            return false;
+        };
+        let raw = id.as_bytes();
+        self.slice(span) == raw || self.overflow.iter().any(|&ov| self.slice(ov) == raw)
+    }
+}
+
+fn collect_live_user_messages(s: &App) -> LiveUserIdSet {
     let active_server = crate::servers::runtime::active(s).clone();
-    let cached = Tracked::untracked(&s.pages).user_message_ids();
-    let parked = crate::servers::runtime::parked_user_message_ids(s);
-    let other_cached = windows::other_windows_cached_user_messages(&Tracked::untracked(&s.window).id);
-    let other_peer_msgs = crate::servers::runtime::other_peer_user_message_ids(&active_server);
-    // Chained straight into the set below (no intermediate `Vec<&str>` of inbox item ids).
-    let inbox_ids = Tracked::untracked(&s.inboxes).values().flat_map(|i| i.items.iter().map(|it| it.id.as_str()));
-    let messages: HashSet<&str> = Tracked::untracked(&s.transcripts)
-        .values()
-        .flat_map(|t| t.messages.iter())
-        .filter_map(|m| match m {
-            opencode_kit::model::Message::User { id, .. } => Some(id.as_str()),
-            _ => None,
-        })
-        .chain(cached.iter().map(String::as_str))
-        .chain(parked.iter().map(String::as_str))
-        .chain(other_cached.iter().map(String::as_str))
-        .chain(other_peer_msgs.iter().map(String::as_str))
-        .chain(inbox_ids)
-        .collect();
-    f(&messages)
+    let mut live = LiveUserIdSet::default();
+    for t in Tracked::untracked(&s.transcripts).values() {
+        for m in &t.messages {
+            if let opencode_kit::model::Message::User { id, .. } = m {
+                live.insert(id);
+            }
+        }
+    }
+    for inbox in Tracked::untracked(&s.inboxes).values() {
+        for item in &inbox.items {
+            live.insert(&item.id);
+        }
+    }
+    Tracked::untracked(&s.pages).visit_user_message_ids(&mut |id| live.insert(id));
+    crate::servers::runtime::visit_parked_user_message_ids(s, &mut |id| live.insert(id));
+    crate::servers::runtime::visit_other_peer_user_message_ids(&active_server, &mut |id| live.insert(id));
+    for id in windows::other_windows_cached_user_messages(&Tracked::untracked(&s.window).id) {
+        live.insert(&id);
+    }
+    live
 }
 
 /// Immediately prunes process-global user-message metadata (`USER_FILES`, creation times,
 /// mentions, comments, inbox payloads) to IDs still held across transcripts, pages, peers, and
-/// active inboxes (`App::on_rest` and `on_tab_closed`).
+/// active inboxes (`App::on_rest`, `Maintenance`, and `on_tab_closed`). Short-circuits in O(1)
+/// when all user-message side stores are empty while still sweeping model interners once.
 pub(super) fn retain_global_user_messages(s: &App) {
-    let evicted = with_live_user_messages(s, |messages| opencode_kit::model::retain_user_messages_detached(&|id| messages.contains(id)));
+    if !opencode_kit::model::has_user_message_entries() {
+        opencode_kit::model::prune_interners();
+        return;
+    }
+    let live = collect_live_user_messages(s);
+    let evicted = opencode_kit::model::retain_user_messages_detached(&|id| live.contains(id));
     if !evicted.is_empty() { opencode_ui::drop_off_ui(evicted); }
 }
 
 #[cfg(target_arch = "wasm32")]
 fn retain_global_user_messages_now(s: &App) {
-    let evicted = with_live_user_messages(s, |messages| opencode_kit::model::retain_user_messages_detached(&|id| messages.contains(id)));
+    if !opencode_kit::model::has_user_message_entries() {
+        opencode_kit::model::prune_interners();
+        return;
+    }
+    let live = collect_live_user_messages(s);
+    let evicted = opencode_kit::model::retain_user_messages_detached(&|id| live.contains(id));
     drop(evicted);
 }
 
@@ -203,8 +268,9 @@ fn retain_global_user_files_grace(s: &App) -> bool {
     if !opencode_kit::model::has_user_files() {
         return false;
     }
+    let live = collect_live_user_messages(s);
     let (has_graced, evicted) =
-        with_live_user_messages(s, |messages| opencode_kit::model::retain_user_files_grace_detached(&|id| messages.contains(id)));
+        opencode_kit::model::retain_user_files_grace_detached(&|id| live.contains(id));
     if !evicted.is_empty() { opencode_ui::drop_off_ui(evicted); }
     has_graced
 }
@@ -301,10 +367,11 @@ pub(super) enum UserRetainAction {
 
 /// Steps the per-window `UserRetainState` machine and executes immediate (`FullRest`, or
 /// single-window `Maintenance` with no page worker in flight) or two-sweep grace (`USER_FILES`,
-/// single-window active sweep) retention.
+/// single-window active sweep) retention. Returns `true` when `FullRetain` ran (which already
+/// swept model interners once via `retain_user_messages_detached` or its empty-store fast path).
 pub(super) fn run_user_retain(
     s: &mut App, current: Vec<u64>, removed_any: bool, mode: SweepMode, other_unreported: bool, input_waiting: bool,
-) {
+) -> bool {
     let now = *s.clock;
     let page_in_flight = any_page_work_in_flight(s);
     let single_window_quiet = !other_unreported && !s.any_other_live_window() && !input_waiting;
@@ -319,18 +386,20 @@ pub(super) fn run_user_retain(
     };
     let ev = UserRetainEvent::Sweep { current, removed_any, eligibility, now };
     match step_user_retain(&mut s.kernel.slots.get_or_default(&super::SWEEP).user_retain, ev) {
-        UserRetainAction::None => {}
+        UserRetainAction::None => false,
         UserRetainAction::FullRetain => {
             #[cfg(target_arch = "wasm32")]
             if mode.is_hidden_rest() {
                 retain_global_user_messages_now(s);
-                return;
+                return true;
             }
             retain_global_user_messages(s);
+            true
         }
         UserRetainAction::GraceRetain => {
             let ev = UserRetainEvent::GraceDone { has_graced: retain_global_user_files_grace(s), now };
             step_user_retain(&mut s.kernel.slots.get_or_default(&super::SWEEP).user_retain, ev);
+            false
         }
     }
 }
