@@ -273,13 +273,25 @@ fn laid_out_lines(text: &str, width: f32, icon: bool) -> usize {
 /// `:42`, nothing for a whole file), left to right.
 fn file(p: &Pal, f: &FileComment) -> El {
     let label = format!("{}{}", crate::user_parts::filename_truncated(&f.path, 40), f.lines_label());
+    let full = format!("{}{}", f.path, f.lines_label());
     row()
         .key("reference")
         .gap(6.0)
         .center_y()
         .min_w(0.0)
+        .shrink()
         .child(icon(rune_theme_opencode::file_icons::file(&f.path), 14.0))
-        .child(text(label).font(BUBBLE).color(p.muted).dir(rune::Direction::Ltr).truncate())
+        .child(
+            text(label)
+                .font(BUBBLE)
+                .color(p.muted)
+                .dir(rune::Direction::Ltr)
+                .truncate()
+                .help_when_truncated(full)
+                .help_above()
+                .shrink()
+                .min_w(0.0),
+        )
 }
 
 /// `user-message-quote-reference` for a note (`user-message-quotes.tsx:96-101`, `opencode#67505`):
@@ -295,8 +307,19 @@ fn note(p: &Pal, n: &NoteComment) -> El {
         .gap(6.0)
         .center_y()
         .min_w(0.0)
+        .shrink()
         .child(icon(glyph, 14.0).color(p.muted))
-        .child(text(title.to_owned()).font(BUBBLE).color(p.muted).dir(rune::Direction::Ltr).truncate())
+        .child(
+            text(title.to_owned())
+                .font(BUBBLE)
+                .color(p.muted)
+                .dir(rune::Direction::Ltr)
+                .truncate()
+                .help_when_truncated(title.to_owned())
+                .help_above()
+                .shrink()
+                .min_w(0.0),
+        )
 }
 
 /// `user-message-quote-comment`: the comment in the bubble's ink, its `@path` mentions (which
