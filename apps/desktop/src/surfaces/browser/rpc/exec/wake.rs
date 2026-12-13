@@ -488,7 +488,7 @@ pub fn on_tab_hibernated(app: &mut App, host_id: u64) {
 pub fn on_tab_closed(app: &mut App, host_id: u64) {
     let has_work = {
         let st = app.kernel.slots.untracked(&super::super::BROWSER_RPC);
-        st.agent_tabs.is_tracked(host_id)
+        st.agent_tabs.tracks_tab(host_id)
             || st.preserved_captures.values().any(|e| e.captures.contains_key(&host_id))
             || st.sessions.values().any(|a| a.captures.contains_key(&host_id))
     };
@@ -496,7 +496,7 @@ pub fn on_tab_closed(app: &mut App, host_id: u64) {
         return;
     }
     let st = app.kernel.slots.get_mut(&super::super::BROWSER_RPC);
-    st.agent_tabs.untrack(host_id);
+    st.agent_tabs.forget_tab(host_id);
     let _ = super::super::session::drop_tab_from_preserved(&mut st.preserved_captures, host_id);
     for att in st.sessions.values_mut() {
         if let Some(dropped) = att.captures.remove(&host_id) {
