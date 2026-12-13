@@ -50,6 +50,45 @@ impl RewindHost for App {
         self.inboxes.get_mut(session)
     }
 
+    fn rewind_server(&self) -> &str {
+        crate::servers::runtime::active(self).as_str()
+    }
+
+    fn draft_revision(&self, session: &str) -> Option<[u64; 3]> {
+        if !matches!(&*self.route, crate::Route::Session { id, server } if id == session && server.as_str() == self.rewind_server())
+            || !self.composer_holds(session)
+            || self.active_queue_edit_stash(session).is_some()
+            || self.composer.is_composing()
+            || self.kernel.slots.get(&crate::add_menu::ADD_MENU).shell()
+            || crate::dictation::is_active(self)
+        {
+            return None;
+        }
+        Some([
+            rune::Tracked::version(&self.composer),
+            rune::Tracked::version(self.composer_ext.attach.queue_tracked()),
+            self.kernel.slots.version(&crate::quote::QUOTE),
+        ])
+    }
+
+    fn remember_prompt(&mut self, session: &str, draft: SavedDraft) {
+        // Up-arrow history stores only words and pills. Keep media and annotations
+        // in a separate parked draft as well, without selecting or reusing a tab.
+        if !draft.files.is_empty() || !draft.dehydrated.is_empty() || !draft.paths.is_empty()
+            || !draft.context.is_empty() || !draft.quotes.is_empty()
+        {
+            let id = crate::tabs::draft_id();
+            let server = crate::servers::runtime::active(self).clone();
+            let dir = self.session(session).map(|i| i.directory.clone()).unwrap_or_else(|| (*self.default_dir).clone());
+            self.tabs.push(crate::tabs::Tab::draft(id.clone(), dir).on(server));
+            self.kernel.slots.get_mut(&crate::prompt_history::PROMPTS).add(draft.entry.clone(), false);
+            App::apply_draft(self, &id, draft);
+            self.save_tabs();
+        } else {
+            self.kernel.slots.get_mut(&crate::prompt_history::PROMPTS).add(draft.entry, false);
+        }
+    }
+
     fn capture_draft(&self, session: &str) -> SavedDraft {
         App::capture_draft(self, session)
     }

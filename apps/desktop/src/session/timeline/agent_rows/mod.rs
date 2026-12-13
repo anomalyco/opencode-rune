@@ -34,6 +34,19 @@ impl AgentRowsHost for App {
         &self.running
     }
 
+    fn child_job_running(&self, child: &str) -> bool {
+        opencode_feature_subagents::jobs::running(self).any(|j| {
+            matches!(&j.kind, opencode_kit::model::JobKind::Subagent { child_session_id, .. } if child_session_id == child)
+        })
+    }
+
+    fn child_job_of(&self, parent: &str) -> Option<&str> {
+        opencode_feature_subagents::jobs::running(self).find_map(|j| match &j.kind {
+            opencode_kit::model::JobKind::Subagent { child_session_id, .. } if j.session_id == parent => Some(child_session_id.as_str()),
+            _ => None,
+        })
+    }
+
     fn session_view_visible(&self) -> bool {
         !self.settings_open()
     }

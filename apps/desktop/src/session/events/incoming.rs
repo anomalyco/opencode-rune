@@ -496,9 +496,8 @@ pub(crate) fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
         },
         Incoming::Worktrees { project, directories, managed } => s.worktrees_listed(project, directories, managed),
         Incoming::Branches { directory, search, result } => return s.branches_listed(&directory, &search, result.ok()),
-        Incoming::InterruptAcknowledged { session, interrupted } => {
-            if !interrupted { stop::confirmed(s, &session); }
-            crate::rewind::take_back::acknowledged(s, &session, interrupted);
+        Incoming::InterruptAcknowledged { session, attempt, interrupted } => {
+            stop::acknowledged(s, &session, attempt, interrupted);
         }
         Incoming::WorktreeCreated { project } => s.worktree_updated(&project),
         Incoming::RequestReplied(id) => s.reply_answered(&id, Ok(())),
@@ -615,7 +614,7 @@ pub(crate) fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             s.stops.reconcile(&reconciled);
             reconnect::active(s, &reconciled);
             // A stop the server hasn't confirmed yet stays stopped, whichever window pressed it.
-            let next: std::collections::HashSet<String> = merged.into_iter().filter(|id| !s.stops.pending(id)).collect();
+            let next: std::collections::HashSet<String> = merged.into_iter().filter(|id| !s.stops.has(id)).collect();
             if *Tracked::untracked(&s.running) != next {
                 let old = std::mem::replace(&mut *s.running, next);
                 if !old.is_empty() { opencode_ui::drop_off_ui(old); }

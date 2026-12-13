@@ -35,6 +35,8 @@ pub enum InboxStatus {
     Input,
     /// Something in the family runs.
     Working,
+    /// Parked ordinary prompts. No execution or second clock.
+    Queued(usize),
     /// It finished, failed, and nobody has looked yet.
     Failed,
     /// It finished and nobody has looked yet.
@@ -171,6 +173,8 @@ impl App {
             InboxStatus::Input
         } else if self.family_busy(root) {
             InboxStatus::Working
+        } else if let count @ 1.. = self.family_queued(root) {
+            InboxStatus::Queued(count)
         } else if !session.unread() && !crate::session_menu::unread::manual(self, crate::servers::runtime::active(self), root) {
             InboxStatus::Ready
         } else if session.outcome_str() == Some("failed") {

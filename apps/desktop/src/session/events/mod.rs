@@ -281,8 +281,8 @@ impl App {
             done.inbox = self.apply_inbox(ty, data, sid);
             done.inbox_notice = done.inbox && (had_waiting || in_inbox(&self.inboxes, waiting));
             self.prune_empty_inbox(sid);
-            if (done.steer_delivery || compaction_delivery) && rune::Tracked::untracked(&self.stops).confirmed(sid) {
-                done.status |= self.stops.resumed(sid);
+            if done.steer_delivery || done.queued_delivery || compaction_delivery {
+                done.status |= self.resume_delivery(sid, data["inboxID"].as_str());
             }
         }
         if ty.starts_with("session.revert.") && !sid.is_empty() { (done.revert, done.reread_inbox) = self.apply_revert(ty, data, sid); }
@@ -317,10 +317,9 @@ impl App {
         }
         if !sid.is_empty()
             && (done.transcript || !rune::Tracked::untracked(&self.transcripts).contains_key(sid))
-            && matches!(ty, "session.user.message" | "session.prompted" | "session.step.started" | "session.compaction.started" | "session.shell.started")
-            && rune::Tracked::untracked(&self.stops).confirmed(sid)
+            && matches!(ty, "session.user.message" | "session.prompted" | "session.compaction.started" | "session.shell.started")
         {
-            done.status |= self.stops.resumed(sid);
+            done.status |= self.resume_delivery(sid, data["messageID"].as_str());
         }
         if ty == "session.renamed" && let Some(title) = data["title"].as_str() && let Some(idx) = self.session_index(sid)
             && rune::Tracked::untracked(&self.sessions)[idx].title.as_ref() != title
@@ -360,14 +359,23 @@ impl App {
         done
     }
 
+    // A successor's start may already have arrived while the old run was latched.
+    fn resume_delivery(&mut self, sid: &str, message: Option<&str>) -> bool {
+        if !self.stops.has(sid) || !self.stops.resumed(sid, message) { return false; }
+        crate::rewind::take_back::forget(self, sid);
+        self.running.insert(sid.to_owned());
+        true
+    }
+
     /// Running sessions, read state and pending requests, in the server's copy.
     fn apply_status(&mut self, ty: &str, data: &Value, sid: &str) -> bool {
         match ty {
             "session.execution.started" => {
                 self.stops.active_sync.note_execution(sid, true);
                 if let Some(missing) = self.missing_ancestor(sid) { self.fetch_info(&missing); }
-                let waiting = self.inbox_for(sid).is_some_and(crate::stop::resuming);
-                self.stops.started(sid, waiting);
+                // packages/core/src/session/execution.ts publishes only sessionID.
+                // A bare start cannot prove a new generation. Wait for its prompt or delivery.
+                if self.stops.has(sid) { return false; }
                 crate::rewind::take_back::forget(self, sid);
                 // The run's start, as the server stamps `time.busy`: the inbox's Working age.
                 if let Some(idx) = self.session_index(sid) {

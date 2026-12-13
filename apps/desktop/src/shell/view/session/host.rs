@@ -436,6 +436,9 @@ impl session_view::TimelineHost for App {
     fn subagent_waiting(&self, child: &str) -> bool {
         state::subagent_waiting(self, child)
     }
+    fn shell_job_running(&self, shell: &str) -> bool {
+        opencode_feature_subagents::shells::job_running(self, shell)
+    }
     fn shell_running(&self, shell: &str) -> bool {
         state::shell_running(self, shell)
     }
