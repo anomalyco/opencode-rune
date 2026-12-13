@@ -248,9 +248,23 @@ pub(crate) fn latest() -> Result<Release, Fault> {
     match parse_envelope(&index).ok_or(Fault::NotPublished)? {
         Envelope::Update { version: raw_version, metadata } => {
             let version = Version::parse(raw_version).ok_or(Fault::NotPublished)?;
-            if !version.accepted() {
-                if let Some(compatible) = find_compatible_in_metadata_history(metadata, &index, &final_url, &trust) {
+            let revoked = collect_revoked_versions(
+                &[
+                    metadata.get("revoked_versions"),
+                    metadata.get("revokedVersions"),
+                    index.get("revoked_versions"),
+                    index.get("revokedVersions"),
+                ],
+                false,
+            )
+            .ok_or_else(|| Fault::Unexpected { host: Fault::host(&final_url) })?;
+            let current_revoked = is_revoked_version(&revoked, raw_version, version);
+            if !version.accepted() || current_revoked {
+                if let Some(compatible) = find_compatible_in_metadata_history(metadata, &revoked, &final_url, &trust) {
                     return Ok(compatible);
+                }
+                if current_revoked && version.accepted() {
+                    return Err(Fault::Untrusted(Distrust::Rule));
                 }
                 return Err(Fault::Incompatible { expected: ENGINE_REVISION, served: version });
             }
@@ -323,21 +337,11 @@ fn is_revoked_version(revoked: &[String], raw_version: &str, version: Version) -
 /// HTTP requests.
 fn find_compatible_in_metadata_history(
     metadata: &Value,
-    index: &Value,
+    revoked: &[String],
     final_url: &str,
     trust: &Trust,
 ) -> Option<Release> {
     let history = metadata.get("history")?.as_array()?;
-    let revoked = collect_revoked_versions(
-        &[
-            metadata.get("revoked_versions"),
-            metadata.get("revokedVersions"),
-            index.get("revoked_versions"),
-            index.get("revokedVersions"),
-        ],
-        false,
-    )?;
-
     let mut best: Option<Release> = None;
     for entry in history {
         if !entry.is_object() {
@@ -345,7 +349,7 @@ fn find_compatible_in_metadata_history(
         }
         let Some(raw_version) = entry["version"].as_str() else { continue };
         let Some(version) = Version::parse(raw_version) else { continue };
-        if !version.accepted() || is_revoked_version(&revoked, raw_version, version) {
+        if !version.accepted() || is_revoked_version(revoked, raw_version, version) {
             continue;
         }
         if best.as_ref().is_some_and(|cur| cur.version >= version) {
