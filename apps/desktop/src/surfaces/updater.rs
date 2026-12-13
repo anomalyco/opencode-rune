@@ -78,6 +78,7 @@ fn state_from_view(view: StateView) -> UpdaterState {
         bytes_downloaded: view.bytes_downloaded.and_then(|b| i64::try_from(b).ok()),
         total_bytes: view.total_bytes.and_then(|b| i64::try_from(b).ok()),
         staging_version: view.staging_version,
+        supports_install_on_quit: view.supports_install_on_quit,
     }
 }
 
