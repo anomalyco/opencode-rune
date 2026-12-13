@@ -761,6 +761,7 @@ pub fn dispose_all(app: &mut App) {
         st.on_screen = None;
         st.created_starts.clear();
         st.router.clear();
+        st.agent_tabs.clear();
         for (_, mut old) in std::mem::take(&mut st.sessions) {
             let _ = old.attach.step(AttachEvent::Dispose, now);
             disposed.push(old);

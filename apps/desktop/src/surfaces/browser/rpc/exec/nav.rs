@@ -300,6 +300,9 @@ fn start_tabs_open(
     let host_id = opened.ok_or_else(|| {
         Outcome::fail(failure_code::NAVIGATION_FAILED, preview_refusal_message("browser.address.workspace"))
     })?;
+    if preview.is_none() {
+        super::super::agent_tabs::note_agent_opened_tab(app, host_id);
+    }
     super::super::hold::acquire_now(att, app, host_id);
     att.ensure_tab_cdp(app, host_id);
     let _ = att.sync_tabs(app);
@@ -446,11 +449,13 @@ fn start_history(
         sid.is_none().then_some(*cid)
     });
     let same_doc = SameDocProbe::start(main_context, app.workspace_panes.browser.host.extensions_active());
+    let before_takeovers = super::super::agent_tabs::tab_user_takeovers(app, host_id);
     if is_back {
         app.workspace_panes.browser.host.back(host_id);
     } else {
         app.workspace_panes.browser.host.forward(host_id);
     }
+    super::super::agent_tabs::note_agent_nav(app, host_id, before_takeovers);
     if app.use_mock_browser() {
         let _ = att.sync_tabs(app);
         return ok_wire_tab(att, app, host_id, "Tab unavailable.");
@@ -579,6 +584,7 @@ pub(super) fn step_wait_load(
         st.saw_loading = false;
         st.engine_wait.extend(&status, now, st.created_at, LOAD_TIMEOUT, &mut st.deadline);
         if now >= st.deadline {
+            maybe_close_failed_open(att, app, st, Some("engine_timeout"), tx);
             return Some(Outcome::fail(
                 failure_code::NAVIGATION_FAILED,
                 "Timed out waiting for the browser engine to become ready.",
