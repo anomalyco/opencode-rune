@@ -128,12 +128,15 @@ pub struct Engine {
     found: Mutex<Option<Found>>,
     cache: Mutex<ManifestCache>,
     /// Warm HTTP keep-alive agent trusting OS + compiled-in roots (`https_only(true)`), initialized
-    /// lazily on first HTTPS request so checks and downloads reuse TCP/TLS 1.3 connections.
+    /// lazily on first HTTPS request and capped at 1 idle socket (1/host) so back-to-back
+    /// `fetch_manifest` -> `open_stream`/`fetch_blob` pairs reuse a warm TCP/TLS 1.3 connection.
     agent: OnceLock<ureq::Agent>,
-    /// Lazy fallback agent trusting compiled-in roots alone (`https_only(true)`), initialized only
-    /// when the system certificate store refuses the update server.
+    /// Lazy fallback agent trusting compiled-in roots alone (`https_only(true)`, capped at 1 idle
+    /// socket), initialized only when the system certificate store refuses the update server.
     builtin_agent: OnceLock<ureq::Agent>,
-    /// Debug-only warm keep-alive agent for loopback `http://` test feeds (`https_only(false)`).
+    /// Debug-only warm keep-alive agent for loopback `http://` test feeds (`https_only(false)`,
+    /// `max_redirects(0)`, `proxy(None)`, capped at 1 idle socket so loopback requests never
+    /// redirect or proxy off-host).
     #[cfg(debug_assertions)]
     loopback_agent: OnceLock<ureq::Agent>,
 }
@@ -255,8 +258,11 @@ impl Engine {
                 let cfg = net_trust::with_external_buffers(net_trust::agent_config())
                     .http_status_as_error(false)
                     .https_only(false)
-                    .build();
-                net_trust::build_agent(cfg)
+                    .max_redirects(0)
+                    .proxy(None);
+                #[cfg(not(target_arch = "wasm32"))]
+                let cfg = cfg.max_idle_connections(1).max_idle_connections_per_host(1);
+                net_trust::build_agent(cfg.build())
             });
         }
         #[cfg(not(debug_assertions))]
@@ -265,17 +271,19 @@ impl Engine {
             self.builtin_agent.get_or_init(|| {
                 let cfg = net_trust::with_external_buffers(net_trust::builtin_agent_config())
                     .http_status_as_error(false)
-                    .https_only(true)
-                    .build();
-                net_trust::build_agent(cfg)
+                    .https_only(true);
+                #[cfg(not(target_arch = "wasm32"))]
+                let cfg = cfg.max_idle_connections(1).max_idle_connections_per_host(1);
+                net_trust::build_agent(cfg.build())
             })
         } else {
             self.agent.get_or_init(|| {
                 let cfg = net_trust::with_external_buffers(net_trust::agent_config())
                     .http_status_as_error(false)
-                    .https_only(true)
-                    .build();
-                net_trust::build_agent(cfg)
+                    .https_only(true);
+                #[cfg(not(target_arch = "wasm32"))]
+                let cfg = cfg.max_idle_connections(1).max_idle_connections_per_host(1);
+                net_trust::build_agent(cfg.build())
             })
         }
     }
