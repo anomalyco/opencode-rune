@@ -32,7 +32,7 @@ while [ "$#" -gt 0 ]; do
   fi
   case "$1" in
     -h|--help)
-      sed -n '2,13s/^# \{0,1\}//p' "$0"
+      sed -n '2,13s/^# \{0,1\}//p' "$ROOT/scripts/clippy.sh"
       exit 0
       ;;
     --)
