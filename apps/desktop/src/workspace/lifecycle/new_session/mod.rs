@@ -272,7 +272,8 @@ impl App {
     /// lost and the session falls outside `Request::Sessions`.
     pub(crate) fn reconnected_starts(&mut self, tx: &mut Tx) {
         let ids: Vec<String> = self.queue.starts.starts.iter()
-            .filter_map(|(id, s)| matches!(s, Start::Creating { .. }).then(|| id.clone()))
+            .filter(|(_, s)| matches!(s, Start::Creating { .. }))
+            .map(|(id, _)| id.clone())
             .collect();
         for id in ids { self.step_start(&id, Event::Probe { force: true }, tx); }
     }

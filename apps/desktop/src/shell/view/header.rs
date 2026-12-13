@@ -175,6 +175,7 @@ fn header_info_hash(s: &App, i: &SessionInfo) -> u64 {
     h.finish()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn header(s: &App, p: &Pal, info: Option<&SessionInfo>, t: Option<&Transcript>, toggle_in_strip: bool) -> El {
     header_with_context(s, p, info, t, toggle_in_strip, None)
 }
