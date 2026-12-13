@@ -1,5 +1,6 @@
-//! Linux adapter for `launch::image_pages`: `dl_iterate_phdr` `PT_LOAD` discovery + `x86_64`
-//! `32 MiB` cold head, `128 KiB`-chunked `madvise(MADV_WILLNEED)`, per-thread `setpriority`, and
+//! Linux adapter for `launch::image_pages`: `dl_iterate_phdr` `PT_LOAD` discovery + `x86_64` /
+//! `aarch64` `32 MiB` cold head, `128 KiB`-chunked `madvise(MADV_WILLNEED)`,
+//! `OPENCODE_UPDATE_WARMED` fast-skip readiness, per-thread `setpriority`, and
 //! `/proc/self/pagemap` working-set capture.
 //!
 //! Windows' second step (`touch()`) is intentionally skipped on Linux: `MADV_POPULATE_READ`
@@ -9,12 +10,13 @@
 #![allow(unsafe_code)]
 
 use std::os::unix::fs::{FileExt, MetadataExt};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{AWAY_SAMPLES, Image, Runs, SAMPLES, join, push_page};
 
-/// Hard cap on unprofiled first-launch cold prefetch on `x86_64` (32 MiB of executable segment
-/// head, matching `apps/desktop/pgo/startup-order-linux.txt`).
-#[cfg(target_arch = "x86_64")]
+/// Hard cap on unprofiled first-launch cold prefetch on `x86_64` and `aarch64` (32 MiB of
+/// executable segment head, matching `apps/desktop/pgo/startup-order-linux.txt`).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const MAX_COLD_BYTES: usize = 32 * 1024 * 1024;
 /// Runs at most this far apart are asked for as one `madvise(MADV_WILLNEED)` range (page cache
 /// only; does not store gap pages in `launch-pages.bin`).
@@ -23,11 +25,24 @@ const ASK_JOIN: u32 = 16;
 /// of the device's largest read and its read-ahead window, and 128 KiB is the least either is.
 const ASK: usize = 128 * 1024;
 
-pub(super) struct Config;
+/// Set on the main thread when the update helper already warmed this executable's head in the page
+/// cache (`OPENCODE_UPDATE_WARMED=1`), skipping pre-frame cold probing and `madvise(MADV_WILLNEED)`
+/// while still capturing Frame 1's working set into `launch-pages.bin`.
+static UPDATE_WARMED: AtomicBool = AtomicBool::new(false);
+
+pub(super) struct Config {
+    update_warmed: bool,
+}
 
 impl Config {
     pub(super) fn from_env() -> Self {
-        Self
+        let explicit_arm = matches!(
+            std::env::var_os("OPENCODE_RUNE_IMAGE_PAGES").as_deref().and_then(|v| v.to_str()),
+            Some("all" | "listed")
+        );
+        let update_warmed = !explicit_arm && std::env::var_os("OPENCODE_UPDATE_WARMED").is_some_and(|v| v == "1");
+        UPDATE_WARMED.store(update_warmed, Ordering::Release);
+        Self { update_warmed }
     }
 
     pub(super) fn can_touch(&self) -> bool {
@@ -36,6 +51,10 @@ impl Config {
 }
 
 pub(super) fn probe_params(_has_list: bool) -> (u32, u32) {
+    if UPDATE_WARMED.load(Ordering::Acquire) {
+        rune::marks::mark("image.pages.update_warmed");
+        return (0, 0);
+    }
     (SAMPLES, AWAY_SAMPLES)
 }
 
@@ -48,44 +67,23 @@ pub(super) fn lower_priority() {
 
 pub(super) fn touch(_image: &Image, _runs: &[(u32, u32)], _config: &Config) {}
 
-/// First-launch cold prefetch range on `x86_64`: the head of executable `.text` capped at
-/// [`MAX_COLD_BYTES`], where `startup-order-linux.txt` packs startup functions contiguously.
-#[cfg(target_arch = "x86_64")]
-pub(super) fn cold_runs(image: &Image) -> Runs {
-    let source = if image.exec.is_empty() { &image.sections } else { &image.exec };
-    let mut out = Runs::new();
-    let mut rem = (MAX_COLD_BYTES / image.page).max(1) as u32;
-    for &(first, len) in source {
-        if rem == 0 {
-            break;
-        }
-        let take = len.min(rem);
-        if take > 0 {
-            out.push((first, take));
-            rem -= take;
-        }
-    }
-    out
+struct Load {
+    at: usize,
+    len: usize,
+    flags: u32,
 }
 
-/// Without link-order symbol packing (non-`x86_64`), startup pages span the entire image; ask for
-/// all readable non-writable segments into the page cache (zero process RSS cost).
-#[cfg(not(target_arch = "x86_64"))]
-pub(super) fn cold_runs(image: &Image) -> Runs {
-    image.sections.clone()
+struct Found {
+    base: super::ImageBase,
+    loads: Vec<Load>,
 }
 
-/// This process's exe, from its program headers in memory.
-pub(super) fn image() -> Option<Image> {
-    struct Load {
-        at: usize,
-        len: usize,
-        flags: u32,
-    }
-    struct Found {
-        base: super::ImageBase,
-        loads: Vec<Load>,
-    }
+fn load_run(load: &Load, page: usize) -> (u32, u32) {
+    ((load.at / page) as u32, (load.at % page + load.len).div_ceil(page) as u32)
+}
+
+/// Walks this process's own `PT_LOAD` program headers via `dl_iterate_phdr`.
+fn discover_loads() -> Found {
     /// The first object the loader reports is the program itself.
     unsafe extern "C" fn first(info: *mut libc::dl_phdr_info, _size: libc::size_t, data: *mut libc::c_void) -> libc::c_int {
         // SAFETY: the loader passes a valid object description for the length of the call, with
@@ -112,6 +110,72 @@ pub(super) fn image() -> Option<Image> {
     // SAFETY: the callback only reads what the loader hands it and writes to `found`, which
     // outlives the call.
     unsafe { libc::dl_iterate_phdr(Some(first), (&raw mut found).cast()) };
+    found
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn cap_cold(source: &[(u32, u32)], page: usize) -> Runs {
+    let mut out = Runs::new();
+    let mut rem = (MAX_COLD_BYTES / page).max(1) as u32;
+    for &(first, len) in source {
+        if rem == 0 {
+            break;
+        }
+        let take = len.min(rem);
+        if take > 0 {
+            out.push((first, take));
+            rem -= take;
+        }
+    }
+    out
+}
+
+/// First-launch cold prefetch range on `x86_64`: the head of executable `.text` capped at
+/// [`MAX_COLD_BYTES`], where `startup-order-linux.txt` packs startup functions contiguously.
+#[cfg(target_arch = "x86_64")]
+pub(super) fn cold_runs(image: &Image) -> Runs {
+    if UPDATE_WARMED.load(Ordering::Acquire) {
+        rune::marks::mark("image.pages.update_warmed");
+        return Runs::new();
+    }
+    let source = if image.exec.is_empty() { &image.sections } else { &image.exec };
+    cap_cold(source, image.page)
+}
+
+/// First-launch cold prefetch range on `aarch64`: matches `x86_64`'s [`MAX_COLD_BYTES`] head of
+/// executable `.text` (`PF_X`, packed via `link-order-linux.sh` + `startup-order-linux.txt`)
+/// instead of prefetching the entire `image.sections` on cold boot.
+#[cfg(target_arch = "aarch64")]
+pub(super) fn cold_runs(image: &Image) -> Runs {
+    if UPDATE_WARMED.load(Ordering::Acquire) {
+        rune::marks::mark("image.pages.update_warmed");
+        return Runs::new();
+    }
+    let found = discover_loads();
+    let exec: Runs = found
+        .loads
+        .iter()
+        .filter(|load| load.len != 0 && load.flags & libc::PF_R != 0 && load.flags & libc::PF_W == 0 && load.flags & libc::PF_X != 0)
+        .map(|load| load_run(load, image.page))
+        .collect();
+    let source = if exec.is_empty() { &image.sections } else { &exec };
+    cap_cold(source, image.page)
+}
+
+/// Without link-order symbol packing (other Linux architectures), startup pages span the entire
+/// image; ask for all readable non-writable segments into the page cache (zero process RSS cost).
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub(super) fn cold_runs(image: &Image) -> Runs {
+    if UPDATE_WARMED.load(Ordering::Acquire) {
+        rune::marks::mark("image.pages.update_warmed");
+        return Runs::new();
+    }
+    image.sections.clone()
+}
+
+/// This process's exe, from its program headers in memory.
+pub(super) fn image() -> Option<Image> {
+    let found = discover_loads();
     // SAFETY: no pointers; the answer is a number.
     let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok().filter(|page| page.is_power_of_two())?;
     let end = found.loads.iter().map(|load| load.at + load.len).max()?;
@@ -122,7 +186,7 @@ pub(super) fn image() -> Option<Image> {
         if load.len == 0 || load.flags & libc::PF_R == 0 || load.flags & libc::PF_W != 0 {
             continue;
         }
-        let run = ((load.at / page) as u32, (load.at % page + load.len).div_ceil(page) as u32);
+        let run = load_run(load, page);
         #[cfg(target_arch = "x86_64")]
         if load.flags & libc::PF_X != 0 {
             exec.push(run);
@@ -156,7 +220,10 @@ fn within(image: &Image, runs: &[(u32, u32)], gap: u32) -> Runs {
 }
 
 /// Asks the kernel to start reading `runs` into the page cache.
-pub(super) fn prefetch(image: &Image, runs: &[(u32, u32)], _config: &Config) {
+pub(super) fn prefetch(image: &Image, runs: &[(u32, u32)], config: &Config) {
+    if config.update_warmed {
+        return;
+    }
     for (first, pages) in within(image, runs, ASK_JOIN) {
         let (mut off, end) = (first as usize * image.page, (first + pages) as usize * image.page);
         while off < end {

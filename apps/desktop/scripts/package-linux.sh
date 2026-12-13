@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Package a native release build. All three formats install the same executable.
+# Package a native release build (AppImage, .deb, .rpm, and deterministic .tar.zst).
 set -euo pipefail
 bin=$(realpath "${1:?usage: package-linux.sh binary output-directory}")
 mkdir -p "${2:?missing output directory}"
@@ -253,11 +253,45 @@ ln -s "usr/bin/$slug" "$work/AppDir/AppRun"
 ln -s "usr/$icon" "$work/AppDir/$slug.png"
 ln -s "usr/$icon" "$work/AppDir/.DirIcon"
 ln -s "usr/$desktop" "$work/AppDir/$wm_class.desktop"
+# Pack startup files at the front of the SquashFS image (higher priority comes first in mksquashfs,
+# range -32768..32767, default 0) so the entire desktop ELF sits contiguously within the first
+# ~24 MiB ahead of the 100-260 MB bundled opencode-cli at the tail.
+{
+  printf 'AppRun 32000\n'
+  printf 'usr/bin/%s 31000\n' "$slug"
+  printf '%s.desktop 20000\n' "$wm_class"
+  printf 'usr/%s 20000\n' "$desktop"
+  printf '.DirIcon 15000\n'
+  printf '%s.png 15000\n' "$slug"
+  printf 'usr/%s 10000\n' "$icon_dir"
+  if [[ -e "$work/AppDir/usr/share/$slug/opencode-cli.version" ]]; then
+    printf 'usr/share/%s/opencode-cli.version -31000\n' "$slug"
+  fi
+  if [[ -e "$work/AppDir/usr/share/$slug/opencode-cli" ]]; then
+    printf 'usr/share/%s/opencode-cli -32000\n' "$slug"
+  fi
+} > "$work/squashfs.sort"
 # Pinned type2-runtime 20251108 links libzstd statically into squashfuse 0.5.2.
-mksquashfs "$work/AppDir" "$work/app.squashfs" -root-owned -noappend -comp zstd -Xcompression-level 19 -no-progress
+mksquashfs "$work/AppDir" "$work/app.squashfs" -root-owned -noappend -sort "$work/squashfs.sort" -comp zstd -Xcompression-level 19 -no-progress
 cat "$work/runtime" "$work/app.squashfs" > "$stem.AppImage"
 chmod +x "$stem.AppImage"
 [[ $(cd "$work" && "$stem.AppImage" --appimage-extract-and-run --version) == "$expected" ]]
+
+# Deterministic .tar.zst preserving the $root/usr tree (bin/$slug, share/$slug/opencode-cli,
+# share/applications/..., share/icons/hicolor/...) for universal unpacked installs and ocpatch-v1
+# binary deltas. Uses strict POSIX ustar + zstd -19 (8 MiB window) matching crates/tar-zst.
+command -v zstd >/dev/null 2>&1 || { echo "package-linux: zstd not found; required for $stem.tar.zst" >&2; exit 1; }
+LC_ALL=C tar --format=ustar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@${SOURCE_DATE_EPOCH:-0}" \
+  -C "$root/usr" -cf - bin share | zstd -T0 -19 -q -o "$stem.tar.zst"
+tar_listing=$(zstd -dc "$stem.tar.zst" | tar --numeric-owner -tvf -)
+grep -Eq "^-rwxr-xr-x 0/0 .* bin/$slug\$" <<< "$tar_listing"
+grep -Eq "^-rw-r--r-- 0/0 .* $desktop\$" <<< "$tar_listing"
+for size in 16 22 24 32 48 64 128 256 512; do
+  grep -Eq "^-rw-r--r-- 0/0 .* $icon_dir/${size}x${size}/apps/$slug\.png\$" <<< "$tar_listing"
+done
+if [ "${OPENCODE_RUNE_BUNDLE_CLI:-1}" != "0" ] && [ -f "$root/usr/share/$slug/opencode-cli" ]; then
+  grep -Eq "^-rwxr-xr-x 0/0 .* share/$slug/opencode-cli\$" <<< "$tar_listing"
+fi
 # Tilde sorts prereleases before stable; the run number stays numeric for upgrades.
 # deb and rpm versions can't carry '-': 0.0.0-dev-484 is 0.0.0~dev.484, 0.0.0-pr-12-3 is 0.0.0~pr.12.3.
 pkg_version=${version/-/\~}
