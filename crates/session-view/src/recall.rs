@@ -6,6 +6,7 @@
 //! row showing under the viewport's top and how far above that top it starts, so what lands
 //! below it while you're away doesn't move what you were reading.
 mod bytes;
+mod viewport;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -305,20 +306,9 @@ impl Recall {
         })
     }
 
-    /// Match Rune’s 1 pt at-bottom tolerance: even scrolling to zero can’t detach a page that short.
-    pub fn fits_viewport(&self, session: &str) -> bool {
-        let Some(m) = self.get(session) else { return false };
-        let [_, y, _, h] = m.view.get();
-        let [_, top, _, height] = m.stack.get();
-        h > 0.0 && height > 0.0 && top >= y + m.header_h.get() - 1.0 && top + height <= y + h + 1.0
+    pub fn forget(&self, session: &str) {
+        self.marks.borrow_mut().remove(session);
     }
-
-    /// Current vertical scroll offset of `session`'s timeline from quiet `drawn_rect_into` rects.
-    pub fn scroll_offset(&self, session: &str) -> Option<f32> {
-        self.get(session)?.scroll_offset()
-    }
-
-    pub fn forget(&self, session: &str) { self.marks.borrow_mut().remove(session); }
 
     /// The sessions with a drawn timeline.
     pub fn sessions(&self) -> Vec<String> {

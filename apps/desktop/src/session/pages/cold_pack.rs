@@ -305,16 +305,18 @@ impl App {
         self.step_history(id, HistoryEvent::NearTop { now: Instant::now() }, tx)
     }
 
-    /// At the pinned end, scrolling cannot trigger pagination if the entire hot tail fits.
-    /// Keep this separate from the reader's near-top state (spinner and context-window reads).
-    pub(super) fn needs_history_fill(&self, id: &str) -> bool {
+    /// A pinned page with nowhere to scroll still needs history. Leave the spinner and
+    /// context-window reads tied to a real top scroll. The history machine owns retries.
+    pub(super) fn needs_history_fill(&self, id: &str, landed: bool) -> bool {
         let pages = Tracked::untracked(&self.pages);
         let ends = Tracked::untracked(&self.timeline_fx.ends);
         !ends.due(id)
             && ends.at_end(id)
-            && ends.recall.fits_viewport(id)
+            && (landed || ends.recall.fits_viewport(id))
             && (Tracked::untracked(&self.transcripts).get(id).is_some_and(Transcript::has_cold)
-                || (pages.pool.is_some() && matches!(pages.histories.get(pages.server(), id), Some(History::Idle { .. }))))
+                || (pages.pool.is_some() && matches!(pages.histories.get(pages.server(), id),
+                    Some(History::Idle { .. } | History::Failed { .. }))))
+            && crate::view::session_timeline_visible(self)
     }
 
     /// Unpacks one local cold chunk FIRST before sending an older HTTP history request when the
@@ -344,19 +346,16 @@ impl App {
                     .get(id)
                     .is_some_and(|t| t.visible_len(Some(b)) == 0)
             });
-        // Only read one chunk/page per layout. The old rects are still on screen in
-        // the landing poll; recheck after the prepend, even if the offset stays zero.
         let fill = !is_near && !revert_blank;
-        if fill {
-            if !self.needs_history_fill(id) { return false; }
-            if landed_this_poll {
-                tx.wake_after(Duration::ZERO);
-                return false;
-            }
-        }
+        if fill && !self.needs_history_fill(id, landed_this_poll) { return false; }
         let id = id.clone();
-        let changed = self.read_older(&id, tx);
-        if fill && changed { tx.wake_after(Duration::ZERO); }
+        if !fill { return self.read_older(&id, tx); }
+        // Multiple polls can run before a paint. Never use a pre-prepend height twice.
+        let changed = !landed_this_poll && self.read_older(&id, tx);
+        if landed_this_poll || changed {
+            Tracked::untracked(&self.timeline_fx.ends).recall.clear_viewport(&id);
+            tx.wake_after(Duration::ZERO);
+        }
         changed
     }
 
