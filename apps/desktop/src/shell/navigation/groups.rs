@@ -305,7 +305,7 @@ enum RenamePoll {
 
 fn surface_active(s: &App) -> bool {
     use crate::tabs::actions::NavSurface;
-    matches!(s.nav_surface(), NavSurface::NewNavSessions | NavSurface::NewNavTabs)
+    s.shows_sidebar() && matches!(s.nav_surface(), NavSurface::NewNavSessions | NavSurface::NewNavTabs)
 }
 
 pub(crate) fn poll_rename(s: &mut App, tx: &mut Tx) -> bool {
@@ -315,7 +315,7 @@ pub(crate) fn poll_rename(s: &mut App, tx: &mut Tx) -> bool {
             Rename::Idle => return false,
             Rename::Arming { group, field } => {
                 let exists = store.doc.groups.iter().any(|g| g.id == *group);
-                if !exists || s.settings_open() || !surface_active(s) {
+                if !exists || !surface_active(s) {
                     Some(RenamePoll::Cancel)
                 } else {
                     Some(RenamePoll::Focus(field.focused))
@@ -325,7 +325,7 @@ pub(crate) fn poll_rename(s: &mut App, tx: &mut Tx) -> bool {
                 let exists = store.doc.groups.iter().any(|g| g.id == *group);
                 if !exists {
                     Some(RenamePoll::Cancel)
-                } else if !field.focused || s.settings_open() || !surface_active(s) {
+                } else if !field.focused || !surface_active(s) {
                     Some(RenamePoll::Commit)
                 } else {
                     None
