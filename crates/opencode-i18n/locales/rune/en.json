@@ -674,5 +674,10 @@
   "rune.settings.server.stopped.title": "{{server}} is stopped",
   "rune.settings.server.stopped.description": "Start {{server}} to view and change its settings.",
   "rune.settings.server.starting.title": "Connecting to {{server}}…",
-  "rune.settings.server.starting.description": "{{server}} is starting. Its settings will appear here once it is ready."
+  "rune.settings.server.starting.description": "{{server}} is starting. Its settings will appear here once it is ready.",
+  "rune.sunset.title": "OpenCode Dev is now on Rune",
+  "rune.sunset.thanks": "Thanks for trying this experiment and providing feedback.",
+  "rune.sunset.body": "The blue OpenCode Dev app is now running on Rune and has the latest updates. Install it now to switch over.",
+  "rune.sunset.download": "Download OpenCode Dev",
+  "rune.sunset.dismiss": "Not now"
 }

@@ -140,6 +140,7 @@ pub(crate) const ORDER: &[&str] = &[
     "Timeline/Open tool step",
     "Dialogs/Usage",
     "Dialogs/Execute",
+    "Dialogs/Sunset",
     "Home/Automation fold",
     "Shell/Automations",
     "Windows/Tab from another window",
