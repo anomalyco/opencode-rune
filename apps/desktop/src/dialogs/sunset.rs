@@ -2,8 +2,8 @@
 //! `OpenCode Dev` build now running on Rune.
 //!
 //! Opens on every normal desktop launch (never persisted and no "Don't show again" control),
-//! while staying out of the way of `--scene`, `--fixture`, `--playground`, `--plan`, `--drive`,
-//! `--demo`, `--launch-trace`, headless runs, and auxiliary/settings windows.
+//! while staying out of the way of `--scene`, `--fixture`, `--playground`, `--story`, `--plan`,
+//! `--drive`, `--demo`, `--launch-trace`, headless runs, and auxiliary/settings windows.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -142,6 +142,11 @@ pub fn is_open(s: &App) -> bool {
     s.kernel.slots.get(&SUNSET).state == State::Showing
 }
 
+/// Dismisses the sunset modal if open (for example when the first-quit background notice opens).
+pub fn dismiss(s: &mut App, tx: &mut Tx) {
+    let _ = dispatch(s, Event::Dismissed, tx);
+}
+
 fn dispatch(s: &mut App, event: Event, tx: &mut Tx) -> bool {
     let before = s.kernel.slots.untracked(&SUNSET).state;
     let effects = step(&mut s.kernel.slots.get_mut(&SUNSET).state, event);
@@ -156,7 +161,11 @@ fn dispatch(s: &mut App, event: Event, tx: &mut Tx) -> bool {
             }
             Effect::CloseOverlay => {
                 AppOverlays::on_overlay_closed(s, OVERLAY_ID);
-                if crate::auto_focus_composer(tx) && s.has_composer() && !s.settings_open() {
+                if crate::auto_focus_composer(tx)
+                    && s.has_composer()
+                    && !s.settings_open()
+                    && !crate::background_notice::is_open(s)
+                {
                     s.composer.focused = true;
                 }
                 tx.animated();
@@ -173,9 +182,10 @@ fn has_non_launch_cli_arg() -> bool {
     std::env::args().any(|a| {
         matches!(
             a.as_str(),
-            "--scene" | "--list-scenes" | "--playground" | "--plan" | "--fixture" | "--launch-trace"
+            "--scene" | "--list-scenes" | "--playground" | "--story" | "--plan" | "--fixture" | "--launch-trace"
         ) || a.starts_with("--scene=")
             || a.starts_with("--playground=")
+            || a.starts_with("--story=")
             || a.starts_with("--plan=")
             || a.starts_with("--fixture=")
     })
@@ -189,6 +199,7 @@ fn eligible_for_launch(s: &App) -> bool {
         && !s.window.is_settings()
         && s.window.seed.is_none()
         && rune::Tracked::untracked(&s.fixture_run.stage).is_none()
+        && !crate::background_notice::is_open(s)
         && !LAUNCH_CLAIMED.swap(true, Ordering::AcqRel)
 }
 
@@ -206,7 +217,7 @@ fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
 }
 
 fn key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if !is_open(s) || s.fixture_run.stage.is_some() {
+    if !is_open(s) || s.fixture_run.stage.is_some() || crate::background_notice::is_open(s) {
         return false;
     }
     let has_mod = ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo;
@@ -361,7 +372,7 @@ fn build_card(p: &Pal, target_px: u32) -> El {
 }
 
 fn layer(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
-    if !is_open(s) || s.fixture_run.stage.is_some() {
+    if !is_open(s) || s.fixture_run.stage.is_some() || crate::background_notice::is_open(s) {
         return Vec::new();
     }
     let scale = cx.env().scale * s.effective_zoom();
@@ -401,6 +412,7 @@ impl Feature<App> for SunsetFeature {
                 })
                 .above(crate::servers::remove::OVERLAY_ID)
                 .with_key(key)
+                .after_key(crate::background_notice::OVERLAY_ID)
                 .with_dismiss(|s, tx| {
                     let _ = dispatch(s, Event::Dismissed, tx);
                 }),
@@ -409,7 +421,7 @@ impl Feature<App> for SunsetFeature {
 }
 
 fn open_sunset_scene(s: &mut App) {
-    crate::scenes::open_settled(s);
+    *s.route = crate::Route::Home;
     let _ = dispatch(s, Event::ForceOpen, &mut Tx::default());
 }
 
