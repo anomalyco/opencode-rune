@@ -677,7 +677,7 @@
   "rune.settings.server.starting.description": "{{server}} is starting. Its settings will appear here once it is ready.",
   "rune.sunset.title": "OpenCode Dev is now on Rune",
   "rune.sunset.thanks": "Thanks for trying this experiment and providing feedback.",
-  "rune.sunset.body": "The blue OpenCode Dev app is now running on Rune and has the latest updates. Install it now to switch over.",
+  "rune.sunset.body": "The blue OpenCode Dev app now runs on Rune with the latest changes. This orange app will not be updated.",
   "rune.sunset.download": "Download OpenCode Dev",
   "rune.sunset.dismiss": "Not now"
 }
