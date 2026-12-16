@@ -41,16 +41,16 @@ pub fn apply_preset<S: PickerHost>(s: &mut S, preset: &Preset) {
         .pickers()
         .speed_model_key(&std_key, preset.speed.as_deref())
         .unwrap_or_else(|| std_key.clone());
-    let variant = preset.variant.clone().unwrap_or_default();
+    let Some(m) = s.pickers().catalog.models.find_key(&target_key) else { return };
+    let variant = preset.variant.as_ref().filter(|v| m.variants.contains(v)).cloned().unwrap_or_default();
+    let mut selected = s.selection();
+    m.provider().clone_into(&mut selected.model.provider);
+    m.id().clone_into(&mut selected.model.id);
     {
         let pk = s.pickers_mut();
         pk.prefs.set_speed(&std_key, preset.speed.as_deref());
         pk.prefs.set_variant(&std_key, &variant);
     }
-    let mut selected = s.selection();
-    let Some(m) = s.pickers().catalog.models.find_key(&target_key).cloned() else { return };
-    m.provider().clone_into(&mut selected.model.provider);
-    m.id().clone_into(&mut selected.model.id);
     selected.model.variant = variant;
     selected.effort = Effort::Chosen;
     s.pickers_mut().prefs.picked(&std_key);

@@ -12,6 +12,37 @@ const RECENT_LIMIT: usize = 5;
 /// How a host keeps the prefs: their JSON body, after each change.
 pub type Write = fn(String);
 
+/// Persistent replaces an effort. Only a Persistent choice needs a return level.
+#[derive(PartialEq, Eq)]
+enum SavedVariant {
+    Level(String),
+    Persistent { resume: String },
+}
+
+impl SavedVariant {
+    fn id(&self) -> &str {
+        match self {
+            Self::Level(level) => level,
+            Self::Persistent { .. } => "persistent",
+        }
+    }
+
+    fn resume(&self) -> &str {
+        match self {
+            Self::Level(level) => level,
+            Self::Persistent { resume } => resume,
+        }
+    }
+
+    fn new(variant: &str, previous: &str) -> Self {
+        match variant {
+            "persistent" => Self::Persistent { resume: previous.to_owned() },
+            "" => Self::Level("default".into()),
+            _ => Self::Level(variant.to_owned()),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct ModelPrefs {
     /// `provider:id` keys, newest first.
@@ -21,7 +52,7 @@ pub struct ModelPrefs {
     pub user: Vec<(String, bool)>,
     /// The effort last chosen for each model, by `provider:id`: one of its efforts, or
     /// `default` for none (`ModelState.variant`, keyed `provider/model` there).
-    variants: BTreeMap<String, String>,
+    variants: BTreeMap<String, SavedVariant>,
     /// The speed last chosen for each model, by `provider:id` (`ModelState.speed`, keyed
     /// `provider/model` there; absent means standard speed).
     speeds: BTreeMap<String, String>,
@@ -47,7 +78,11 @@ impl ModelPrefs {
             .filter_map(|m| Some(([m["providerID"].as_str()?, ":", m["modelID"].as_str()?].concat(), m["visibility"].as_str()? == "show")))
             .collect();
         let variants = v["variant"].as_object().into_iter().flatten()
-            .filter_map(|(k, variant)| Some((k.split_once('/').map(|(p, m)| [p, ":", m].concat())?, variant.as_str()?.to_owned())))
+            .filter_map(|(k, variant)| {
+                let (p, m) = k.split_once('/')?;
+                let previous = v["beforePersistent"][k].as_str().unwrap_or("default");
+                Some((format!("{p}:{m}"), SavedVariant::new(variant.as_str()?, previous)))
+            })
             .collect();
         let speeds = v["speed"].as_object().into_iter().flatten()
             .filter_map(|(k, speed)| Some((k.split_once('/').map(|(p, m)| [p, ":", m].concat())?, speed.as_str()?.to_owned())))
@@ -109,22 +144,30 @@ impl ModelPrefs {
 
     /// The effort saved under the model `key` itself: an effort's id, or `default`.
     pub fn variant(&self, key: &str) -> Option<&str> {
-        self.variants.get(key).map(String::as_str)
+        self.variants.get(key).map(SavedVariant::id)
     }
 
     /// Remembers the model `key`'s effort; "" is its default (`models.tsx` `setVariant`).
     pub fn set_variant(&mut self, key: &str, variant: &str) {
-        let variant = if variant.is_empty() { "default" } else { variant };
-        if let Some(cur) = self.variants.get_mut(key) {
-            if cur == variant {
-                return;
-            }
-            cur.clear();
-            cur.push_str(variant);
-        } else {
-            self.variants.insert(key.to_owned(), variant.to_owned());
+        self.choose_variant(key, variant, None);
+    }
+
+    pub(super) fn resume_level(&self, key: &str) -> &str {
+        self.variants.get(key).map_or("default", SavedVariant::resume)
+    }
+
+    /// When switching into Persistent prefer this session's actual effort to a global default.
+    pub(super) fn choose_variant(&mut self, key: &str, variant: &str, previous: Option<&str>) {
+        let previous = match previous {
+            None | Some("persistent") => self.resume_level(key),
+            Some("") => "default",
+            Some(id) => id,
+        };
+        let next = SavedVariant::new(variant, previous);
+        if self.variants.get(key) != Some(&next) {
+            self.variants.insert(key.to_owned(), next);
+            self.save();
         }
-        self.save();
     }
 
     /// The speed last chosen for the standard model `key`; `None` means standard speed.
@@ -175,12 +218,20 @@ impl ModelPrefs {
             Some(json!({ "providerID": p, "modelID": m, "visibility": if *shown { "show" } else { "hide" } }))
         }).collect();
         let variant: serde_json::Map<String, Value> = self.variants.iter()
-            .filter_map(|(k, variant)| Some((k.split_once(':').map(|(p, m)| format!("{p}/{m}"))?, json!(variant))))
+            .filter_map(|(k, variant)| Some((k.split_once(':').map(|(p, m)| format!("{p}/{m}"))?, json!(variant.id()))))
             .collect();
+        let before: serde_json::Map<String, Value> = self.variants.iter().filter_map(|(key, saved)| {
+            let SavedVariant::Persistent { resume } = saved else { return None };
+            let (p, m) = key.split_once(':')?;
+            Some((format!("{p}/{m}"), json!(resume)))
+        }).collect();
         let speed: serde_json::Map<String, Value> = self.speeds.iter()
             .filter_map(|(k, sp)| Some((k.split_once(':').map(|(p, m)| format!("{p}/{m}"))?, json!(sp))))
             .collect();
         let mut obj = json!({ "favorite": refs(&self.favorites), "recent": refs(&self.recent), "user": user, "variant": variant });
+        if !before.is_empty() {
+            obj["beforePersistent"] = Value::Object(before);
+        }
         if !speed.is_empty() {
             obj["speed"] = Value::Object(speed);
         }

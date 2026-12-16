@@ -55,7 +55,7 @@ fn models<S: PickerHost>(s: &S, p: &Pal) -> El {
         .fill(p.bg_base)
         .elevate(p.raised)
         .child(field);
-    let selected = s.picker_current(Kind::Model);
+    let selected = pk.standard_key(&s.picker_current(Kind::Model));
     let items: Vec<Item> = s.picker_items().into_iter().filter(|i| i.group != FAVORITES && i.group != RECENT).collect();
     let mut groups = col().key("picker-drawer-groups").w_full().gap(12.0).pt(4.0).pb(16.0);
     let mut at = 0;
@@ -178,6 +178,9 @@ fn action<S: PickerHost>(p: &Pal, a: ModelAction) -> El {
 /// The agent's or effort's choices as a drawer's card (`session-mobile-view-options`' look).
 fn menu<S: PickerHost>(s: &S, p: &Pal, kind: Kind) -> El {
     let selected = s.picker_current(kind);
+    if kind == Kind::Effort && let Some(control) = super::slider::view(s, p, &s.picker_items()) {
+        return control.key("picker-effort").radius(8.0).fill(p.layer1).elevate(p.raised);
+    }
     s.picker_items().into_iter().fold(
         col().key("picker-drawer-menu").w_full().gap(2.0).padding(2.0).radius(6.0).fill(if p.dark { p.layer1 } else { p.bg_base }).elevate(p.raised),
         |card, item| {

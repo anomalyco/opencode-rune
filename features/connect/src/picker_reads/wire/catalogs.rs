@@ -203,6 +203,7 @@ impl<'a> JsonScanner<'a> {
                     "enabled" => m.enabled = sc.read_opt_bool(fd)?.unwrap_or(true),
                     "status" => m.deprecated = sc.read_opt_string(fd)?.as_deref() == Some("deprecated"),
                     "id" => m.id = sc.read_opt_string(fd)?,
+                    "modelID" => m.api_id = sc.read_opt_string(fd)?,
                     "providerID" => m.provider_id = sc.read_opt_string(fd)?,
                     "provider" => m.provider = sc.read_opt_string(fd)?,
                     "name" => m.name = sc.read_opt_string(fd)?,

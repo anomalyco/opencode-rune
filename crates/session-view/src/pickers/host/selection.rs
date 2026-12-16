@@ -16,24 +16,27 @@ pub(super) fn apply(host: &mut impl PickerHost, kind: Kind, key: &str) -> bool {
     let pk = host.pickers_mut();
     match kind {
         Kind::Model => {
-            let resolved_key = pk.remembered_speed_key(key);
-            let Some(m) = pk.catalog.models.find_key(&resolved_key) else { return false };
-            let std_key = pk.standard_key(&resolved_key);
+            let Some(m) = pk.model_for_pick(key, &selected.model) else { return false };
+            let std_key = pk.standard_key(&m.key);
+            let speed = pk.speed_of(&m.key).map(str::to_owned);
             let prev_std = pk.standard_key(&selected.model.key());
             let same = prev_std == std_key;
             // Copies only the two fields it needs into the selection's own buffers, not the
             // whole catalog `Model` (name, variants, key).
             m.id().clone_into(&mut selected.model.id);
             m.provider().clone_into(&mut selected.model.provider);
+            let supports = |v: &str| v.is_empty() || m.variants.iter().any(|id| id == v);
+            let staged = pk.staged.get(key).filter(|v| supports(v)).cloned();
+            let keep = same && supports(&selected.model.variant);
             pk.prefs.picked(&std_key);
-            let staged = pk.staged.get(key).cloned();
+            pk.prefs.set_speed(&std_key, speed.as_deref());
             match staged {
                 Some(staged) => {
                     pk.prefs.set_variant(&std_key, &staged);
                     selected.model.variant = staged;
                     selected.effort = Effort::Chosen;
                 }
-                None if same => {}
+                None if keep => {}
                 None => selected.effort = Effort::Inherited,
             }
         }
@@ -79,10 +82,10 @@ pub(super) fn apply(host: &mut impl PickerHost, kind: Kind, key: &str) -> bool {
             selected.agent = key.into();
         }
         Kind::Effort => {
-            selected.model.variant = if key == "default" { String::new() } else { key.into() };
-            selected.effort = Effort::Chosen;
             let std_key = pk.standard_key(&selected.model.key());
-            pk.prefs.set_variant(&std_key, &selected.model.variant);
+            pk.prefs.choose_variant(&std_key, key, Some(&selected.model.variant));
+            selected.model.variant = crate::pickers::normalized_variant(key).to_owned();
+            selected.effort = Effort::Chosen;
         }
         Kind::Speed => {
             let sp = (key != "standard").then_some(key);
@@ -90,8 +93,16 @@ pub(super) fn apply(host: &mut impl PickerHost, kind: Kind, key: &str) -> bool {
             let Some(m) = pk.catalog.models.find_key(&target) else { return false };
             m.id().clone_into(&mut selected.model.id);
             m.provider().clone_into(&mut selected.model.provider);
+            // A tier can offer a different set of variants. A valid explicit pick (including
+            // Persistent) travels with the speed; otherwise re-resolve for the new tier.
+            if !selected.model.variant.is_empty() && !m.variants.iter().any(|v| v == &selected.model.variant) {
+                selected.effort = Effort::Inherited;
+            }
             let std_key = pk.standard_key(&target);
             pk.prefs.set_speed(&std_key, sp);
+            if selected.effort == Effort::Chosen {
+                pk.prefs.set_variant(&std_key, &selected.model.variant);
+            }
         }
         Kind::Project => return false,
     }

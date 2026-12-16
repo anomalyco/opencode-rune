@@ -22,7 +22,7 @@ pub(super) fn steps(room: Option<f32>, last: usize, need: impl Fn(usize) -> f32)
 pub(crate) struct Toolbar {
     /// The pickers' chevrons show.
     pub chevrons: bool,
-    /// Effort has its own button; folded, it is chosen in the model picker (← →, ⇧⌘D).
+    /// The effort button has room for its name; folded, it becomes a tuning icon.
     pub effort: bool,
     /// The agent's button: its name, an icon, or gone (⌘. still cycles it).
     pub agent: Agent,

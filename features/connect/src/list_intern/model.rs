@@ -39,6 +39,7 @@ pub(crate) struct RawModel<'a> {
     pub(crate) enabled: bool,
     pub(crate) deprecated: bool,
     pub(crate) id: Option<Cow<'a, str>>,
+    pub(crate) api_id: Option<Cow<'a, str>>,
     pub(crate) provider_id: Option<Cow<'a, str>>,
     pub(crate) provider: Option<Cow<'a, str>>,
     pub(crate) name: Option<Cow<'a, str>>,
@@ -57,11 +58,25 @@ pub(crate) struct RawModel<'a> {
 impl Default for RawModel<'_> {
     fn default() -> Self {
         Self {
-            enabled: true, deprecated: false, id: None, provider_id: None, provider: None,
+            enabled: true, deprecated: false, id: None, api_id: None, provider_id: None, provider: None,
             name: None, family: None, context: None, released: None, cost: None,
             tools: false, inputs: ModelInputs::EMPTY, package: None, variants: Vec::new(), speed: None, promotion: None,
         }
     }
+}
+
+/// Without the server's model_speeds flag the catalog still lists tier aliases. Only
+/// associate a known tier when its wire model ID is the exact unsuffixed ID. The picker
+/// also requires the base to be available from the same provider before folding the row.
+fn tier_alias<'a>(raw: &'a RawModel<'_>) -> Option<RawSpeed<'a>> {
+    let base = raw.api_id.as_deref().filter(|id| !id.is_empty())?;
+    let tier = raw.id.as_deref()?.strip_prefix(base)?.strip_prefix('-')?;
+    let faster = match tier {
+        "fast" | "ultrafast" | "priority" => true,
+        "standby" | "flex" => false,
+        _ => return None,
+    };
+    Some(RawSpeed { base: Cow::Borrowed(base), id: Cow::Borrowed(tier), faster })
 }
 
 fn cost_entry_from_value(c: &Value) -> RawCostEntry {
@@ -150,10 +165,12 @@ fn write_raw_experimental(m: &mut ObjWriter<'_>, speed: Option<&RawSpeed<'_>>, p
 
 /// Writes one slimmed model entry in fixed key order, shared by `&Value` and zero-DOM encoders.
 pub(crate) fn write_slim_model_item(arr: &mut ArrWriter<'_>, raw: &RawModel<'_>) -> JsonResult {
+    let alias = if raw.speed.is_none() { tier_alias(raw) } else { None };
+    let speed = raw.speed.as_ref().or(alias.as_ref());
     let family = raw.family.as_deref().filter(|s| !s.is_empty());
     if !raw.enabled || raw.deprecated {
         let Some(id) = raw.id.as_deref() else { return Ok(()) };
-        if raw.context.is_none() && raw.cost.is_none() && family.is_none() && raw.speed.is_none() && raw.promotion.is_none() {
+        if raw.context.is_none() && raw.cost.is_none() && family.is_none() && speed.is_none() && raw.promotion.is_none() {
             return Ok(());
         }
         return arr.item(|buf| {
@@ -164,7 +181,7 @@ pub(crate) fn write_slim_model_item(arr: &mut ArrWriter<'_>, raw: &RawModel<'_>)
                 if !raw.enabled { m.bool("enabled", false); }
                 if raw.deprecated { m.str("status", "deprecated")?; }
                 write_raw_limit_cost(m, raw.context, raw.cost.as_ref())?;
-                write_raw_experimental(m, raw.speed.as_ref(), raw.promotion.as_ref())
+                write_raw_experimental(m, speed, raw.promotion.as_ref())
             })
         });
     }
@@ -191,7 +208,7 @@ pub(crate) fn write_slim_model_item(arr: &mut ArrWriter<'_>, raw: &RawModel<'_>)
             if !raw.variants.is_empty() {
                 m.field("variants", |vbuf| write_arr(vbuf, |va| raw.variants.iter().try_for_each(|s| va.str(s))))?;
             }
-            write_raw_experimental(m, raw.speed.as_ref(), raw.promotion.as_ref())
+            write_raw_experimental(m, speed, raw.promotion.as_ref())
         })
     })
 }
@@ -229,6 +246,7 @@ pub(super) fn write_slim_models(raw: &Value, out: &mut Vec<u8>) -> JsonResult {
             enabled: v["enabled"].as_bool().unwrap_or(true),
             deprecated: v["status"].as_str() == Some("deprecated"),
             id: v["id"].as_str().map(Cow::Borrowed),
+            api_id: v["modelID"].as_str().map(Cow::Borrowed),
             provider_id: v["providerID"].as_str().map(Cow::Borrowed),
             provider: v["provider"].as_str().map(Cow::Borrowed),
             name: v["name"].as_str().map(Cow::Borrowed),

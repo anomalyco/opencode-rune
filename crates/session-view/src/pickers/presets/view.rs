@@ -67,7 +67,7 @@ const SPEED_SIZE: f32 = 11.0;
 const BOLT_OFFSET: f32 = 8.0;
 
 // The composer, picker rows, tuning button and price menu all use this same mark.
-pub(super) fn speed_icon(p: &Pal, bolts: u8) -> El {
+pub(in crate::pickers) fn speed_icon(p: &Pal, bolts: u8) -> El {
     let bolt = || icon(&BOLT, SPEED_SIZE).color(p.text);
     match bolts {
         0 => icon(&CLOCK, SPEED_SIZE).color(p.text),

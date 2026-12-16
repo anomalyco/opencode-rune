@@ -211,7 +211,7 @@ impl Feature<App> for ComposerInputFeature {
             .describe(opencode_i18n::key!("command.model.speed.fast.description"))
             .slash("fast")
             .section("models")
-            .when(|s| s.has_composer() && s.picker_model_presets() && s.has_faster_speed()),
+            .when(|s| s.has_composer() && s.has_faster_speed()),
         );
         builder.add_command(
             CommandEntry::<App>::from_key(

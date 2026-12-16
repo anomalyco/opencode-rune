@@ -29,6 +29,7 @@ pub mod presets;
 pub mod provider_box;
 pub use opencode_search::model_search as search;
 mod shared;
+mod slider;
 pub mod view;
 pub mod workspace;
 
@@ -526,6 +527,16 @@ impl Pickers {
     pub fn remembered_speed_key(&self, key: &str) -> String {
         if self.speed_of(key).is_some() { return key.to_owned(); }
         self.prefs.speed(key).and_then(|sp| self.speed_model_key(key, Some(sp))).unwrap_or_else(|| key.to_owned())
+    }
+
+    /// A folded row represents the active session's speed, even when another session
+    /// last used a different one. An explicitly searched tier always names its exact ID.
+    fn model_for_pick(&self, key: &str, current: &ModelRef) -> Option<&Model> {
+        let active = current.key();
+        if self.standard_key(&active) == key {
+            return self.catalog.models.find_key(&active);
+        }
+        self.catalog.models.find_key(&self.remembered_speed_key(key))
     }
 
     /// Speed a favorite was originally starred at (for legacy speed-variant favorites).

@@ -70,13 +70,14 @@ impl MenuKind {
     }
 }
 
-/// Single state enum for the picker overlay (`State::Closed` carries nothing; `State::Model` has
-/// no menu modality; `State::Menu` carries its `MenuKind`, `Modality`, and optional lit row).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// A slider gesture owns its continuous preview until release or cancellation.
+/// The composer's actual selection changes only on release.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum State {
     #[default]
     Closed,
     Model,
+    Scrubbing { position: f32 },
     Menu {
         kind: MenuKind,
         modality: Modality,
@@ -89,6 +90,7 @@ impl State {
         match self {
             Self::Closed => None,
             Self::Model => Some(Kind::Model),
+            Self::Scrubbing { .. } => Some(Kind::Effort),
             Self::Menu { kind, .. } => Some(kind.kind()),
         }
     }
@@ -120,7 +122,9 @@ pub enum Event<'a> {
         items: &'a [String],
     },
     Close(CloseReason),
-    Hover(String),
+    Scrub(f32),
+    StopScrub,
+    Highlight { key: String, ring: bool },
     Step {
         step: i64,
         items: &'a [String],
@@ -192,6 +196,10 @@ pub fn step(state: &mut State, event: Event<'_>) -> Effect {
                     CloseReason::Replaced => Effect::LeaveFocus,
                     CloseReason::Picked | CloseReason::Escape | CloseReason::Tab | CloseReason::Outside => Effect::FocusComposer,
                 },
+                State::Scrubbing { .. } => match reason {
+                    CloseReason::Outside | CloseReason::Replaced => Effect::LeaveFocus,
+                    _ => Effect::ReturnTrigger { key: Kind::Effort.key(), ring: false },
+                },
                 State::Menu { kind: MenuKind::Project, .. } => match reason {
                     CloseReason::Replaced | CloseReason::Outside => Effect::LeaveFocus,
                     CloseReason::Picked | CloseReason::Escape | CloseReason::Tab => Effect::FocusComposer,
@@ -205,10 +213,22 @@ pub fn step(state: &mut State, event: Event<'_>) -> Effect {
                 },
             }
         }
-        Event::Hover(key) => match state {
+        Event::Scrub(position) => {
+            if state.kind() == Some(Kind::Effort) {
+                *state = State::Scrubbing { position };
+            }
+            Effect::None
+        }
+        Event::StopScrub => {
+            if matches!(state, State::Scrubbing { .. }) {
+                *state = State::Menu { kind: MenuKind::Effort, modality: Modality::Pointer, active: None };
+            }
+            Effect::None
+        }
+        Event::Highlight { key, ring } => match state {
             State::Menu { active, .. } => {
                 *active = Some(key.clone());
-                Effect::Focus { key: format!("option-{key}"), ring: false, scroll_option: None }
+                Effect::Focus { key: format!("option-{key}"), ring, scroll_option: None }
             }
             _ => Effect::None,
         },

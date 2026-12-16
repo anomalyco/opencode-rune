@@ -59,7 +59,12 @@ pub(super) fn model_items(pk: &Pickers, current: &str) -> Vec<Item> {
     let searching = !pk.search.text.trim().is_empty();
     let (favorites, recent, raw_groups) = if searching {
         let visible_hits: Vec<(i64, &Model)> = pk.catalog.models.iter()
-            .filter(|m| !m.is_speed() && pk.visible(m) && matches_provider(m))
+            // Keep a tier directly selectable when someone searches for its exact name or ID.
+            .filter(|m| if m.is_speed() {
+                is_exact_name_or_id(&pk.search.text, m)
+                    && pk.prefs.visibility(&pk.standard_key(&m.key)) != Some(false)
+            } else { pk.visible(m) })
+            .filter(|m| matches_provider(m))
             .filter_map(|m| score_model(&pk.search.text, m))
             .collect();
         let has_named_visible = visible_hits.iter().any(|(score, _)| search::named(*score));
